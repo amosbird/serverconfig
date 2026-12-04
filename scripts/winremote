@@ -33,6 +33,7 @@ class ProbeResult:
 
 
 ROUTES: tuple[Route, ...] = (
+    Route("amos-hk", "100.118.251.47", note="Split-TCP relay"),
     Route("amos-sg", "100.125.242.70", note="Split-TCP relay"),
     Route("amoshk", "100.104.31.7", note="Split-TCP relay"),
     Route("abp1gen6", "100.89.130.111", note="direct"),

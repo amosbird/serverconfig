@@ -62,6 +62,8 @@ class WinremoteUnitTest(unittest.TestCase):
         self.assertAlmostEqual(by_name["amoshk"].jitter_ms, 160.0)
 
     def test_resolve_named_route(self):
+        self.assertEqual(MOD.resolve_named_route("amos-hk").host, "100.118.251.47")
+        self.assertEqual(MOD.resolve_named_route("100.118.251.47").name, "amos-hk")
         self.assertEqual(MOD.resolve_named_route("amos-sg").host, "100.125.242.70")
         self.assertEqual(MOD.resolve_named_route("100.104.31.7").name, "amoshk")
         manual = MOD.resolve_named_route("192.168.1.10:3390")

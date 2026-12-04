@@ -9,3 +9,4 @@ auto_clean_orphaned_targets = true
 auto_clean_idle_targets_days = 7
 auto_recover_min_free_bytes = "10GiB"
 daemon_idle_timeout_secs = 600
+explain_miss = true

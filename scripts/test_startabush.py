@@ -19,6 +19,7 @@ class StartAbushTest(unittest.TestCase):
         self.marker = self.temporary / "relay-args"
         self.abush_args = self.temporary / "abush-args"
         self.abush_environment = self.temporary / "abush-environment"
+        self.abush_selected = self.temporary / "abush-selected"
         self._script(home / "scripts/abush-browser-local.py", f'''case "${{1:-}}" in
 --wait-ready)
     for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -30,9 +31,9 @@ class StartAbushTest(unittest.TestCase):
 esac
 printf started > {self.marker}
 ''')
-        self._script(home / "git/abush/target/release/abush",
-                     f"printf '%s\\n' \"$@\" > {self.abush_args}\n"
-                     f"printf '%s\\n' \"$ABUSH_LOG\" > {self.abush_environment}\n")
+        self.release_bin = home / "git/abush/target/release/abush"
+        self.release_dist_bin = home / "git/abush/target/release-dist/abush"
+        self._install_abush_stub(self.release_bin, "release")
         self.bin = self.temporary / "bin"
         self.bin.mkdir()
         self._script(self.bin / "pass", "printf ''\n")
@@ -43,8 +44,33 @@ printf started > {self.marker}
 
     @staticmethod
     def _script(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("#!/usr/bin/env bash\n" + body)
         path.chmod(0o755)
+
+    def _install_abush_stub(self, path, label, version=None):
+        version_branch = ""
+        if version is not None:
+            version_branch = (
+                'if [[ "${1:-}" == "--version" && $# -eq 1 ]]; then\n'
+                f"    printf '%s\\n' {version!r}\n"
+                "    exit 0\n"
+                "fi\n"
+            )
+        else:
+            version_branch = (
+                'if [[ "${1:-}" == "--version" && $# -eq 1 ]]; then\n'
+                "    printf 'unknown command: --version\\n' >&2\n"
+                "    exit 2\n"
+                "fi\n"
+            )
+        self._script(
+            path,
+            version_branch
+            + f"printf '%s\\n' {label} > {self.abush_selected}\n"
+            + f"printf '%s\\n' \"$@\" > {self.abush_args}\n"
+            + f"printf '%s\\n' \"$ABUSH_LOG\" > {self.abush_environment}\n",
+        )
 
     def run_startabush(self, *args, check=True, environment=None):
         return subprocess.run(
@@ -89,6 +115,219 @@ exit 1
     def test_subcommand_arguments_are_not_tui_flags(self):
         self.run_startabush("ask", "--local")
         self.assertFalse(self.marker.exists())
+
+    def test_prefers_release_when_newer_than_release_dist(self):
+        self._install_abush_stub(self.release_dist_bin, "release-dist")
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_prefers_release_dist_when_newer_than_release(self):
+        self._install_abush_stub(self.release_dist_bin, "release-dist")
+        os.utime(self.release_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_dist_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_prefers_release_dist_when_same_mtime_as_release(self):
+        self._install_abush_stub(self.release_dist_bin, "release-dist")
+        os.utime(self.release_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_uses_release_dist_when_release_missing(self):
+        self.release_bin.unlink()
+        self._install_abush_stub(self.release_dist_bin, "release-dist")
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_uses_release_when_release_dist_missing(self):
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_fails_before_starting_relay_when_no_binary_exists(self):
+        self.release_bin.unlink()
+        result = self.run_startabush("--local", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.marker.exists())
+        self.assertIn(b"no executable abush binary found", result.stderr)
+
+    def test_prefers_release_dist_when_same_clean_commit_even_if_release_mtime_is_newer(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_prefers_release_when_different_commit_and_newer_mtime(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (deadbeef, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_prefers_release_when_dirty_and_newer_than_clean_release_dist(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e-dirty, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_prefers_release_dist_when_clean_and_newer_than_dirty_release(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e-dirty, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_dist_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_prefers_higher_semver_numerically_regardless_of_mtime(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.10.0 (2c59fe2e, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.9.9 (deadbeef, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_dist_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.9.9 (deadbeef, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.10.0 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_unknown_commit_falls_back_to_mtime(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (unknown, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (unknown, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_falls_back_to_mtime_when_one_binary_predates_version_flag(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e, release/O0, proto 33)",
+        )
+        self._install_abush_stub(self.release_dist_bin, "release-dist", version=None)
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+    def test_both_dirty_on_same_commit_uses_mtime(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e-dirty, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e-dirty, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release")
+
+        os.utime(self.release_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_dist_bin, (1_700_000_010, 1_700_000_010))
+        self.run_startabush()
+        self.assertEqual(self.abush_selected.read_text().strip(), "release-dist")
+
+    def test_version_flag_forwards_to_selected_binary_without_relay(self):
+        self._install_abush_stub(
+            self.release_bin,
+            "release",
+            version="abush 0.3.1 (2c59fe2e, release/O0, proto 33)",
+        )
+        self._install_abush_stub(
+            self.release_dist_bin,
+            "release-dist",
+            version="abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
+        os.utime(self.release_dist_bin, (1_700_000_000, 1_700_000_000))
+        os.utime(self.release_bin, (1_700_000_010, 1_700_000_010))
+        result = subprocess.run(
+            [str(SCRIPT), "--version"],
+            check=True,
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                "PATH": f"{self.bin}:{os.environ['PATH']}",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(
+            result.stdout.decode().strip(),
+            "abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
+        )
 
 
 if __name__ == "__main__":

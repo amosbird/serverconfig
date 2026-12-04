@@ -12,7 +12,102 @@ set +a
 CRASH_LOG="$HOME/.abush/logs/crash.log"
 mkdir -p "$(dirname "$CRASH_LOG")"
 
-ABUSH_BIN="$HOME/git/abush/target/release/abush"
+RELEASE_BIN="$HOME/git/abush/target/release/abush"
+RELEASE_DIST_BIN="$HOME/git/abush/target/release-dist/abush"
+
+parse_abush_version() {
+    local bin=$1
+    local out
+    out=$(env -u ABUSH_LOG "$bin" --version 2>/dev/null) || return 1
+    [[ "$out" != *$'\n'* ]] || return 1
+    if [[ "$out" =~ ^abush[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)[[:space:]]+\(([^,[:space:]]+),[[:space:]]*[^,]+,[[:space:]]*proto[[:space:]]+[0-9]+\)$ ]]; then
+        VER_MAJOR=${BASH_REMATCH[1]}
+        VER_MINOR=${BASH_REMATCH[2]}
+        VER_PATCH=${BASH_REMATCH[3]}
+        VER_REV=${BASH_REMATCH[4]}
+        if [[ "$VER_REV" =~ ^[0-9a-f]{7,40}$ ]]; then
+            VER_CLEAN=true
+        else
+            VER_CLEAN=false
+        fi
+        return 0
+    fi
+    return 1
+}
+
+compare_semver() {
+    local a_maj=$((10#$1)) a_min=$((10#$2)) a_pat=$((10#$3))
+    local b_maj=$((10#$4)) b_min=$((10#$5)) b_pat=$((10#$6))
+    if (( a_maj != b_maj )); then
+        (( a_maj > b_maj )) && printf '1\n' || printf -- '-1\n'
+    elif (( a_min != b_min )); then
+        (( a_min > b_min )) && printf '1\n' || printf -- '-1\n'
+    elif (( a_pat != b_pat )); then
+        (( a_pat > b_pat )) && printf '1\n' || printf -- '-1\n'
+    else
+        printf '0\n'
+    fi
+}
+
+select_abush_bin() {
+    local release_bin=$1
+    local dist_bin=$2
+    local has_release=false
+    local has_dist=false
+    [[ -f "$release_bin" && -x "$release_bin" ]] && has_release=true
+    [[ -f "$dist_bin" && -x "$dist_bin" ]] && has_dist=true
+
+    if [[ $has_release == true && $has_dist == true ]]; then
+        local rel_ok=false dist_ok=false
+        local rel_maj='' rel_min='' rel_pat='' rel_rev='' rel_clean=false
+        local dist_maj='' dist_min='' dist_pat='' dist_rev='' dist_clean=false
+
+        if parse_abush_version "$release_bin"; then
+            rel_ok=true
+            rel_maj=$VER_MAJOR rel_min=$VER_MINOR rel_pat=$VER_PATCH
+            rel_rev=$VER_REV rel_clean=$VER_CLEAN
+        fi
+        if parse_abush_version "$dist_bin"; then
+            dist_ok=true
+            dist_maj=$VER_MAJOR dist_min=$VER_MINOR dist_pat=$VER_PATCH
+            dist_rev=$VER_REV dist_clean=$VER_CLEAN
+        fi
+
+        if [[ $rel_ok == true && $dist_ok == true ]]; then
+            local cmp
+            cmp=$(compare_semver "$rel_maj" "$rel_min" "$rel_pat" "$dist_maj" "$dist_min" "$dist_pat")
+            if (( cmp > 0 )); then
+                ABUSH_BIN="$release_bin"
+                return 0
+            elif (( cmp < 0 )); then
+                ABUSH_BIN="$dist_bin"
+                return 0
+            elif [[ $rel_clean == true && $dist_clean == true && "$rel_rev" == "$dist_rev" ]]; then
+                ABUSH_BIN="$dist_bin"
+                return 0
+            fi
+        fi
+
+        if [[ "$release_bin" -nt "$dist_bin" ]]; then
+            ABUSH_BIN="$release_bin"
+        else
+            ABUSH_BIN="$dist_bin"
+        fi
+        return 0
+    elif [[ $has_dist == true ]]; then
+        ABUSH_BIN="$dist_bin"
+        return 0
+    elif [[ $has_release == true ]]; then
+        ABUSH_BIN="$release_bin"
+        return 0
+    fi
+    return 1
+}
+
+if ! select_abush_bin "$RELEASE_BIN" "$RELEASE_DIST_BIN"; then
+    printf 'startabush: no executable abush binary found (%s or %s)\n' "$RELEASE_BIN" "$RELEASE_DIST_BIN" >&2
+    exit 1
+fi
 
 # Always log to a known file so post-hoc debugging doesn't depend on
 # the user having set ABUSH_LOG / RUST_LOG before launch.
