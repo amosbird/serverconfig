@@ -94,7 +94,12 @@ class ClockIndicatorTest(unittest.TestCase):
         self.assertIn('INSTANCE = "clock-indicator"', source)
         self.assertEqual(trayorder.ORDER[-1], "clock-indicator")
         self.assertEqual(trayorder.SLOTS["clock-indicator"], module.SLOTS)
-        self.assertIn("    def undock(self):\n        self.icons = []", source)
+        self.assertIn(
+            "    def undock(self):\n        self.tip.detach()\n"
+            "        icons, self.icons = self.icons, []\n"
+            "        for icon in icons:\n            icon.set_visible(False)",
+            source,
+        )
 
     def test_icon_is_hidpi_and_cjk_capable(self):
         source = INDICATOR.read_text()

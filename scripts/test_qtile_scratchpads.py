@@ -80,6 +80,7 @@ class QtileScratchpadTest(unittest.TestCase):
         self.assertIn("exec stalonetray --icon-size=96 --kludges=force_icons_size", source)
         self.assertNotIn("fcitx5-remote", source)
         self.assertIn("ignore_classes fcitx", (ROOT / ".stalonetrayrc").read_text())
+        self.assertIn("remember_icon_order false", (ROOT / ".stalonetrayrc").read_text())
         dropdown = next(group for group in self.config.groups
                         if group.name == "scratchpad").dropdowns
         self.assertEqual(next(dd.command for dd in dropdown if dd.name == "stalonetray"), "tray")

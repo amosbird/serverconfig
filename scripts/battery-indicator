@@ -242,6 +242,7 @@ class BatteryIndicator:
         return Gdk.pixbuf_get_from_surface(surface, 0, 0, size, size)
 
     def dock(self):
+        self.undock()
         self.icon = Gtk.StatusIcon.new_from_pixbuf(
             self.status_icon(self.percentage, self.charging, ICON_SIZE)
         )
@@ -254,7 +255,10 @@ class BatteryIndicator:
         self.icon.set_visible(True)
 
     def undock(self):
-        self.icon = None
+        self.tip.detach()
+        if self.icon is not None:
+            icon, self.icon = self.icon, None
+            icon.set_visible(False)
 
     def draw_icon(self):
         if self.icon is None:
@@ -263,10 +267,12 @@ class BatteryIndicator:
         size = self.icon.get_size() or ICON_SIZE
         self.icon.set_from_pixbuf(self.status_icon(self.percentage, self.charging, size))
 
-    def on_icon_size_changed(self, _icon, size):
+    def on_icon_size_changed(self, icon, size):
+        if icon is not self.icon:
+            return False
         # GtkStatusIcon otherwise keeps its 48 px natural allocation centered
         # when stalonetray expands the XEmbed socket to 96 px on HiDPI.
-        self.icon.set_from_pixbuf(self.status_icon(self.percentage, self.charging, size))
+        icon.set_from_pixbuf(self.status_icon(self.percentage, self.charging, size))
         return True
 
     def tooltip(self):

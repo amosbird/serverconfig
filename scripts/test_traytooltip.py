@@ -3,6 +3,7 @@
 import pathlib
 import sys
 import unittest
+import weakref
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -31,6 +32,8 @@ class Icon:
         self.docked = docked
         self.has_tooltip = False
         self.handler = None
+        self.next_handler_id = 1
+        self.disconnected = []
 
     def get_geometry(self):
         return self.docked, None, self.area, None
@@ -41,6 +44,13 @@ class Icon:
     def connect(self, signal, handler):
         assert signal == "query-tooltip", signal
         self.handler = handler
+        handler_id = self.next_handler_id
+        self.next_handler_id += 1
+        return handler_id
+
+    def disconnect(self, handler_id):
+        self.disconnected.append(handler_id)
+        self.handler = None
 
     def ask(self):
         """One of GTK's questions, answered with the text it is to show."""
@@ -162,13 +172,41 @@ class TrayTooltipTest(unittest.TestCase):
         self.assertTrue(icon.has_tooltip)
         self.assertIsNotNone(icon.handler)
 
+    def test_tooltip_does_not_keep_undocked_icons_alive(self):
+        tip = traytooltip.Tooltip()
+        icon = Icon(x=100)
+        ref = weakref.ref(icon)
+        tip.attach([icon])
+        del icon
+        self.assertIsNone(ref())
+        self.assertEqual(len(tip.seen), 0)
+
+    def test_detach_disconnects_handlers_and_ignores_stale_queries(self):
+        tip = traytooltip.Tooltip()
+        icon = Icon(x=100)
+        tip.attach([icon])
+        tip.set("Battery 50%")
+        stale_handler = icon.handler
+        tip.detach()
+        self.assertEqual(icon.disconnected, [1])
+        self.assertIsNone(icon.handler)
+        self.assertEqual(len(tip.seen), 0)
+        # Even if a stale callback fires after detach, it must not show or re-track.
+        self.at(120, 520)
+        tooltip = Tip()
+        self.assertFalse(stale_handler(icon, 0, 0, False, tooltip))
+        self.assertIsNone(tooltip.text)
+        self.assertEqual(len(tip.seen), 0)
+
     def test_every_indicator_hands_its_tooltips_over(self):
         for instance in INDICATORS:
             source = (ROOT / "scripts" / instance).read_text()
             self.assertIn("import traytooltip", source, instance)
             self.assertIn("traytooltip.Tooltip()", source, instance)
             self.assertIn("self.tip.attach(", source, instance)
+            self.assertIn("self.tip.detach()", source, instance)
             self.assertIn("self.tip.set(", source, instance)
+            self.assertIn("set_visible(False)", source, instance)
             self.assertNotIn("set_tooltip_text", source, instance)
 
 

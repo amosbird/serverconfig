@@ -2,7 +2,10 @@
 
 import pathlib
 import sys
+import types
 import unittest
+
+import xcffib.xproto
 
 ROOT = pathlib.Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -17,24 +20,17 @@ TAIL += ["clock-indicator", "clock-indicator"]
 class Tray:
     """A stand-in tray: an icon that docks takes the lowest free slot.
 
-    The slots an icon leaves behind go to the ones after it, but not while it
-    is still on its way out, so a row only closes up between two checks.
+    When `compacts=True` (stalonetray's default shrink-back mode), leaving
+    closes gaps immediately so remaining icons shift left before the next
+    check.
     """
 
     def __init__(self, row=(), compacts=True):
         self.compacts = compacts
         self.slots = list(row)
         self.steps = []
-        self.restarts = 0
+        self.leaves = 0
         trayorder.GLib.timeout_add = lambda delay, callback: self.steps.append((delay, callback))
-        trayorder.subprocess = self
-
-    # The tray restart, as trayorder reaches for it.
-    def run(self, command, **_kwargs):
-        assert command == ["systemctl", "--user", "restart", trayorder.TRAY_UNIT], command
-        self.slots = None  # no tray until the new one is up
-        self.restarts += 1
-
 
     @property
     def row(self):
@@ -52,9 +48,12 @@ class Tray:
                 self.slots.append(instance)
 
     def free(self, instance):
+        self.leaves += 1
         if self.slots is None:
             return
         self.slots = [None if slot == instance else slot for slot in self.slots]
+        if self.compacts:
+            self.slots = [slot for slot in self.slots if slot is not None]
 
     def tail(self, instance):
         slots = trayorder.SLOTS[instance]
@@ -92,10 +91,9 @@ class Tray:
 class TrayOrderTest(unittest.TestCase):
     def setUp(self):
         timeout_add = trayorder.GLib.timeout_add
-        schedule, run = trayorder.Tail.schedule, trayorder.subprocess
+        schedule = trayorder.Tail.schedule
         self.addCleanup(setattr, trayorder.GLib, "timeout_add", timeout_add)
         self.addCleanup(setattr, trayorder.Tail, "schedule", schedule)
-        self.addCleanup(setattr, trayorder, "subprocess", run)
         # The periodic check drives itself; the tests call it.
         trayorder.Tail.schedule = lambda self: None
 
@@ -208,54 +206,115 @@ class TrayOrderTest(unittest.TestCase):
         tray.round(tails)
         self.assertEqual(tray.row, OTHERS + TAIL)
 
-    def test_the_tray_is_started_over_for_an_icon_that_docked_after_ours(self):
-        # Slots are handed out lowest first and ours are the ones we free, so
-        # nothing we do gets us past an icon that docked later.
-        stubborn = ["iOALinux"] + TAIL + ["flameshot", "copyq"]
-        tray = Tray(stubborn, compacts=False)
+    def test_a_late_docking_app_is_moved_before_the_tail_without_restarting_tray(self):
+        tray = Tray(["iOALinux", "flameshot", "copyq"] + TAIL + ["Telegram"], compacts=True)
         tails = tray.ready(tray.tails())
-        tray.round(tails)  # out of the row
-        for _ in range(2):
-            tray.round(tails)  # and back into the very slots it left
-        self.assertEqual(tray.row, stubborn)
-        self.assertEqual(tray.restarts, 0)
-        tray.round(tails)  # the row settles, unchanged by the sort
-        tray.round(tails)  # so the tray is started over
-        self.assertEqual(tray.restarts, 1)
-        self.assertIsNone(tray.row)
-        tray.round(tails)  # with no tray, the icons wait rather than dock
-        self.assertEqual([tail.docked for tail in tails], [False] * len(tails))
-        tray.slots = ["iOALinux", "flameshot", "copyq"]  # the applications come back
-        tray.round(tails)
-        tray.round(tails)
-        self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq"] + TAIL)
+        tray.round(tails)  # all indicators destroy their icons; tray compacts Telegram left
+        self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq", "Telegram"])
+        tray.round(tails)  # row changed; wait for settle
+        tray.round(tails)  # settled; indicators dock back in ORDER at the right end
+        self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq", "Telegram"] + TAIL)
+        tray.round(tails)  # row changed; wait for settle
+        leaves_before = tray.leaves
+        self.assertEqual(tray.round(tails), [])
+        self.assertEqual(tray.leaves, leaves_before)
 
-    def test_only_one_indicator_starts_the_tray_over(self):
-        tray = Tray(["iOALinux"] + TAIL + ["copyq"], compacts=False)
-        tails = tray.ready(tray.tails())
-        for tail in tails:
-            tail.tried = tuple(tray.row)
-        tray.round(tails)
-        self.assertEqual(tray.restarts, 1)
-        self.assertEqual(trayorder.first_in_row(["copyq"] + TAIL), "fcitx5-indicator")
-        self.assertIsNone(trayorder.first_in_row(["copyq"]))
-
-    def test_a_tray_that_keeps_its_own_order_is_not_restarted_again_and_again(self):
+    def test_a_stubborn_unsorted_row_stops_retrying_instead_of_looping(self):
         stubborn = ["iOALinux"] + TAIL + ["copyq"]
         tray = Tray(stubborn, compacts=False)
         tails = tray.ready(tray.tails())
-        for tail in tails:
-            tail.tried = tuple(stubborn)
-        tray.round(tails)
-        self.assertEqual(tray.restarts, 1)
-        # The new tray hands out the same row again, which is as much as this
-        # can do about it; the icons are not to start it over every check.
-        for _ in range(3):
-            tray.slots = list(stubborn)
-            for tail in tray.ready(tails):
-                tail.tried = tuple(stubborn)
+        # Each attempt takes 3 rounds (leave, dock back into same slots, settle);
+        # after MAX_SORT_TRIES attempts on the identical row, it goes quiet.
+        for _ in range(trayorder.MAX_SORT_TRIES):
+            tray.round(tails)  # leave
+            tray.round(tails)  # dock back into same slots
+            tray.round(tails)  # settle on identical row
+        leaves_after_cap = tray.leaves
+        for _ in range(5):
             tray.round(tails)
-        self.assertEqual(tray.restarts, 1)
+        self.assertEqual(tray.leaves, leaves_after_cap)
+        # If the row later changes, sorting resumes automatically.
+        tray.slots.append("Telegram")
+        tray.round(tails)  # sees changed row
+        tray.round(tails)  # settled on new row -> tries again
+        self.assertGreater(tray.leaves, leaves_after_cap)
+
+    def test_trayorder_never_restarts_the_tray_service(self):
+        source = (ROOT / "scripts/trayorder.py").read_text()
+        self.assertNotIn("systemctl", source)
+        self.assertNotIn("restart_tray", source)
+
+    def test_tray_row_skips_unmapped_and_vanishing_slots(self):
+        class FakeReply:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+            def reply(self):
+                return self
+
+        class FakeValue:
+            def __init__(self, text):
+                self._text = text
+
+            def to_string(self):
+                return self._text
+
+        class FakeCore:
+            def InternAtom(self, *_args):
+                return FakeReply(atom=42)
+
+            def GetSelectionOwner(self, atom):
+                assert atom == 42
+                return FakeReply(owner=100)
+
+            def QueryTree(self, window):
+                if window == 100:
+                    return FakeReply(children=[1, 2, 3, 4])
+                if window == 3:
+                    raise xcffib.xproto.WindowError.__new__(xcffib.xproto.WindowError)
+                return FakeReply(children=[])
+
+            def GetWindowAttributes(self, window):
+                if window == 2:
+                    return FakeReply(map_state=xcffib.xproto.MapState.Unmapped)
+                return FakeReply(map_state=xcffib.xproto.MapState.Unviewable)
+
+            def GetProperty(self, _del, window, *_args):
+                names = {1: "copyq\0copyq\0", 4: "fcitx5-indicator\0Fcitx5-indicator\0"}
+                return FakeReply(value=FakeValue(names.get(window, "")))
+
+            def GetGeometry(self, window):
+                return FakeReply(x={1: 0, 4: 96}[window])
+
+        conn = types.SimpleNamespace(pref_screen=0, core=FakeCore(), disconnect=lambda: None)
+        row = trayorder.TrayRow()
+        row.conn = conn
+        row.atom = 42
+        self.assertEqual(row.instances(), ["copyq", "fcitx5-indicator"])
+        # Vanishing child did NOT drop the X connection.
+        self.assertIs(row.conn, conn)
+
+    def test_tray_row_returns_none_when_tray_window_vanishes(self):
+        class FakeReply:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+            def reply(self):
+                return self
+
+        class FakeCore:
+            def GetSelectionOwner(self, _atom):
+                return FakeReply(owner=100)
+
+            def QueryTree(self, _window):
+                raise xcffib.xproto.WindowError.__new__(xcffib.xproto.WindowError)
+
+        conn = types.SimpleNamespace(pref_screen=0, core=FakeCore(), disconnect=lambda: None)
+        row = trayorder.TrayRow()
+        row.conn = conn
+        row.atom = 42
+        self.assertIsNone(row.instances())
+        self.assertIs(row.conn, conn)
 
     def test_the_indicators_read_the_same_row_at_the_same_instant(self):
         self.assertLessEqual(trayorder.ms_to_next_check(), trayorder.CHECK_MS + 20)

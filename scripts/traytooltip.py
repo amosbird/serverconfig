@@ -13,6 +13,8 @@ It has to stay: GTK asks again, with nothing having moved since, and that
 second answer is the one that decides whether the tooltip is shown at all.
 """
 
+import weakref
+
 import gi
 
 gi.require_version("Gdk", "3.0")
@@ -44,22 +46,38 @@ class Tooltip:
 
     def __init__(self):
         self.text = ""
-        self.seen = {}
+        # Weak references so Tooltip never keeps an undocked Gtk.StatusIcon alive.
+        self.seen = weakref.WeakKeyDictionary()
+        self.handlers = weakref.WeakKeyDictionary()
 
     def attach(self, icons):
         """Take fresh icons, and hold their tooltip back until it is asked for."""
-        self.seen = {}
+        self.detach()
         for icon in icons:
             icon.set_has_tooltip(True)
-            icon.connect("query-tooltip", self.query)
+            handler_id = icon.connect("query-tooltip", self.query)
+            if handler_id is not None:
+                self.handlers[icon] = handler_id
             self.seen[icon] = (pointer(), place(icon), False)
+
+    def detach(self):
+        """Release all attached icons and disconnect query-tooltip handlers."""
+        for icon, handler_id in list(self.handlers.items()):
+            disconnect = getattr(icon, "disconnect", None)
+            if disconnect is not None:
+                disconnect(handler_id)
+        self.handlers.clear()
+        self.seen.clear()
 
     def set(self, text):
         self.text = text
 
     def query(self, icon, _x, _y, _keyboard, tooltip):
+        before = self.seen.get(icon)
+        if before is None:
+            return False
         position, where = pointer(), place(icon)
-        show = self.asked_for(self.seen.get(icon), position, where)
+        show = self.asked_for(before, position, where)
         self.seen[icon] = (position, where, show)
         if not show:
             return False

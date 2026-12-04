@@ -121,6 +121,7 @@ class ClockIndicator:
         here lets another icon take the slot between the halves and split the
         card in two.
         """
+        self.undock()
         for slot in range(SLOTS):
             icon = Gtk.StatusIcon.new_from_pixbuf(self.slot_pixbuf(self.moment, ICON_SIZE, slot))
             icon.set_title("Clock")
@@ -133,7 +134,10 @@ class ClockIndicator:
         self.tip.set("\n".join(tooltip_lines(self.moment)))
 
     def undock(self):
-        self.icons = []
+        self.tip.detach()
+        icons, self.icons = self.icons, []
+        for icon in icons:
+            icon.set_visible(False)
 
     # Drawing --------------------------------------------------------------
 
@@ -200,7 +204,9 @@ class ClockIndicator:
         for slot, icon in enumerate(self.icons):
             icon.set_from_pixbuf(Gdk.pixbuf_get_from_surface(surface, slot * size, 0, size, size))
 
-    def on_icon_size_changed(self, _icon, size):
+    def on_icon_size_changed(self, icon, size):
+        if icon not in self.icons:
+            return False
         # GtkStatusIcon otherwise keeps its 48 px natural allocation centered
         # when stalonetray expands the XEmbed socket to 96 px on HiDPI.
         self.paint(size)

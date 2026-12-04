@@ -163,6 +163,7 @@ class Fcitx5Indicator:
     # Tray slot ------------------------------------------------------------
 
     def dock(self):
+        self.undock()
         self.icon = Gtk.StatusIcon.new_from_pixbuf(self.status_icon(self.state, ICON_SIZE))
         self.icon.set_title("Input method")
         self.tip.attach([self.icon])
@@ -173,7 +174,10 @@ class Fcitx5Indicator:
         self.icon.set_visible(True)
 
     def undock(self):
-        self.icon = None
+        self.tip.detach()
+        if self.icon is not None:
+            icon, self.icon = self.icon, None
+            icon.set_visible(False)
 
     # D-Bus ----------------------------------------------------------------
 
@@ -305,10 +309,12 @@ class Fcitx5Indicator:
         size = self.icon.get_size() or ICON_SIZE
         self.icon.set_from_pixbuf(self.status_icon(self.state, size))
 
-    def on_icon_size_changed(self, _icon, size):
+    def on_icon_size_changed(self, icon, size):
+        if icon is not self.icon:
+            return False
         # GtkStatusIcon otherwise keeps its 48 px natural allocation centered
         # when stalonetray expands the XEmbed socket to 96 px on HiDPI.
-        self.icon.set_from_pixbuf(self.status_icon(self.state, size))
+        icon.set_from_pixbuf(self.status_icon(self.state, size))
         return True
 
     # Updates --------------------------------------------------------------

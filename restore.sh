@@ -301,9 +301,8 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/clock-indicator.service"
     install -Dm644 "$DIR/systemd/display-watcher.service" \
         "$HOME/.config/systemd/user/display-watcher.service"
-    # A unit of its own: the indicators restart the tray for a row of icons
-    # that will not come right, and a tray they had spawned themselves would
-    # go down with the next restart of the indicator that spawned it.
+    # Keep stalonetray in its own user unit so restarting an indicator never
+    # tears down the tray or other docked apps.
     install -Dm644 "$DIR/systemd/tray.service" \
         "$HOME/.config/systemd/user/tray.service"
     # The ngnclient daemon bounces a dead session via
