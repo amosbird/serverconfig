@@ -391,6 +391,17 @@ class NativeDispatcher {
         }, delay);
     }
 
+    resetReconnect() {
+        this.stopped = false;
+        this.reconnectAttempts = 0;
+        this.reconnectExhausted = false;
+        if (this.reconnectTimer !== null) {
+            this.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        return this.browserReady();
+    }
+
     stop() {
         this.stopped = true;
         if (this.reconnectTimer !== null) {
@@ -613,7 +624,7 @@ function registerWorkspaceWindowListeners(chromeApi, workspaces, ready, onFailur
 }
 
 function registerRuntimeMessageRouter(chromeApi, workspaces, ready, open = openInTargetBrowser,
-        legacyControl = null) {
+        legacyControl = null, native = null) {
     chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const ownedFailure = () => ({owned: null, ready: false, ok: false, route: false});
         const respondAfterReady = async () => {
@@ -632,6 +643,17 @@ function registerRuntimeMessageRouter(chromeApi, workspaces, ready, open = openI
                     if (message.control === "recover") {
                         await ready();
                         return await workspaces.recoverPreparation(message.remote_key, message.confirmed);
+                    }
+                    if (message.control === "focus_work_tab") {
+                        await ready();
+                        return await workspaces.focusWorkTab(message.remote_key);
+                    }
+                    if (message.control === "reconnect") {
+                        if (native) {
+                            await native.resetReconnect().catch(() => {});
+                        }
+                        await ready().catch(() => {});
+                        return workspaces.popupState();
                     }
                     if (message.control === "status") {
                         await ready();
@@ -728,6 +750,7 @@ if (typeof chrome !== "undefined") {
     configureSiteLanguages().catch(error => notifyFailure(error.message));
     const workspaces = workspace();
     const native = dispatcher();
+    workspaces.setIdleDetachMs(60000);
     workspaces.onAdvisoryError = error => notifyFailure(
         error.message || "Browser state is pending retry");
     const workspaceReady = createWorkspaceInitializer(workspaces, native);
@@ -746,7 +769,7 @@ if (typeof chrome !== "undefined") {
         }
     });
 
-    registerRuntimeMessageRouter(chrome, workspaces, workspaceReady);
+    registerRuntimeMessageRouter(chrome, workspaces, workspaceReady, openInTargetBrowser, null, native);
 }
 
 if (typeof module !== "undefined") {

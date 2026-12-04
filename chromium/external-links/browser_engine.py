@@ -110,38 +110,323 @@ class BoundedQueue:
             self.condition.notify_all()
 
 
-def valid_action(value):
+def _valid_str(value, max_bytes=65536, allow_empty=False):
+    if not isinstance(value, str):
+        return False
+    if not allow_empty and not value:
+        return False
+    return len(value.encode("utf-8")) <= max_bytes
+
+
+def _valid_int(value, minimum, maximum):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _valid_pair(obj, key_a, key_b):
+    has_a = key_a in obj
+    has_b = key_b in obj
+    if has_a != has_b:
+        return None
+    if not has_a:
+        return False
+    return True if (_valid_str(obj[key_a]) and _valid_str(obj[key_b])) else None
+
+
+def _allowed_keys(obj, required, optional=()):
+    keys = set(obj)
+    return required.issubset(keys) and keys.issubset(required | set(optional))
+
+
+def valid_action(value, in_batch=False):
+    import base64
     if not isinstance(value, dict):
         return False
     kind = value.get("type")
-    fields = {
-        "snapshot": (), "text": (), "click": ("snapshot_id", "ref"),
-        "fill": ("snapshot_id", "ref", "value"),
-        "press": ("snapshot_id", "ref", "key"),
-        "select": ("snapshot_id", "ref", "values"),
-        "check": ("snapshot_id", "ref", "checked"),
-        "hover": ("snapshot_id", "ref"), "scroll": ("x", "y"),
-        "evaluate": ("expression",), "wait": ("text", "timeout_ms"),
-        "network_list": (), "network_body": ("request_id",), "console": (),
-        "screenshot": ("full_page",),
-    }
-    if not isinstance(kind, str) or kind not in fields or set(value) != {"type", *fields[kind]}:
+    if not isinstance(kind, str):
         return False
-    for key in fields[kind]:
-        item = value[key]
-        if key in {"checked", "full_page"}:
-            if not isinstance(item, bool):
-                return False
-        elif key in {"x", "y", "timeout_ms"}:
-            if type(item) is not int or abs(item) > 2**53 - 1:
-                return False
-            if key == "timeout_ms" and not 1 <= item <= 30000:
-                return False
-        elif key == "values":
-            if not isinstance(item, list) or not all(isinstance(v, str) for v in item):
-                return False
-        elif not isinstance(item, str) or (key != "value" and not item):
+    if kind == "navigate":
+        if not in_batch or not _allowed_keys(value, {"type", "url"}):
             return False
+        url = value["url"]
+        if not _valid_str(url, 32768) or any(ch.isspace() or ord(ch) < 32 for ch in url):
+            return False
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname) and \
+            not parsed.username and not parsed.password and url.startswith(f"{parsed.scheme}://")
+    if kind == "snapshot":
+        if not _allowed_keys(value, {"type"}, (
+                "interactive", "compact", "depth", "selector",
+                "snapshot_id", "ref", "diff", "max_chars")):
+            return False
+        for flag in ("interactive", "compact", "diff"):
+            if flag in value and not isinstance(value[flag], bool):
+                return False
+        if "depth" in value and not _valid_int(value["depth"], 1, 32):
+            return False
+        if "selector" in value and not _valid_str(value["selector"], 4096):
+            return False
+        has_ref = _valid_pair(value, "snapshot_id", "ref")
+        if has_ref is None or (has_ref and "selector" in value):
+            return False
+        if "max_chars" in value and not _valid_int(value["max_chars"], 256, 500000):
+            return False
+    elif kind == "find":
+        if not _allowed_keys(value, {"type", "query"}, ("role", "regex", "max_results")):
+            return False
+        if not _valid_str(value["query"], 1024):
+            return False
+        if "role" in value and not _valid_str(value["role"], 128):
+            return False
+        if "regex" in value and not isinstance(value["regex"], bool):
+            return False
+        if "max_results" in value and not _valid_int(value["max_results"], 1, 200):
+            return False
+    elif kind == "text":
+        if not _allowed_keys(value, {"type"}, ("selector", "format", "offset", "limit")):
+            return False
+        if "selector" in value and not _valid_str(value["selector"], 4096):
+            return False
+        if "format" in value and value["format"] not in {"plain", "markdown"}:
+            return False
+        if "offset" in value and not _valid_int(value["offset"], 0, 10000000):
+            return False
+        if "limit" in value and not _valid_int(value["limit"], 1, 500000):
+            return False
+    elif kind == "click":
+        if not _allowed_keys(value, {"type"}, (
+                "snapshot_id", "ref", "x", "y", "button", "click_count", "modifiers")):
+            return False
+        has_ref = _valid_pair(value, "snapshot_id", "ref")
+        if has_ref is None:
+            return False
+        has_x = "x" in value
+        has_y = "y" in value
+        if has_x != has_y:
+            return False
+        if has_x and (not _valid_int(value["x"], -100000, 100000) or
+                      not _valid_int(value["y"], -100000, 100000)):
+            return False
+        if has_ref == has_x:
+            return False
+        if "button" in value and value["button"] not in {"left", "right", "middle"}:
+            return False
+        if "click_count" in value and not _valid_int(value["click_count"], 1, 3):
+            return False
+        if "modifiers" in value:
+            mods = value["modifiers"]
+            if not isinstance(mods, list) or len(mods) > 4 or \
+                    any(m not in {"Alt", "Control", "Meta", "Shift"} for m in mods):
+                return False
+    elif kind == "fill":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref", "value"}):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"]) and
+                _valid_str(value["value"], 65536, allow_empty=True)):
+            return False
+    elif kind == "type":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref", "text"}, ("delay_ms", "clear")):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"]) and
+                _valid_str(value["text"], 65536, allow_empty=True)):
+            return False
+        if "delay_ms" in value and not _valid_int(value["delay_ms"], 0, 500):
+            return False
+        if "clear" in value and not isinstance(value["clear"], bool):
+            return False
+    elif kind == "press":
+        if not _allowed_keys(value, {"type", "key"}, ("snapshot_id", "ref")):
+            return False
+        if _valid_pair(value, "snapshot_id", "ref") is None or not _valid_str(value["key"], 128):
+            return False
+    elif kind == "select":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref", "values"}):
+            return False
+        vals = value["values"]
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"]) and
+                isinstance(vals, list) and len(vals) <= 100 and
+                all(_valid_str(v, 4096, allow_empty=True) for v in vals)):
+            return False
+    elif kind == "check":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref", "checked"}):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"]) and
+                isinstance(value["checked"], bool)):
+            return False
+    elif kind == "hover":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref"}):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"])):
+            return False
+    elif kind == "scroll":
+        if not _allowed_keys(value, {"type"}, ("x", "y", "snapshot_id", "ref")):
+            return False
+        for axis in ("x", "y"):
+            if axis in value and not _valid_int(value[axis], -100000, 100000):
+                return False
+        if _valid_pair(value, "snapshot_id", "ref") is None:
+            return False
+    elif kind == "drag":
+        if not _allowed_keys(value, {"type", "snapshot_id", "from_ref", "to_ref"}):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["from_ref"]) and
+                _valid_str(value["to_ref"])):
+            return False
+    elif kind == "upload":
+        if not _allowed_keys(value, {"type", "snapshot_id", "ref", "files"}):
+            return False
+        if not (_valid_str(value["snapshot_id"]) and _valid_str(value["ref"])):
+            return False
+        files = value["files"]
+        if not isinstance(files, list) or not 1 <= len(files) <= 10:
+            return False
+        total = 0
+        for item in files:
+            if not isinstance(item, dict) or set(item) != {"name", "mime_type", "content_base64"}:
+                return False
+            name = item["name"]
+            if not _valid_str(name, 255) or "/" in name or "\\" in name or "\x00" in name or \
+                    name in {".", ".."} or not _valid_str(item["mime_type"], 128) or \
+                    not isinstance(item["content_base64"], str):
+                return False
+            try:
+                decoded = base64.b64decode(item["content_base64"], validate=True)
+            except Exception:
+                return False
+            total += len(decoded)
+            if total > 256 * 1024:
+                return False
+    elif kind == "history":
+        if not _allowed_keys(value, {"type", "direction"}) or \
+                value["direction"] not in {"back", "forward", "reload"}:
+            return False
+    elif kind == "dialog":
+        if not _allowed_keys(value, {"type", "accept"}, ("prompt_text",)):
+            return False
+        if not isinstance(value["accept"], bool):
+            return False
+        if "prompt_text" in value and not _valid_str(value["prompt_text"], 4096, allow_empty=True):
+            return False
+    elif kind == "emulate":
+        if not _allowed_keys(value, {"type"}, ("color_scheme", "reduced_motion")):
+            return False
+        if "color_scheme" not in value and "reduced_motion" not in value:
+            return False
+        if "color_scheme" in value and value["color_scheme"] not in {"light", "dark", "no_preference"}:
+            return False
+        if "reduced_motion" in value and value["reduced_motion"] not in {"reduce", "no_preference"}:
+            return False
+    elif kind == "evaluate":
+        if not _allowed_keys(value, {"type", "expression"}) or not _valid_str(value["expression"]):
+            return False
+    elif kind == "wait":
+        if not _allowed_keys(value, {"type"}, (
+                "text", "hidden_text", "url_pattern", "selector",
+                "state", "network_idle", "timeout_ms")):
+            return False
+        for key in ("text", "hidden_text", "url_pattern", "selector"):
+            if key in value and not _valid_str(value[key], 4096):
+                return False
+        if "state" in value and (value["state"] not in {"visible", "hidden", "attached", "detached"} or
+                                 "selector" not in value):
+            return False
+        if "network_idle" in value and not isinstance(value["network_idle"], bool):
+            return False
+        if "timeout_ms" in value and not _valid_int(value["timeout_ms"], 1, 30000):
+            return False
+        if not any(k in value for k in ("text", "hidden_text", "url_pattern", "selector")) and \
+                value.get("network_idle") is not True:
+            return False
+    elif kind == "network_list":
+        if not _allowed_keys(value, {"type"}, (
+                "since_seq", "url_pattern", "resource_types",
+                "only_errors", "include_headers", "limit")):
+            return False
+        if "since_seq" in value and not _valid_int(value["since_seq"], 0, 2**53 - 1):
+            return False
+        if "url_pattern" in value and not _valid_str(value["url_pattern"], 1024):
+            return False
+        if "resource_types" in value:
+            rtypes = value["resource_types"]
+            if not isinstance(rtypes, list) or len(rtypes) > 32 or \
+                    not all(_valid_str(r, 64) for r in rtypes):
+                return False
+        if "only_errors" in value and not isinstance(value["only_errors"], bool):
+            return False
+        if "include_headers" in value and not isinstance(value["include_headers"], bool):
+            return False
+        if "limit" in value and not _valid_int(value["limit"], 1, 128):
+            return False
+    elif kind == "network_body":
+        if not _allowed_keys(value, {"type", "request_id"}) or not _valid_str(value["request_id"], 256):
+            return False
+    elif kind == "console":
+        if not _allowed_keys(value, {"type"}, ("since_seq", "levels", "limit")):
+            return False
+        if "since_seq" in value and not _valid_int(value["since_seq"], 0, 2**53 - 1):
+            return False
+        if "levels" in value:
+            levels = value["levels"]
+            if not isinstance(levels, list) or len(levels) > 16 or \
+                    not all(_valid_str(l, 32) for l in levels):
+                return False
+        if "limit" in value and not _valid_int(value["limit"], 1, 128):
+            return False
+    elif kind == "screenshot":
+        if in_batch or not _allowed_keys(value, {"type"}, (
+                "full_page", "annotate", "snapshot_id", "ref", "diff_previous")):
+            return False
+        for flag in ("full_page", "annotate", "diff_previous"):
+            if flag in value and not isinstance(value[flag], bool):
+                return False
+        has_ref = _valid_pair(value, "snapshot_id", "ref")
+        if has_ref is None or (has_ref and (value.get("full_page") or value.get("annotate"))):
+            return False
+    elif kind == "diagnose":
+        if not _allowed_keys(value, {"type"}, ("include_webmcp",)):
+            return False
+        if "include_webmcp" in value and not isinstance(value["include_webmcp"], bool):
+            return False
+    elif kind == "batch":
+        if in_batch or not _allowed_keys(value, {"type", "steps"}, ("stop_on_error",)):
+            return False
+        if "stop_on_error" in value and not isinstance(value["stop_on_error"], bool):
+            return False
+        steps = value["steps"]
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
+            return False
+        produced = False
+        for step in steps:
+            if not valid_action(step, in_batch=True):
+                return False
+            if step.get("snapshot_id") == "$last_snapshot" and not produced:
+                return False
+            if step.get("type") in {"snapshot", "find"}:
+                produced = True
+        return True
+    elif kind == "script":
+        if in_batch or not _allowed_keys(value, {"type", "code"}, ("timeout_ms",)):
+            return False
+        if not _valid_str(value["code"], 32768) or not value["code"].strip():
+            return False
+        if "timeout_ms" in value and not _valid_int(value["timeout_ms"], 1, 30000):
+            return False
+    elif kind == "webmcp_list":
+        if not _allowed_keys(value, {"type"}):
+            return False
+    elif kind == "webmcp_invoke":
+        if not _allowed_keys(value, {"type", "name"}, ("arguments",)):
+            return False
+        if not _valid_str(value["name"], 256):
+            return False
+        if "arguments" in value:
+            args = value["arguments"]
+            if not isinstance(args, dict) or len(json.dumps(args).encode("utf-8")) > 65536:
+                return False
+    else:
+        return False
+    if not in_batch and value.get("snapshot_id") == "$last_snapshot":
+        return False
     return True
 
 

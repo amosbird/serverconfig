@@ -292,6 +292,26 @@ const cases = [
         assert.equal(f.native.port, f.ports[0]);
         f.native.stop();
     }],
+    ["resetReconnect clears exhausted state and re-establishes readiness", async () => {
+        const f = nativeFixture();
+        f.native.reconnectAttempts = f.native.maxReconnectAttempts;
+        f.native.reconnectExhausted = true;
+        const ready = f.native.resetReconnect();
+        assert.equal(f.native.reconnectExhausted, false);
+        assert.equal(f.native.reconnectAttempts, 0);
+        f.ports[0].bootstrap();
+        const prepare = await f.ports[0].next("browser_executor_prepare");
+        f.ports[0].reply(prepare, {browser_boot_id: BOOT.browser_boot_id, native_connection_id: "native-reset",
+            protocol_version: 10, primary_profile: true});
+        const readyMsg = await f.ports[0].next("browser_executor_ready");
+        f.ports[0].reply(readyMsg, {browser_boot_id: BOOT.browser_boot_id, native_connection_id: "native-reset",
+            protocol_version: 10, ready: true});
+        const state = await ready;
+        assert.equal(state.ready, true);
+        assert.equal(state.native_connection_id, "native-reset");
+        assert.equal(f.native.browserExecutorStatus.phase, "ready");
+        f.native.stop();
+    }],
 ];
 for (const stage of ["prepare", "ready"]) {
     const valid = stage === "prepare" ? {browser_boot_id: BOOT.browser_boot_id,

@@ -377,5 +377,128 @@ const cases = [
         assert.equal(f.calls.filter(call => call.name === "native.ordinary_open_completion" &&
             call.args[0].request_id === "quota-ordinary" && call.args[0].completion === "not_applied").length, 1);
     }],
+    ["recoverable engine error preserves engine lease and debugger attachment", async () => {
+        const f = fixture({globalAutomation: true, officialEngine: true}); setup(f); await f.ready();
+        const first = action(f, {type: "snapshot"});
+        await f.executor.execute(first);
+        const opensBefore = f.calls.filter(call => call.name === "native.engine_open").length;
+        const detachesBefore = f.calls.filter(call => call.name === "debugger.detach").length;
+        const closesBefore = f.calls.filter(call => call.name === "native.engine_close").length;
+        f.hooks["native.engine_execute"] = async () => ({
+            ok: false, result: null, error: "Timeout 5000ms exceeded waiting for text",
+        });
+        const failing = action(f, {type: "wait", text: "never-appears", timeout_ms: 500});
+        await assert.rejects(f.executor.execute(failing), /Timeout 5000ms exceeded/);
+        assert.equal(f.executor.effects[f.executor.effectKey(failing)].completion, "not_applied");
+        assert.equal(f.calls.filter(call => call.name === "debugger.detach").length, detachesBefore);
+        assert.equal(f.calls.filter(call => call.name === "native.engine_close").length, closesBefore);
+        assert.equal(f.executor.engineSessions.size, 1);
+        // Subsequent action reuses the exact same engine lease without re-opening or re-attaching.
+        delete f.hooks["native.engine_execute"];
+        const followup = action(f, {type: "console"});
+        await f.executor.execute(followup);
+        assert.equal(f.calls.filter(call => call.name === "native.engine_open").length, opensBefore);
+        assert.equal(f.executor.effects[f.executor.effectKey(followup)].completion, "applied");
+        await f.executor.setAutomation(false);
+    }],
+    ["screenshot failure still retires engine lease and detaches debugger before receipt", async () => {
+        const f = fixture({globalAutomation: true, officialEngine: true}); setup(f); await f.ready();
+        const first = action(f, {type: "text"});
+        await f.executor.execute(first);
+        const startIndex = f.calls.length;
+        f.hooks["native.engine_execute"] = async () => ({
+            ok: false, result: null, error: "Page.captureScreenshot failed",
+        });
+        const shot = action(f, {type: "screenshot", full_page: false});
+        await assert.rejects(f.executor.execute(shot), /captureScreenshot failed/);
+        const afterCalls = f.calls.slice(startIndex).map(call => call.name);
+        const closeIdx = afterCalls.indexOf("native.engine_close");
+        const detachIdx = afterCalls.indexOf("debugger.detach");
+        const receiptIdx = afterCalls.indexOf("native.executor_completion");
+        assert.ok(closeIdx !== -1 && closeIdx < receiptIdx, `expected engine_close before receipt: ${afterCalls}`);
+        assert.ok(detachIdx !== -1 && detachIdx < receiptIdx, `expected debugger.detach before receipt: ${afterCalls}`);
+        assert.equal(f.executor.engineSessions.size, 0);
+        delete f.hooks["native.engine_execute"];
+        await f.executor.setAutomation(false);
+    }],
+    ["idle auto-detach closes engine and detaches debugger then transparently reattaches", async () => {
+        const f = fixture({globalAutomation: true, officialEngine: true}); setup(f); await f.ready();
+        f.executor.setIdleDetachMs(15);
+        await f.executor.execute(action(f, {type: "text"}));
+        assert.equal(f.executor.engineSessions.size, 1);
+        await new Promise(resolve => setTimeout(resolve, 60));
+        await f.executor.localTail;
+        assert.equal(f.executor.engineSessions.size, 0);
+        assert.ok(f.calls.some(call => call.name === "debugger.detach"));
+        // Next action reattaches and opens a fresh engine lease cleanly.
+        const opensBefore = f.calls.filter(call => call.name === "native.engine_open").length;
+        const next = action(f, {type: "text"});
+        await f.executor.execute(next);
+        assert.equal(f.calls.filter(call => call.name === "native.engine_open").length, opensBefore + 1);
+        assert.equal(f.executor.effects[f.executor.effectKey(next)].completion, "applied");
+        // Incoming execute racing an in-flight idle detach awaits detach and reattaches cleanly.
+        const detachStarted = deferred();
+        const allowDetach = deferred();
+        f.hooks["debugger.detach"] = async () => {
+            detachStarted.resolve();
+            await allowDetach.promise;
+        };
+        await detachStarted.promise;
+        const racing = action(f, {type: "text"});
+        const racingPromise = f.executor.execute(racing);
+        allowDetach.resolve();
+        await racingPromise;
+        delete f.hooks["debugger.detach"];
+        assert.equal(f.executor.effects[f.executor.effectKey(racing)].completion, "applied");
+        f.executor.setIdleDetachMs(0);
+        await f.executor.setAutomation(false);
+    }],
+    ["extended modern actions are validated and focusWorkTab activates materialized tab", async () => {
+        const f = fixture({globalAutomation: true, officialEngine: true}); setup(f); await f.ready();
+        const batch = action(f, {
+            type: "batch",
+            steps: [
+                {type: "navigate", url: "https://example.test/form"},
+                {type: "snapshot", interactive: true, compact: true},
+                {type: "click", snapshot_id: "$last_snapshot", ref: "e1"},
+            ],
+            stop_on_error: true,
+        });
+        await f.executor.execute(batch);
+        assert.equal(f.executor.effects[f.executor.effectKey(batch)].completion, "applied");
+        for (const extra of [
+            {type: "find", query: "Submit", role: "button", max_results: 5},
+            {type: "type", snapshot_id: "s1", ref: "e1", text: "hello", delay_ms: 10, clear: true},
+            {type: "drag", snapshot_id: "s1", from_ref: "e1", to_ref: "e2"},
+            {type: "upload", snapshot_id: "s1", ref: "e2", files: [{name: "a.txt", mime_type: "text/plain", content_base64: "aGk="}]},
+            {type: "history", direction: "reload"},
+            {type: "dialog", accept: true, prompt_text: "ok"},
+            {type: "emulate", color_scheme: "dark"},
+            {type: "diagnose", include_webmcp: true},
+            {type: "script", code: "return await page.text();", timeout_ms: 5000},
+            {type: "webmcp_list"},
+            {type: "webmcp_invoke", name: "search", arguments: {q: "test"}},
+        ]) {
+            const op = action(f, extra);
+            await f.executor.execute(op);
+            assert.equal(f.executor.effects[f.executor.effectKey(op)].completion, "applied", extra.type);
+        }
+        // Invalid nested batch or upload path traversal is rejected before execution.
+        await assert.rejects(f.executor.execute(action(f, {
+            type: "batch", steps: [{type: "batch", steps: [{type: "text"}]}],
+        })), /Invalid engine action/);
+        await assert.rejects(f.executor.execute(action(f, {
+            type: "upload", snapshot_id: "s1", ref: "e1",
+            files: [{name: "../etc/passwd", mime_type: "text/plain", content_base64: "YQ=="}],
+        })), /Invalid engine action/);
+        // focusWorkTab activates the exact materialized work tab for human inspection.
+        const popup = f.executor.popupState();
+        const remoteInfo = popup.remotes.find(r => r.remote_key === "remote");
+        assert.equal(typeof remoteInfo.tab_id, "number");
+        const focused = await f.executor.focusWorkTab("remote");
+        assert.equal(focused.automation_on, true);
+        assert.equal(f.tabs.get(remoteInfo.tab_id).active, true);
+        await f.executor.setAutomation(false);
+    }],
 ];
 runCases(cases).catch(error => { console.error(error); process.exitCode = 1; });

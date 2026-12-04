@@ -1,4 +1,5 @@
 const toggle = document.getElementById("toggle");
+const reconnectBtn = document.getElementById("reconnect");
 const state = document.getElementById("state");
 const error = document.getElementById("error");
 const list = document.getElementById("workbenches");
@@ -8,6 +9,7 @@ let generation = 0;
 async function control(action, details = {}) {
     const current = ++generation;
     toggle.disabled = action === "stop";
+    if (reconnectBtn) reconnectBtn.disabled = action === "reconnect";
     if (action === "start") automationOn = true;
     try {
         const response = await chrome.runtime.sendMessage({control: action, ...details});
@@ -17,6 +19,7 @@ async function control(action, details = {}) {
         stopPending = response.stop_pending === true;
         toggle.textContent = stopPending ? "Retry Stop" : automationOn ? "Stop automation" : "Start automation";
         const executorPhase = response.browser_executor?.phase;
+        if (reconnectBtn) reconnectBtn.hidden = executorPhase !== "unavailable";
         state.textContent = stopPending ? "Automation off locally · Stop not saved · retry before restarting" :
             response.preference_pending ? "Automation preference pending · browser work blocked" :
             !automationOn ? "Automation off · pages remain open" :
@@ -29,9 +32,19 @@ async function control(action, details = {}) {
             const status = remote.creation_unknown ?
                 "Error: tab creation unknown. Inspect the partial tab; no automatic retry." :
                 remote.cleanup_pending ? "Error: debugger cleanup pending" :
-                !automationOn ? "Off" : remote.error ? `Error: ${remote.error}` : remote.agreed ? "Ready" :
+                !automationOn ? "Off" : remote.error ? `Error: ${remote.error}` :
+                remote.active_action ? `Running ${remote.active_action}` :
+                remote.agreed ? "Ready" :
                 remote.connected ? "Unavailable / preparing" : "Disconnected";
             item.textContent = `${remote.display}: ${status}`;
+            if (typeof remote.tab_id === "number") {
+                const inspect = document.createElement("button");
+                inspect.textContent = "Inspect work tab";
+                inspect.addEventListener("click", () => {
+                    control("focus_work_tab", {remote_key: remote.remote_key});
+                });
+                item.append(inspect);
+            }
             if (remote.creation_unknown) {
                 const recover = document.createElement("button");
                 recover.textContent = "Abandon unknown preparation";
@@ -48,8 +61,12 @@ async function control(action, details = {}) {
     } catch (failure) {
         if (current === generation) error.textContent = failure.message;
     } finally {
-        if (current === generation) toggle.disabled = false;
+        if (current === generation) {
+            toggle.disabled = false;
+            if (reconnectBtn) reconnectBtn.disabled = false;
+        }
     }
 }
 toggle.addEventListener("click", () => control(automationOn || stopPending ? "stop" : "start"));
+if (reconnectBtn) reconnectBtn.addEventListener("click", () => control("reconnect"));
 control("status");

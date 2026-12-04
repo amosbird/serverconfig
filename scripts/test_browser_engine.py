@@ -373,6 +373,58 @@ class EngineBrokerTest(BrowserPeerBrokerTest):
         with self.assertRaises(ValueError):
             broker.handle_request(self.request("executor_completion", {**payload, "error": "changed"}))
 
+    def test_extended_valid_action_bounds(self):
+        valid_cases = [
+            {"type": "snapshot", "interactive": True, "compact": True, "depth": 4, "diff": True, "max_chars": 8000},
+            {"type": "text", "selector": "main", "format": "markdown", "offset": 0, "limit": 4000},
+            {"type": "click", "x": 120, "y": 40, "button": "right", "click_count": 2, "modifiers": ["Shift"]},
+            {"type": "press", "key": "Escape"},
+            {"type": "scroll", "x": 0, "y": 400, "snapshot_id": "s1", "ref": "e3"},
+            {"type": "wait", "selector": "#done", "state": "visible", "network_idle": True, "timeout_ms": 5000},
+            {"type": "network_list", "since_seq": 3, "only_errors": True, "include_headers": True, "limit": 20},
+            {"type": "console", "since_seq": 1, "levels": ["error", "warn"], "limit": 10},
+            {"type": "screenshot", "full_page": False, "annotate": True, "diff_previous": True},
+            {"type": "find", "query": "Save", "role": "button", "regex": False, "max_results": 10},
+            {"type": "type", "snapshot_id": "s1", "ref": "e2", "text": "hello", "delay_ms": 10, "clear": True},
+            {"type": "drag", "snapshot_id": "s1", "from_ref": "e1", "to_ref": "e2"},
+            {"type": "upload", "snapshot_id": "s1", "ref": "e4", "files": [
+                {"name": "note.txt", "mime_type": "text/plain", "content_base64": "aGk="}
+            ]},
+            {"type": "history", "direction": "back"},
+            {"type": "dialog", "accept": True, "prompt_text": "yes"},
+            {"type": "emulate", "color_scheme": "dark", "reduced_motion": "reduce"},
+            {"type": "diagnose", "include_webmcp": True},
+            {"type": "batch", "steps": [
+                {"type": "navigate", "url": "https://example.org/a"},
+                {"type": "snapshot", "interactive": True},
+                {"type": "click", "snapshot_id": "$last_snapshot", "ref": "e1"},
+            ], "stop_on_error": True},
+            {"type": "script", "code": "return await page.text();", "timeout_ms": 5000},
+            {"type": "webmcp_list"},
+            {"type": "webmcp_invoke", "name": "search", "arguments": {"q": "rust"}},
+        ]
+        for action in valid_cases:
+            with self.subTest(valid=action["type"]):
+                self.assertTrue(host.valid_action(action))
+
+        invalid_cases = [
+            {"type": "navigate", "url": "https://example.org"},  # navigate only inside batch
+            {"type": "click"},  # neither ref nor x/y
+            {"type": "wait"},  # no condition
+            {"type": "upload", "snapshot_id": "s1", "ref": "e1", "files": [
+                {"name": "../secret", "mime_type": "text/plain", "content_base64": "YQ=="}
+            ]},
+            {"type": "batch", "steps": [{"type": "batch", "steps": [{"type": "text"}]}]},
+            {"type": "batch", "steps": [{"type": "screenshot", "full_page": False}]},
+            {"type": "batch", "steps": [{"type": "script", "code": "return 1;"}]},
+            {"type": "batch", "steps": [{"type": "click", "snapshot_id": "$last_snapshot", "ref": "e1"}]},
+            {"type": "script", "code": "   "},
+            {"type": "emulate"},
+        ]
+        for action in invalid_cases:
+            with self.subTest(invalid=action):
+                self.assertFalse(host.valid_action(action))
+
 
 class EngineSocketTest(unittest.TestCase):
     def test_official_engine_inherited_fd_bootstrap_and_bounded_close(self):

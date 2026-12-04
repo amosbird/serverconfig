@@ -62,23 +62,249 @@ async function bounded(task, label, timeoutMs = API_TIMEOUT_MS) {
     }
 }
 
-function validEngineAction(action) {
-    const fields = {snapshot: [], text: [], click: ["snapshot_id", "ref"],
-        fill: ["snapshot_id", "ref", "value"], press: ["snapshot_id", "ref", "key"],
-        select: ["snapshot_id", "ref", "values"], check: ["snapshot_id", "ref", "checked"],
-        hover: ["snapshot_id", "ref"], scroll: ["x", "y"], evaluate: ["expression"],
-        wait: ["text", "timeout_ms"], network_list: [], network_body: ["request_id"],
-        console: [], screenshot: ["full_page"]};
-    const keys = fields[action?.type];
-    if (!keys || !exactFields(action, ["type", ...keys])) return false;
-    return keys.every(key => {
-        const value = action[key];
-        if (["checked", "full_page"].includes(key)) return typeof value === "boolean";
-        if (["x", "y", "timeout_ms"].includes(key)) return Number.isSafeInteger(value) &&
-            (key !== "timeout_ms" || value >= 1 && value <= 30000);
-        if (key === "values") return Array.isArray(value) && value.every(v => typeof v === "string");
-        return typeof value === "string" && (key === "value" || value.length > 0);
-    });
+const VALID_TEXT_FORMATS = new Set(["plain", "markdown"]);
+const VALID_MOUSE_BUTTONS = new Set(["left", "right", "middle"]);
+const VALID_KEY_MODIFIERS = new Set(["Alt", "Control", "Meta", "Shift"]);
+const VALID_HISTORY_DIRS = new Set(["back", "forward", "reload"]);
+const VALID_WAIT_STATES = new Set(["visible", "hidden", "attached", "detached"]);
+const VALID_COLOR_SCHEMES = new Set(["light", "dark", "no_preference"]);
+const VALID_REDUCED_MOTIONS = new Set(["reduce", "no_preference"]);
+const LAST_SNAPSHOT_SENTINEL = "$last_snapshot";
+const FATAL_ENGINE_ERROR_RE = /Lease disconnected|Operation deadline exceeded|Additional page announced|Authorized page closed|Browser transport disconnected|unchanged authorized page|Screenshot failed|Child frame attached/i;
+
+function allowedKeys(value, required, optional = []) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const allowed = new Set([...required, ...optional]);
+    return required.every(k => Object.hasOwn(value, k)) &&
+        Object.keys(value).every(k => allowed.has(k));
+}
+function validStr(value, maxBytes = 65536, allowEmpty = false) {
+    if (typeof value !== "string") return false;
+    if (!allowEmpty && !value.length) return false;
+    return new TextEncoder().encode(value).length <= maxBytes;
+}
+function validInt(value, min, max) {
+    return Number.isSafeInteger(value) && value >= min && value <= max;
+}
+function validPair(obj, keyA, keyB) {
+    const hasA = Object.hasOwn(obj, keyA);
+    const hasB = Object.hasOwn(obj, keyB);
+    if (hasA !== hasB) return null;
+    if (!hasA) return false;
+    return validStr(obj[keyA]) && validStr(obj[keyB]) ? true : null;
+}
+function validHttpUrlString(url) {
+    if (!validStr(url, 32768) || /\s|[\x00-\x1f]/.test(url)) return false;
+    try {
+        const parsed = new URL(url);
+        return ["http:", "https:"].includes(parsed.protocol) && !parsed.username && !parsed.password &&
+            url.startsWith(`${parsed.protocol}//`);
+    } catch (_) {
+        return false;
+    }
+}
+function validEngineAction(action, inBatch = false) {
+    if (!action || typeof action !== "object" || Array.isArray(action) || typeof action.type !== "string") {
+        return false;
+    }
+    switch (action.type) {
+        case "navigate":
+            return inBatch && exactFields(action, ["type", "url"]) && validHttpUrlString(action.url);
+        case "snapshot": {
+            if (!allowedKeys(action, ["type"], ["interactive", "compact", "depth", "selector",
+                "snapshot_id", "ref", "diff", "max_chars"])) return false;
+            for (const f of ["interactive", "compact", "diff"]) {
+                if (Object.hasOwn(action, f) && typeof action[f] !== "boolean") return false;
+            }
+            if (Object.hasOwn(action, "depth") && !validInt(action.depth, 1, 32)) return false;
+            if (Object.hasOwn(action, "selector") && !validStr(action.selector, 4096)) return false;
+            const hasRef = validPair(action, "snapshot_id", "ref");
+            if (hasRef === null || (hasRef && Object.hasOwn(action, "selector"))) return false;
+            if (Object.hasOwn(action, "max_chars") && !validInt(action.max_chars, 256, 500000)) return false;
+            break;
+        }
+        case "find":
+            if (!allowedKeys(action, ["type", "query"], ["role", "regex", "max_results"])) return false;
+            if (!validStr(action.query, 1024)) return false;
+            if (Object.hasOwn(action, "role") && !validStr(action.role, 128)) return false;
+            if (Object.hasOwn(action, "regex") && typeof action.regex !== "boolean") return false;
+            if (Object.hasOwn(action, "max_results") && !validInt(action.max_results, 1, 200)) return false;
+            break;
+        case "text":
+            if (!allowedKeys(action, ["type"], ["selector", "format", "offset", "limit"])) return false;
+            if (Object.hasOwn(action, "selector") && !validStr(action.selector, 4096)) return false;
+            if (Object.hasOwn(action, "format") && !VALID_TEXT_FORMATS.has(action.format)) return false;
+            if (Object.hasOwn(action, "offset") && !validInt(action.offset, 0, 10000000)) return false;
+            if (Object.hasOwn(action, "limit") && !validInt(action.limit, 1, 500000)) return false;
+            break;
+        case "click": {
+            if (!allowedKeys(action, ["type"], ["snapshot_id", "ref", "x", "y", "button",
+                "click_count", "modifiers"])) return false;
+            const hasRef = validPair(action, "snapshot_id", "ref");
+            if (hasRef === null) return false;
+            const hasX = Object.hasOwn(action, "x");
+            const hasY = Object.hasOwn(action, "y");
+            if (hasX !== hasY) return false;
+            if (hasX && (!validInt(action.x, -100000, 100000) || !validInt(action.y, -100000, 100000))) return false;
+            if (hasRef === hasX) return false;
+            if (Object.hasOwn(action, "button") && !VALID_MOUSE_BUTTONS.has(action.button)) return false;
+            if (Object.hasOwn(action, "click_count") && !validInt(action.click_count, 1, 3)) return false;
+            if (Object.hasOwn(action, "modifiers") && (!Array.isArray(action.modifiers) ||
+                action.modifiers.length > 4 || action.modifiers.some(m => !VALID_KEY_MODIFIERS.has(m)))) return false;
+            break;
+        }
+        case "fill":
+            if (!exactFields(action, ["type", "snapshot_id", "ref", "value"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.ref) || !validStr(action.value, 65536, true)) return false;
+            break;
+        case "type":
+            if (!allowedKeys(action, ["type", "snapshot_id", "ref", "text"], ["delay_ms", "clear"])) return false;
+            if (!validStr(action.snapshot_id) || !validStr(action.ref) || !validStr(action.text, 65536, true)) return false;
+            if (Object.hasOwn(action, "delay_ms") && !validInt(action.delay_ms, 0, 500)) return false;
+            if (Object.hasOwn(action, "clear") && typeof action.clear !== "boolean") return false;
+            break;
+        case "press":
+            if (!allowedKeys(action, ["type", "key"], ["snapshot_id", "ref"])) return false;
+            if (validPair(action, "snapshot_id", "ref") === null || !validStr(action.key, 128)) return false;
+            break;
+        case "select":
+            if (!exactFields(action, ["type", "snapshot_id", "ref", "values"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.ref) ||
+                !Array.isArray(action.values) || action.values.length > 100 ||
+                !action.values.every(v => validStr(v, 4096, true))) return false;
+            break;
+        case "check":
+            if (!exactFields(action, ["type", "snapshot_id", "ref", "checked"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.ref) || typeof action.checked !== "boolean") return false;
+            break;
+        case "hover":
+            if (!exactFields(action, ["type", "snapshot_id", "ref"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.ref)) return false;
+            break;
+        case "scroll":
+            if (!allowedKeys(action, ["type"], ["x", "y", "snapshot_id", "ref"])) return false;
+            if (Object.hasOwn(action, "x") && !validInt(action.x, -100000, 100000)) return false;
+            if (Object.hasOwn(action, "y") && !validInt(action.y, -100000, 100000)) return false;
+            if (validPair(action, "snapshot_id", "ref") === null) return false;
+            break;
+        case "drag":
+            if (!exactFields(action, ["type", "snapshot_id", "from_ref", "to_ref"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.from_ref) || !validStr(action.to_ref)) return false;
+            break;
+        case "upload": {
+            if (!exactFields(action, ["type", "snapshot_id", "ref", "files"]) ||
+                !validStr(action.snapshot_id) || !validStr(action.ref) ||
+                !Array.isArray(action.files) || action.files.length === 0 || action.files.length > 10) return false;
+            let total = 0;
+            for (const f of action.files) {
+                if (!exactFields(f, ["name", "mime_type", "content_base64"]) ||
+                    !validStr(f.name, 255) || /[\\/\0]/.test(f.name) || f.name === "." || f.name === ".." ||
+                    !validStr(f.mime_type, 128) || typeof f.content_base64 !== "string" ||
+                    !/^[A-Za-z0-9+/]*={0,2}$/.test(f.content_base64) || f.content_base64.length % 4 !== 0) return false;
+                const pad = f.content_base64.endsWith("==") ? 2 : f.content_base64.endsWith("=") ? 1 : 0;
+                total += (f.content_base64.length / 4) * 3 - pad;
+                if (total > 256 * 1024) return false;
+            }
+            break;
+        }
+        case "history":
+            if (!exactFields(action, ["type", "direction"]) || !VALID_HISTORY_DIRS.has(action.direction)) return false;
+            break;
+        case "dialog":
+            if (!allowedKeys(action, ["type", "accept"], ["prompt_text"]) || typeof action.accept !== "boolean") return false;
+            if (Object.hasOwn(action, "prompt_text") && !validStr(action.prompt_text, 4096, true)) return false;
+            break;
+        case "emulate":
+            if (!allowedKeys(action, ["type"], ["color_scheme", "reduced_motion"])) return false;
+            if (!Object.hasOwn(action, "color_scheme") && !Object.hasOwn(action, "reduced_motion")) return false;
+            if (Object.hasOwn(action, "color_scheme") && !VALID_COLOR_SCHEMES.has(action.color_scheme)) return false;
+            if (Object.hasOwn(action, "reduced_motion") && !VALID_REDUCED_MOTIONS.has(action.reduced_motion)) return false;
+            break;
+        case "evaluate":
+            if (!exactFields(action, ["type", "expression"]) || !validStr(action.expression)) return false;
+            break;
+        case "wait":
+            if (!allowedKeys(action, ["type"], ["text", "hidden_text", "url_pattern", "selector",
+                "state", "network_idle", "timeout_ms"])) return false;
+            for (const k of ["text", "hidden_text", "url_pattern", "selector"]) {
+                if (Object.hasOwn(action, k) && !validStr(action[k], 4096)) return false;
+            }
+            if (Object.hasOwn(action, "state") && (!VALID_WAIT_STATES.has(action.state) ||
+                !Object.hasOwn(action, "selector"))) return false;
+            if (Object.hasOwn(action, "network_idle") && typeof action.network_idle !== "boolean") return false;
+            if (Object.hasOwn(action, "timeout_ms") && !validInt(action.timeout_ms, 1, 30000)) return false;
+            if (!["text", "hidden_text", "url_pattern", "selector"].some(k => Object.hasOwn(action, k)) &&
+                action.network_idle !== true) return false;
+            break;
+        case "network_list":
+            if (!allowedKeys(action, ["type"], ["since_seq", "url_pattern", "resource_types",
+                "only_errors", "include_headers", "limit"])) return false;
+            if (Object.hasOwn(action, "since_seq") && !validInt(action.since_seq, 0, Number.MAX_SAFE_INTEGER)) return false;
+            if (Object.hasOwn(action, "url_pattern") && !validStr(action.url_pattern, 1024)) return false;
+            if (Object.hasOwn(action, "resource_types") && (!Array.isArray(action.resource_types) ||
+                action.resource_types.length > 32 || !action.resource_types.every(r => validStr(r, 64)))) return false;
+            if (Object.hasOwn(action, "only_errors") && typeof action.only_errors !== "boolean") return false;
+            if (Object.hasOwn(action, "include_headers") && typeof action.include_headers !== "boolean") return false;
+            if (Object.hasOwn(action, "limit") && !validInt(action.limit, 1, 128)) return false;
+            break;
+        case "network_body":
+            if (!exactFields(action, ["type", "request_id"]) || !validStr(action.request_id, 256)) return false;
+            break;
+        case "console":
+            if (!allowedKeys(action, ["type"], ["since_seq", "levels", "limit"])) return false;
+            if (Object.hasOwn(action, "since_seq") && !validInt(action.since_seq, 0, Number.MAX_SAFE_INTEGER)) return false;
+            if (Object.hasOwn(action, "levels") && (!Array.isArray(action.levels) ||
+                action.levels.length > 16 || !action.levels.every(l => validStr(l, 32)))) return false;
+            if (Object.hasOwn(action, "limit") && !validInt(action.limit, 1, 128)) return false;
+            break;
+        case "screenshot": {
+            if (inBatch || !allowedKeys(action, ["type"], ["full_page", "annotate", "snapshot_id",
+                "ref", "diff_previous"])) return false;
+            for (const f of ["full_page", "annotate", "diff_previous"]) {
+                if (Object.hasOwn(action, f) && typeof action[f] !== "boolean") return false;
+            }
+            const hasRef = validPair(action, "snapshot_id", "ref");
+            if (hasRef === null || (hasRef && (action.full_page || action.annotate))) return false;
+            break;
+        }
+        case "diagnose":
+            if (!allowedKeys(action, ["type"], ["include_webmcp"])) return false;
+            if (Object.hasOwn(action, "include_webmcp") && typeof action.include_webmcp !== "boolean") return false;
+            break;
+        case "batch": {
+            if (inBatch || !allowedKeys(action, ["type", "steps"], ["stop_on_error"])) return false;
+            if (Object.hasOwn(action, "stop_on_error") && typeof action.stop_on_error !== "boolean") return false;
+            if (!Array.isArray(action.steps) || action.steps.length === 0 || action.steps.length > 20) return false;
+            let produced = false;
+            for (const step of action.steps) {
+                if (!validEngineAction(step, true)) return false;
+                if (step.snapshot_id === LAST_SNAPSHOT_SENTINEL && !produced) return false;
+                if (step.type === "snapshot" || step.type === "find") produced = true;
+            }
+            return true;
+        }
+        case "script":
+            if (inBatch || !allowedKeys(action, ["type", "code"], ["timeout_ms"])) return false;
+            if (!validStr(action.code, 32768) || !action.code.trim()) return false;
+            if (Object.hasOwn(action, "timeout_ms") && !validInt(action.timeout_ms, 1, 30000)) return false;
+            break;
+        case "webmcp_list":
+            if (!exactFields(action, ["type"])) return false;
+            break;
+        case "webmcp_invoke":
+            if (!allowedKeys(action, ["type", "name"], ["arguments"]) || !validStr(action.name, 256)) return false;
+            if (Object.hasOwn(action, "arguments")) {
+                if (!action.arguments || typeof action.arguments !== "object" || Array.isArray(action.arguments) ||
+                    new TextEncoder().encode(JSON.stringify(action.arguments)).length > 65536) return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    return inBatch || action.snapshot_id !== LAST_SNAPSHOT_SENTINEL;
+}
+function isFatalEngineReply(action, errorMessage) {
+    return action?.type === "screenshot" || FATAL_ENGINE_ERROR_RE.test(String(errorMessage || ""));
 }
 function engineBinding(payload) {
     return {remote_key: payload.remote_key, connection_id: payload.connection_id,
@@ -160,6 +386,76 @@ class WorkspaceExecutor {
         this.removedActiveTabs = new Set();
         this.activeBoot = null;
         this.manualControls = false;
+        this.idleDetachMs = 0;
+        this.idleDetachTimers = new Map();
+        this.activeActions = new Map();
+    }
+
+    setIdleDetachMs(ms) {
+        this.idleDetachMs = Number.isSafeInteger(ms) && ms > 0 ? ms : 0;
+        if (this.idleDetachMs === 0) {
+            for (const key of [...this.idleDetachTimers.keys()]) this.clearIdleDetach(key);
+        }
+    }
+    clearIdleDetach(remoteKey) {
+        const timer = this.idleDetachTimers.get(remoteKey);
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            this.idleDetachTimers.delete(remoteKey);
+        }
+    }
+    scheduleIdleDetach(record) {
+        if (!record || this.idleDetachMs <= 0 || !record.attached) return;
+        const key = record.remote_key;
+        this.clearIdleDetach(key);
+        const timer = setTimeout(() => {
+            this.idleDetachTimers.delete(key);
+            if (this.recordFor(key) !== record || !record.attached) return;
+            const busy = [...this.operations.values()].some(op =>
+                this.recordFor(op.payload.remote_key) === record);
+            if (busy) return;
+            this.closeEngine(record);
+            if (record.attachment) record.attachment.idle = true;
+            this.detach(record, record.attachment).catch(error => this.reportAdvisoryError(error));
+            this.updateBadge();
+        }, this.idleDetachMs);
+        timer?.unref?.();
+        this.idleDetachTimers.set(key, timer);
+    }
+    updateBadge() {
+        const actionApi = this.chrome?.action;
+        if (!actionApi?.setBadgeText) return;
+        try {
+            let text = "";
+            let color = "#64748b";
+            if (this.activeActions.size > 0) {
+                text = "...";
+                color = "#7c3aed";
+            } else if (!this.automationOn && this.preferenceReady) {
+                text = "OFF";
+                color = "#64748b";
+            } else if (this.lastError || this.browserExecutorStatus?.phase === "unavailable") {
+                text = "!";
+                color = "#dc2626";
+            }
+            Promise.resolve(actionApi.setBadgeText({text})).catch(() => {});
+            if (text && actionApi.setBadgeBackgroundColor) {
+                Promise.resolve(actionApi.setBadgeBackgroundColor({color})).catch(() => {});
+            }
+        } catch (_) {}
+    }
+    async focusWorkTab(remoteKey) {
+        if (!text(remoteKey)) fail("invalid_command", "Select a workbench to inspect");
+        const record = this.recordFor(remoteKey);
+        if (!record || !Number.isInteger(record.tab_id)) {
+            fail("stale_page", "No materialized work tab for this workbench yet");
+        }
+        await this.api(() => this.chrome.tabs.update(record.tab_id, {active: true}), "focus work tab");
+        if (Number.isInteger(record.window_id) && this.chrome.windows?.update) {
+            await this.api(() => this.chrome.windows.update(record.window_id, {focused: true}),
+                "focus work tab window");
+        }
+        return this.popupState();
     }
 
     api(task, label) { return bounded(task, label); }
@@ -510,6 +806,7 @@ class WorkspaceExecutor {
             Number.isSafeInteger(record.tab_id) && record.phase !== "disabled" && record.tab_id === tabId);
     }
     closeAuthorization(record, phase) {
+        this.clearIdleDetach(record.remote_key);
         this.closeEngine(record);
         this.bumpControl(record.remote_key);
         const token = this.attachments.get(record.tab_id);
@@ -771,6 +1068,7 @@ class WorkspaceExecutor {
     }
     setBrowserExecutorStatus(status) {
         this.browserExecutorStatus = clone(status);
+        this.updateBadge();
     }
     popupState() {
         return {ok: true, automation_on: this.automationOn, preference_pending: this.preferencePending,
@@ -778,18 +1076,25 @@ class WorkspaceExecutor {
             stop_pending: this.automationInhibited && this.preferencePending,
             error: this.lastError || this.browserExecutorStatus.error,
             cleanup_pending: [...this.attachments.values()].some(token => token.cleanup),
-            remotes: [...this.remotes.values()].map(remote => ({
-            remote_key: remote.remote_key, principal_id: remote.principal_id,
-            display: remote.display_name || remote.connection_display_name || remote.owner_display?.workbench_name || "Abush",
-            connected: remote.connected, state: this.state(remote.remote_key),
-            error: this.remoteErrors.get(remote.remote_key) || null,
-            creation_unknown: Object.entries(this.creations).some(([key, entry]) =>
-                entry.phase === "unknown" && (key.endsWith(`\0${remote.remote_key}`) ||
-                    entry.identity === this.stableIdentity(remote))),
-            agreed: this.recordEnabledAgreed(remote.remote_key),
-            cleanup_pending: [...this.attachments.values()].some(token =>
-                token.record.remote_key === remote.remote_key && token.cleanup),
-        }))};
+            remotes: [...this.remotes.values()].map(remote => {
+                const record = this.recordFor(remote.remote_key);
+                const activeAction = this.activeActions.get(remote.remote_key) || null;
+                return {
+                    remote_key: remote.remote_key, principal_id: remote.principal_id,
+                    display: remote.display_name || remote.connection_display_name || remote.owner_display?.workbench_name || "Abush",
+                    connected: remote.connected, state: this.state(remote.remote_key),
+                    error: this.remoteErrors.get(remote.remote_key) || null,
+                    creation_unknown: Object.entries(this.creations).some(([key, entry]) =>
+                        entry.phase === "unknown" && (key.endsWith(`\0${remote.remote_key}`) ||
+                            entry.identity === this.stableIdentity(remote))),
+                    agreed: this.recordEnabledAgreed(remote.remote_key),
+                    cleanup_pending: [...this.attachments.values()].some(token =>
+                        token.record.remote_key === remote.remote_key && token.cleanup),
+                    ...(Number.isInteger(record?.tab_id) ? {tab_id: record.tab_id} : {}),
+                    ...(record?.attached ? {attached: true} : {}),
+                    ...(activeAction ? {active_action: activeAction} : {}),
+                };
+            })};
     }
     async setAutomation(on, ready = null) {
         if (typeof on !== "boolean") fail("invalid_command", "Expected global automation preference");
@@ -1971,7 +2276,7 @@ class WorkspaceExecutor {
                         this.effects[this.effectKey(current.payload)]?.phase !== "dispatched")) {
                     throw new Error("CDP page command requires a current accepted operation");
                 }
-                if (/^(Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog)|Input\.|DOM\.(focus|scrollIntoViewIfNeeded)|Runtime\.(evaluate|callFunctionOn))/.test(method)) {
+                if (/^(Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog)|Input\.|DOM\.(focus|scrollIntoViewIfNeeded)|Emulation\.setEmulatedMedia|Runtime\.(evaluate|callFunctionOn))/.test(method)) {
                     current.dispatched = true;
                 }
                 return this.chrome.debugger.sendCommand(source, method, params);
@@ -2013,15 +2318,29 @@ class WorkspaceExecutor {
     }
     async performExecute(key, op, entry) {
         let error;
+        let activeRecord = null;
+        const remoteKey = op.payload.remote_key;
+        const actionName = op.payload.command.command === "navigate" ?
+            "navigate" : (op.payload.command.action?.type || "action");
+        this.clearIdleDetach(remoteKey);
+        this.activeActions.set(remoteKey, actionName);
+        this.updateBadge();
         try {
             await this.persistWal();
             const record = this.authorization(op.payload, op);
+            activeRecord = record;
             await this.materialize(record, op);
             this.authorization(op.payload, op);
             op.tab_id = record.tab_id;
             await this.validateTab(record);
             this.authorization(op.payload, op);
             if (!record.attached) {
+                const pendingAttachment = this.attachments.get(record.tab_id);
+                if (pendingAttachment?.idle && pendingAttachment.detaching &&
+                        pendingAttachment.record === record) {
+                    await this.api(() => pendingAttachment.detaching, "wait for idle debugger detach");
+                    this.authorization(op.payload, op);
+                }
                 if (this.attachments.has(record.tab_id)) {
                     fail("operation_conflict", "Debugger attachment or cleanup is still pending");
                 }
@@ -2064,12 +2383,22 @@ class WorkspaceExecutor {
             this.authorization(op.payload, op);
             const result = await this.executeEngine(record, op);
             this.authorization(op.payload, op);
-            if (result?.ok !== true || !validEngineResult(result.result) || result.error !== null) {
+            if (result?.ok === true && validEngineResult(result.result) && result.error === null) {
+                entry.result = clone(result.result);
+                entry.error = null;
+                entry.completion = "applied";
+            } else if (result?.ok === false && result.result === null &&
+                    typeof result.error === "string" && result.error.length > 0 &&
+                    !isFatalEngineReply(op.payload.command.action, result.error)) {
+                // Recoverable action failure (e.g. wait timeout, stale ref, JS error, TOCTOU):
+                // record durable terminal outcome without tearing down the lease or debugger.
+                error = new Error(result.error);
+                entry.completion = op.dispatched ? "unknown" : "not_applied";
+                entry.result = null;
+                entry.error = result.error;
+            } else {
                 throw new Error(result?.error || "Invalid engine output");
             }
-            entry.result = clone(result.result);
-            entry.error = null;
-            entry.completion = "applied";
         } catch (failure) {
             error = failure;
             op.cancelled = true;
@@ -2093,6 +2422,15 @@ class WorkspaceExecutor {
             await this.deliverEffect(key);
         } finally {
             this.operations.delete(key);
+            if (this.activeActions.get(remoteKey) === actionName) {
+                this.activeActions.delete(remoteKey);
+            }
+            if (activeRecord && activeRecord.attached &&
+                    ![...this.operations.values()].some(other =>
+                        this.recordFor(other.payload.remote_key) === activeRecord)) {
+                this.scheduleIdleDetach(activeRecord);
+            }
+            this.updateBadge();
         }
         if (cleanupError) throw cleanupError;
         if (error) throw error;

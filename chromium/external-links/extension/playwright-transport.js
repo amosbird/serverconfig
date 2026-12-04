@@ -47,6 +47,8 @@
     const FRAME_FILTER = [{type: "iframe", exclude: false}, {exclude: true}];
     const copy = value => JSON.parse(JSON.stringify(value));
     const utf8Bytes = text => new TextEncoder().encode(text).length;
+    const exceedsLimit = (text, limit = MAX_CDP_MESSAGE_BYTES) =>
+        text.length > limit || (text.length * 3 > limit && utf8Bytes(text) > limit);
     const truncateString = (value, maxBytes = MAX_CDP_STRING_BYTES) => {
         if (typeof value !== "string" || value.length * 3 <= maxBytes && utf8Bytes(value) <= maxBytes) {
             return value;
@@ -473,7 +475,7 @@
                     throw new Error("CDP session detached before response");
                 }
                 const reply = {...response, result};
-                if (utf8Bytes(JSON.stringify(reply)) > MAX_CDP_MESSAGE_BYTES) {
+                if (exceedsLimit(JSON.stringify(reply))) {
                     throw new Error(`CDP response exceeds 1 MiB native transport limit (${method})`);
                 }
                 this.emit(reply, generation);
@@ -539,9 +541,9 @@
             if (size && method === "Network.loadingFinished") size.finished = true;
             if (size && method === "Network.loadingFailed") this.bodies.delete(key);
             let outgoing = {sessionId: parentId, method, params};
-            if (utf8Bytes(JSON.stringify(outgoing)) > MAX_CDP_MESSAGE_BYTES) {
+            if (exceedsLimit(JSON.stringify(outgoing))) {
                 outgoing = {sessionId: parentId, method, params: compactEventParams(method, params)};
-                if (utf8Bytes(JSON.stringify(outgoing)) > MAX_CDP_MESSAGE_BYTES) {
+                if (exceedsLimit(JSON.stringify(outgoing))) {
                     // Never send a >1 MiB CDP event that would crash the shared native messaging port.
                     return;
                 }
