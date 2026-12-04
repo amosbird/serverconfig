@@ -2,5 +2,8 @@
 
 # qtile cmd-obj
 
-# TODO discord doesn't provide a way to land in discord:// url
-discord
+if (($#)); then
+    exec /usr/bin/discord --url -- "$@"
+else
+    exec /usr/bin/discord
+fi

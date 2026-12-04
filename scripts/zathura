@@ -24,8 +24,9 @@ while (($#)); do
     esac
 done
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p /tmp/llpp
-fifoname=$(zathura_getfifo.pl "$pdf")
+fifoname=$("$script_dir/zathura_getfifo.pl" "$pdf")
 if [ -n "$fifoname" ]; then
     echo 'reload' >$fifoname
     if [ -z "$sync" ]; then

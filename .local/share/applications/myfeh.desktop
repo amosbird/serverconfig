@@ -2,5 +2,6 @@
 Version=1.0
 Type=Application
 Terminal=false
-Exec=/home/amos/scripts/myfeh %u
+Exec=/home/amos/scripts/myfeh %f
 Name=feh (Amos Bird fork)
+MimeType=image/apng;image/jpeg;image/png;image/tiff;image/webp;

@@ -2,5 +2,6 @@
 Version=1.0
 Type=Application
 Terminal=false
-Exec=/home/amos/scripts/zathura %u
+Exec=/home/amos/scripts/zathura %f
 Name=llpp (Amos Bird fork)
+MimeType=application/pdf;

@@ -1,6 +1,7 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Terminal=true
+Terminal=false
 Exec=/home/amos/scripts/win-handler.sh %u
 Name=wxwork (Amos Bird fork)
+MimeType=x-scheme-handler/wxwork;x-scheme-handler/wework;

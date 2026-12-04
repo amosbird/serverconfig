@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
 
-pkill feh
+pkill -x feh || true
 
 f=$(realpath "$1")
 
 if [ -d "$f" ]; then
-    cd "$f"
-    perl -e 'use File::Find::Rule; @l = File::Find::Rule->file()->name( qr/\.(?:jpe?g|png)$/i )->in( (".") );  system("feh", "-g", "1280x800", @l);'
+    cd "$f" || exit 1
+    perl -e '
+        use File::Find::Rule;
+        my @l = sort File::Find::Rule->file()->name(qr/\.(?:jpe?g|png|apng|webp|tiff?)$/i)->in(".");
+        exec("feh", "-g", "1280x800", @l) if @l;
+    '
 else
-    cd "$(dirname "$f")"
-    perl -e 'use List::Util qw(first); @l = grep /\.(?:jpe?g|png)$/i, <*>;; $n=@l; $i = first { $l[$_] =~ /\Q$ARGV[0]/ } 0..$#l; system("feh", "-g", "1280x800", @l[$i-$n..$i-1])' "$(basename "$f")"
+    cd "$(dirname "$f")" || exit 1
+    perl -e '
+        use List::Util qw(first);
+        opendir(my $dh, ".") or die $!;
+        my @l = sort grep { -f $_ && /\.(?:jpe?g|png|apng|webp|tiff?)$/i } readdir($dh);
+        closedir($dh);
+        my $n = @l;
+        my $i = first { $l[$_] eq $ARGV[0] } 0..$#l;
+        my @args = defined($i) ? @l[$i-$n..$i-1] : ($ARGV[0]);
+        exec("feh", "-g", "1280x800", @args);
+    ' "$(basename "$f")"
 fi

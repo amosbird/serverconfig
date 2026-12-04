@@ -4,10 +4,14 @@ use strict;
 use warnings;
 use IPC::Run3;
 
-my $engine = $ARGV[0];
+my $engine = $ARGV[0] // '';
+if ( $engine ne '' && $engine !~ m{^https?://} ) {
+    $engine = "https://$engine";
+}
 my $url;
 
 run3 ['xclip', '-selection', 'clipboard', '-o'], \undef, \$url, \undef;
+$url //= '';
 $url =~ s/^\s+|\s+$//g;
 unless ( $url =~ /^https?:\/\// ) {
     $url =~ s/([^A-Za-z0-9])/sprintf("%%%02X", ord($1))/seg;
