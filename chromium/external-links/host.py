@@ -147,11 +147,14 @@ def evaluate(websocket, expression, timeout=1):
     return json.loads(websocket.recv(timeout=timeout))
 
 
-def receive_response(websocket, response_id):
-    while True:
+def receive_response(websocket, response_id, limit=64):
+    for _ in range(limit):
         response = json.loads(websocket.recv(timeout=1))
+        if not isinstance(response, dict):
+            raise ValueError("invalid CDP response")
         if response.get("id") == response_id:
             return response
+    raise TimeoutError("CDP response was not received")
 
 
 def ordinary_debug_port(value=None):
@@ -219,16 +222,6 @@ def _strict_file_url(url):
         not parsed.query
 
 
-def _receive_cdp_response(websocket, response_id, limit=64):
-    for _ in range(limit):
-        response = json.loads(websocket.recv(timeout=1))
-        if not isinstance(response, dict):
-            raise ValueError("invalid CDP response")
-        if response.get("id") == response_id:
-            return response
-    raise TimeoutError("CDP response was not received")
-
-
 def _file_target_applied(target_id, url, port, opener):
     matches = [
         target for target in _load_cdp_targets(port, opener)
@@ -282,7 +275,7 @@ def navigate_ordinary_file(
         ) as websocket:
             request_sent = True
             websocket.send(json.dumps(request))
-            response = _receive_cdp_response(websocket, request["id"])
+            response = receive_response(websocket, request["id"])
         navigation = response.get("result")
         if response.get("error") is not None or not isinstance(navigation, dict) or \
                 not isinstance(navigation.get("frameId"), str) or not navigation["frameId"] or \

@@ -7,8 +7,21 @@ mkdir -p "$(dirname "$host")"
 ln -sf /home/amos/git/serverconfig/chromium/external-links/native-host.json "$host"
 
 if ! "$remote" "$profile" --check; then
+    proc_root=${ABUSH_PROC_ROOT:-/proc}
+    status=0
+    python3 -B -S "$(dirname "$0")/chrome-profile-running.py" \
+        --clean-stale-singleton "$proc_root" "$profile" || status=$?
+    if [[ $status -eq 0 ]]; then
+        if [[ $# -gt 0 ]]; then
+            "$remote" "$profile" "$@" || true
+            qtile cmd-obj -o root -f eval -a 'self.show_scratchpad("webchat")' >/dev/null 2>&1 || true
+        fi
+        exit 0
+    elif [[ $status -ne 1 ]]; then
+        exit "$status"
+    fi
     rm -rf "$profile/Default/Sessions"
-    python3 - "$profile/Default/Preferences" <<'PY'
+    python3 -B -S - "$profile/Default/Preferences" <<'PY'
 import json
 import pathlib
 import sys

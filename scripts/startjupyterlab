@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 
+profile=/home/amos/.jupyterlab-user-data
+if [[ -L $profile/SingletonLock || \
+      -L $profile/SingletonSocket || \
+      -L $profile/SingletonCookie ]]; then
+    proc_root=${ABUSH_PROC_ROOT:-/proc}
+    status=0
+    python3 -B -S "$(dirname "$0")/chrome-profile-running.py" \
+        --clean-stale-singleton "$proc_root" "$profile" || status=$?
+    if [[ $status -gt 1 ]]; then
+        exit "$status"
+    fi
+fi
+
 exec /usr/bin/google-chrome-stable \
-    --user-data-dir=/home/amos/.jupyterlab-user-data \
+    --user-data-dir="$profile" \
     --class=jupyterlab \
     --window-size=7000,7000 \
     --kiosk \

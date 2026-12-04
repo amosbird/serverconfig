@@ -24,10 +24,6 @@ chrome_args=(
     --disable-smooth-scrolling
 )
 
-start_chrome() {
-    "$chrome" "${chrome_args[@]}"
-}
-
 launch_chrome() {
     exec "$chrome" "${chrome_args[@]}"
 }
@@ -36,9 +32,15 @@ update_external_links_profile() {
     "$root/scripts/update-external-links-profile" "$profile"
 }
 
+has_singleton_links() {
+    [[ -L $profile/SingletonLock || \
+       -L $profile/SingletonSocket || \
+       -L $profile/SingletonCookie ]]
+}
+
 profile_is_running() {
     local proc_root=${ABUSH_PROC_ROOT:-/proc}
-    if [[ -L $profile/SingletonLock ]]; then
+    if [[ $profile != *[[:space:]]* && -L $profile/SingletonLock ]]; then
         local lock_target pid cmdline
         if lock_target=$(readlink "$profile/SingletonLock" 2>/dev/null); then
             pid=${lock_target##*-}
@@ -54,6 +56,23 @@ profile_is_running() {
     local status
     if python3 -B -S "$root/scripts/chrome-profile-running.py" \
         "$proc_root" "$profile"; then
+        return 0
+    else
+        status=$?
+    fi
+    if [[ $status -ne 1 ]]; then
+        printf 'chromium: unable to inspect Chrome profile processes\n' >&2
+        exit "$status"
+    fi
+    return 1
+}
+
+clean_stale_singleton() {
+    has_singleton_links || return 1
+    local proc_root=${ABUSH_PROC_ROOT:-/proc}
+    local status
+    if python3 -B -S "$root/scripts/chrome-profile-running.py" \
+        --clean-stale-singleton "$proc_root" "$profile"; then
         return 0
     else
         status=$?
@@ -91,21 +110,18 @@ if [[ $# -eq 1 && $1 != -* ]]; then
     lease_path=
     if ! $chrome_running; then
         update_external_links_profile || exit
-        request_id=$(python3 - <<'PY'
-import uuid
-print(uuid.uuid4().hex)
-PY
-        ) || exit
-        deadline_ms=$(python3 - "$timeout" <<'PY'
+        lease_seed=$(python3 -B -S - "$timeout" <<'PY'
+import os
 import sys
 import time
 
 timeout = float(sys.argv[1])
 if timeout <= 0 or timeout > 60:
     raise SystemExit("ordinary-open timeout is outside its safe range")
-print(int(time.time() * 1000 + timeout * 1000))
+print(f"{os.urandom(16).hex()} {int(time.time() * 1000 + timeout * 1000)}")
 PY
         ) || exit
+        read -r request_id deadline_ms <<< "$lease_seed"
         lease_output=${XDG_RUNTIME_DIR}/abush/ordinary-launch-metadata.$request_id
         mkdir -p "$(dirname "$lease_output")"
         chmod 700 "$(dirname "$lease_output")"
@@ -116,18 +132,20 @@ PY
             ABUSH_ORDINARY_OPEN_LEASE_ONLY=1 \
             ABUSH_ORDINARY_OPEN_LEASE_METADATA="$lease_output" \
             ABUSH_CHROME_PROFILE="$profile" \
-            python3 "$root/scripts/ordinary-open-client.py" "$url"; then
+            python3 -B -S "$root/scripts/ordinary-open-client.py" "$url"; then
             rm -f "$lease_output"
             exit 1
         fi
-        lease_path=$(python3 -c \
+        lease_path=$(python3 -B -S -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["lease_path"])' \
             "$lease_output") || {
             rm -f "$lease_output"
             exit 1
         }
         rm -f "$lease_output"
-        start_chrome >/dev/null 2>&1 &
+        if ! clean_stale_singleton; then
+            launch_chrome </dev/null >/dev/null 2>&1 &
+        fi
     fi
     desktop_focus=0
     if $focus_group; then desktop_focus=1; fi
@@ -144,10 +162,16 @@ if [[ $# -gt 0 ]]; then
     exit 2
 fi
 
-if ! profile_is_running; then
+chrome_running=false
+if profile_is_running; then
+    chrome_running=true
+else
     update_external_links_profile || exit
 fi
 if $focus_group; then
     focus_main_group || exit
+fi
+if ! $chrome_running; then
+    clean_stale_singleton || true
 fi
 launch_chrome

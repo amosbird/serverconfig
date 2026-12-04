@@ -30,29 +30,39 @@ def qtile_window_by_xid(manager, xid):
     return window
 
 
+def _validate_ordinary_identity(window, expected_json, error_message, *, require_title=False):
+    if not expected_json:
+        return
+    expected = json.loads(expected_json)
+    identity = ordinary_browser_incarnation(window)
+    if (
+        not isinstance(expected, dict)
+        or set(expected) != {"version", "nonce", "identity"}
+        or type(expected["version"]) is not int
+        or expected["version"] != 1
+        or not isinstance(expected["nonce"], str)
+        or not ORDINARY_NONCE.fullmatch(expected["nonce"])
+        or x11_text_property(window, "_ABUSH_ORDINARY_NONCE") != expected["nonce"]
+        or identity is None
+        or identity != expected["identity"]
+        or (
+            require_title
+            and not re.fullmatch(
+                r"__ABUSH_ORDINARY__:" + expected["nonce"]
+                + r"(?: - (?:Google Chrome|Chromium))?", window.name or ""
+            )
+        )
+    ):
+        raise ValueError(error_message)
+
+
 def prepare_ordinary_window(manager, xid: int, expected_json: str = ""):
     window = qtile_window_by_xid(manager, xid)
     if not is_chrome_window(window) or has_legacy_browser_binding(window):
         raise ValueError("invalid ordinary Chrome window")
-    if expected_json:
-        expected = json.loads(expected_json)
-        identity = ordinary_browser_incarnation(window)
-        if (
-            not isinstance(expected, dict)
-            or set(expected) != {"version", "nonce", "identity"}
-            or type(expected["version"]) is not int
-            or expected["version"] != 1
-            or not isinstance(expected["nonce"], str)
-            or not ORDINARY_NONCE.fullmatch(expected["nonce"])
-            or x11_text_property(window, "_ABUSH_ORDINARY_NONCE") != expected["nonce"]
-            or identity is None
-            or identity != expected["identity"]
-            or not re.fullmatch(
-                r"__ABUSH_ORDINARY__:" + expected["nonce"]
-                + r"(?: - (?:Google Chrome|Chromium))?", window.name or ""
-            )
-        ):
-            raise ValueError("ordinary prepare identity changed")
+    _validate_ordinary_identity(
+        window, expected_json, "ordinary prepare identity changed", require_title=True
+    )
     window.can_steal_focus = False
     window.togroup("f", switch_group=False)
     return {"id": window.wid, "group": window.group.name if window.group else None}
@@ -67,21 +77,7 @@ def activate_ordinary_window(manager, xid: int, expected_json: str = ""):
         or window.group.name != "f"
     ):
         raise ValueError("invalid ordinary Chrome window")
-    if expected_json:
-        expected = json.loads(expected_json)
-        identity = ordinary_browser_incarnation(window)
-        if (
-            not isinstance(expected, dict)
-            or set(expected) != {"version", "nonce", "identity"}
-            or type(expected["version"]) is not int
-            or expected["version"] != 1
-            or not isinstance(expected["nonce"], str)
-            or not ORDINARY_NONCE.fullmatch(expected["nonce"])
-            or x11_text_property(window, "_ABUSH_ORDINARY_NONCE") != expected["nonce"]
-            or identity is None
-            or identity != expected["identity"]
-        ):
-            raise ValueError("ordinary activation identity changed")
+    _validate_ordinary_identity(window, expected_json, "ordinary activation identity changed")
     window.can_steal_focus = True
     manager.groups_map["f"].toscreen()
     window.focus(warp=False)

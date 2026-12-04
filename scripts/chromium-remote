@@ -9,12 +9,33 @@ MAX_MESSAGE_SIZE = 32 * 1024
 PROFILE = Path.home() / ".config/google-chrome-main"
 
 
-def forward(profile, args, cwd=None):
+def _verified_socket_path(profile):
     socket_link = profile / "SingletonSocket"
     cookie_link = profile / "SingletonCookie"
+    socket_path = socket_link.resolve(strict=True)
+    if os.readlink(cookie_link) != os.readlink(socket_path.parent / "SingletonCookie"):
+        return None
+    return socket_path
+
+
+def is_running(profile, timeout=0.2):
     try:
-        socket_path = socket_link.resolve(strict=True)
-        if os.readlink(cookie_link) != os.readlink(socket_path.parent / "SingletonCookie"):
+        socket_path = _verified_socket_path(profile)
+        if socket_path is None:
+            return False
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(timeout)
+            client.connect(str(socket_path))
+        return True
+    except OSError:
+        return False
+
+
+def forward(profile, args, cwd=None):
+    cookie_link = profile / "SingletonCookie"
+    try:
+        socket_path = _verified_socket_path(profile)
+        if socket_path is None:
             return False
         fields = ["START", cwd or os.getcwd(), "/usr/bin/google-chrome-stable", *args]
         message = "\0".join(fields).encode()

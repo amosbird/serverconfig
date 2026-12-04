@@ -593,21 +593,50 @@ end
 
 local function cmdline_matches_profile(cmdline, profile)
     if not cmdline or #cmdline == 0 then return false end
-    local flag = "--user-data-dir=" .. profile
+    local option = "--user-data-dir"
+    local prefix = option .. "="
+    local flag = prefix .. profile
     local prev_flag = false
     local pos = 1
     local len = #cmdline
+    local non_empty_count = 0
+    local single_field = nil
     while pos <= len do
         local nul = cmdline:find("\0", pos, true)
         local arg = nul and cmdline:sub(pos, nul - 1) or cmdline:sub(pos)
         if arg == flag or (prev_flag and arg == profile) then
             return true
         end
-        prev_flag = (arg == "--user-data-dir")
+        if #arg > 0 then
+            non_empty_count = non_empty_count + 1
+            if non_empty_count == 1 then single_field = arg end
+        end
+        prev_flag = (arg == option)
         if not nul then break end
         pos = nul + 1
     end
-    return false
+    -- Chromium packs /proc/<pid>/cmdline into a single space-separated NUL-terminated string.
+    if non_empty_count ~= 1 or not single_field:find(" ", 1, true)
+        or not single_field:find(option, 1, true)
+    then
+        return false
+    end
+    local matched_value = nil
+    local match_count = 0
+    local pending_opt = false
+    for tok in single_field:gmatch("%S+") do
+        if pending_opt then
+            pending_opt = false
+            match_count = match_count + 1
+            matched_value = tok
+        elseif tok == option then
+            pending_opt = true
+        elseif tok:sub(1, #prefix) == prefix and #tok > #prefix then
+            match_count = match_count + 1
+            matched_value = tok:sub(#prefix + 1)
+        end
+    end
+    return match_count == 1 and matched_value == profile
 end
 
 local function is_main_profile_running()

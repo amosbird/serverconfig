@@ -235,6 +235,74 @@ class LuaJitBookmarkHandoffTest(BookmarkHandoffTest):
         self.assertEqual(response["completion"], "completed")
         self.assertEqual(self.desktop.qtile.requests.get(timeout=1), desktop_tests.FOCUS_COMMAND)
 
+    def test_fast_path_accepts_packed_chrome_cmdline(self):
+        profile = os.fsencode(self.desktop.launcher.base / "profile")
+        packed_cases = (
+            b"/opt/google/chrome/chrome --user-data-dir=" + profile + b" --remote-debugging-port=9222\0",
+            b"/opt/google/chrome/chrome --user-data-dir " + profile + b" --remote-debugging-port=9222\0",
+        )
+        for cmdline in packed_cases:
+            with self.subTest(cmdline=cmdline):
+                environment = self.desktop.environment(running=True)
+                environment["ABUSH_CHROMIUM_LAUNCHER"] = str(self.desktop.launcher.base / "must-not-run")
+                environment["ROFI_CHROME_HOST_PY"] = str(HOST_PATH)
+                (self.desktop.launcher.proc / "42" / "cmdline").write_bytes(cmdline)
+                profile_dir = self.desktop.launcher.base / "profile"
+                profile_dir.mkdir(exist_ok=True)
+                lock = profile_dir / "SingletonLock"
+                if not lock.exists() and not lock.is_symlink():
+                    lock.symlink_to("test-host-42")
+                process = subprocess.Popen(
+                    [str(self.LUA_HOST)], env=environment,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    self._write_native_frame(process.stdin, request())
+                    ordinary = self.desktop.outbound.get(timeout=2)["payload"]
+                    self.desktop.complete(ordinary)
+                    response = self.finish(process)
+                    self.assertEqual(response["completion"], "completed")
+                    self.assertEqual(self.desktop.qtile.requests.get(timeout=1), desktop_tests.FOCUS_COMMAND)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=1)
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
+
+    def test_fast_path_rejects_wrong_or_duplicate_packed_chrome_cmdline(self):
+        profile = os.fsencode(self.desktop.launcher.base / "profile")
+        bad_cases = (
+            b"/opt/google/chrome/chrome --user-data-dir=" + profile + b"-other --remote-debugging-port=9222\0",
+            b"/opt/google/chrome/chrome --user-data-dir=/other --user-data-dir=" + profile + b"\0",
+        )
+        for cmdline in bad_cases:
+            with self.subTest(cmdline=cmdline):
+                environment = self.desktop.environment(running=True)
+                environment["ABUSH_CHROMIUM_LAUNCHER"] = str(self.desktop.launcher.base / "must-fallback-and-fail")
+                environment["ROFI_CHROME_HOST_PY"] = str(HOST_PATH)
+                (self.desktop.launcher.proc / "42" / "cmdline").write_bytes(cmdline)
+                profile_dir = self.desktop.launcher.base / "profile"
+                profile_dir.mkdir(exist_ok=True)
+                lock = profile_dir / "SingletonLock"
+                if not lock.exists() and not lock.is_symlink():
+                    lock.symlink_to("test-host-42")
+                process = subprocess.Popen(
+                    [str(self.LUA_HOST)], env=environment,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    self._write_native_frame(process.stdin, request())
+                    response = self.finish(process)
+                    self.assertEqual(response["completion"], "unknown")
+                    self.assertTrue(self.desktop.outbound.empty())
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=1)
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
+
     def test_non_open_command_delegates_to_python_host(self):
         environment = self.desktop.environment(running=True)
         environment["ROFI_CHROME_HOST_PY"] = str(HOST_PATH)

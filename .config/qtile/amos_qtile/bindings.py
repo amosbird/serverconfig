@@ -114,7 +114,10 @@ def build_keys():
         ),
         Key([super_r], "o", lazy.spawn("openclipboard")),
         Key([super_r, shift], "r", lazy.spawn("teiler")),
-        Key([super_r], "g", lazy.spawn('url "www.google.com/search?pws=0&gl=us&gws_rd=cr&q="')),
+        Key(
+            [super_r], "g",
+            lazy.spawn('url "https://www.google.com/search?pws=0&gl=us&gws_rd=cr&q="'),
+        ),
         Key([super_r], "k", defer_inputstr("k", "$(pass show scripts/otp | bash)", shell=True)),
         Key([super_r], "s", lazy.spawn("/home/amos/git/work/scripts/rofitsearch")),
         Key([super_r], "v", lazy.spawn("pavucontrol")),
@@ -138,7 +141,9 @@ def build_keys():
         Key(
             [ctrl, alt], "a",
             lazy.spawn(
-                "google-chrome-stable "
+                "python3 -B -S /home/amos/scripts/chrome-profile-running.py "
+                "--clean-stale-singleton /proc /home/amos/.config/google-chrome-downloads; "
+                "exec google-chrome-stable "
                 "--user-data-dir=/home/amos/.config/google-chrome-downloads "
                 "--class=download-manager "
                 "--app=chrome-extension://jpgfhlaplofoaempbhliigmjbpofeghk/download.html",

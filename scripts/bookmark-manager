@@ -19,6 +19,18 @@ url="chrome-extension://$extension_id/bookmarks.html"
 profile=${ABUSH_BOOKMARK_PROFILE:-${ABUSH_CHROME_PROFILE:-"$HOME/.config/google-chrome-main"}}
 chrome=${ABUSH_CHROME_BIN:-/usr/bin/google-chrome-stable}
 
+if [[ -L $profile/SingletonLock || \
+      -L $profile/SingletonSocket || \
+      -L $profile/SingletonCookie ]]; then
+    proc_root=${ABUSH_PROC_ROOT:-/proc}
+    status=0
+    python3 -B -S "$(dirname "$0")/chrome-profile-running.py" \
+        --clean-stale-singleton "$proc_root" "$profile" || status=$?
+    if [[ $status -gt 1 ]]; then
+        exit "$status"
+    fi
+fi
+
 exec "$chrome" \
     --user-data-dir="$profile" \
     --no-default-browser-check \
