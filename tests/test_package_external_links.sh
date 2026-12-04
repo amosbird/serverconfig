@@ -97,16 +97,28 @@ manifest = json.loads((root / "manifest.json").read_text())
 suffix = manifest["version"].replace(".", "-")
 worker = f"background-{suffix}.js"
 workspace = f"workspace-{suffix}.js"
+transport = f"playwright-transport-{suffix}.js"
 assert manifest["background"]["service_worker"] == worker
 assert "tabGroups" in manifest["permissions"]
 assert manifest["action"]["default_popup"] == "popup.html"
-assert (root / workspace).read_bytes() == (source / "workspace.js").read_bytes()
+assert (root / transport).read_bytes() == (source / "playwright-transport.js").read_bytes()
+expected_workspace = (
+    (source / "workspace.js")
+    .read_text()
+    .replace('importScripts("playwright-transport.js")', f'importScripts("{transport}")', 1)
+    .replace('require("./playwright-transport.js")', f'require("./{transport}")', 1)
+)
+staged_workspace = (root / workspace).read_text()
+assert staged_workspace == expected_workspace
+assert '"playwright-transport.js"' not in staged_workspace
+assert '"./playwright-transport.js"' not in staged_workspace
 background = (root / worker).read_text()
 assert f'importScripts("{workspace}")' in background
 assert f'require("./{workspace}")' in background
 assert '"workspace.js"' not in background and '"./workspace.js"' not in background
 assert not (root / "background.js").exists()
 assert not (root / "workspace.js").exists()
+assert not (root / "playwright-transport.js").exists()
 for name in ("popup.html", "popup.js", "popup.css"):
     assert (root / name).read_bytes() == (source / name).read_bytes()
 

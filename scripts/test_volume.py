@@ -8,12 +8,12 @@ import unittest
 
 ROOT = pathlib.Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts/volume"
-CONFIG = ROOT / ".config/qtile/config.py"
+QTILE_BINDINGS = ROOT / ".config/qtile/amos_qtile/bindings.py"
 
 
 class VolumeTest(unittest.TestCase):
     def test_qtile_uses_volume_wrapper(self):
-        config = CONFIG.read_text()
+        config = QTILE_BINDINGS.read_text()
         for command in ("volume mute", "volume down", "volume up"):
             self.assertIn(command, config)
         self.assertNotIn("wpctl set-volume", config)

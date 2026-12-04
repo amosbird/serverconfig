@@ -3,13 +3,14 @@
 import json
 import pathlib
 import subprocess
+import tomllib
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RUNCHAT = ROOT / "scripts/runchat"
 MANIFEST = ROOT / "chromium/external-links/extension/manifest.json"
 CONTENT = MANIFEST.with_name("content.js")
-QTILE = ROOT / ".config/qtile/config.py"
+QTILE_DIR = ROOT / ".config/qtile"
 CHROMIUM = ROOT / "scripts/chromium"
 
 
@@ -117,17 +118,23 @@ for (const [page, link, expected] of cases) {{
         subprocess.run(["node", "-e", script], check=True)
 
     def test_qtile_has_one_webchat_dropdown_and_no_native_discord(self):
-        config = QTILE.read_text()
-        self.assertIn("def show_scratchpad(name):", config)
-        self.assertIn("qtile.show_scratchpad = show_scratchpad", config)
+        scratchpads_source = (QTILE_DIR / "amos_qtile/scratchpads.py").read_text()
+        runtime_source = (QTILE_DIR / "amos_qtile/runtime.py").read_text()
+        bindings_source = (QTILE_DIR / "amos_qtile/bindings.py").read_text()
+        declarations = tomllib.loads((QTILE_DIR / "scratchpads.toml").read_text())
+        dropdowns = {item["name"]: item for item in declarations["dropdowns"]}
+
+        self.assertIn("def show_scratchpad(manager, name):", scratchpads_source)
+        self.assertIn("manager.show_scratchpad =", runtime_source)
         self.assertIn('self.show_scratchpad("webchat")', RUNCHAT.read_text())
         self.assertIn('self.show_scratchpad("chatgpt")', (ROOT / "scripts/runai").read_text())
-        self.assertIn('"webchat": Match(wm_class="webchat")', config)
-        self.assertIn('"webchat",\n                "runchat",', config)
-        self.assertNotIn('"discord",\n                "discord",', config)
+        self.assertIn("webchat", dropdowns)
+        self.assertEqual(dropdowns["webchat"]["command"], "runchat")
+        self.assertEqual(dropdowns["webchat"]["match"], [{"wm_class": "webchat"}])
+        self.assertNotIn("discord", dropdowns)
         self.assertIn(
-            'Key([ctrl, alt], "9", toggle_scratchpad("webchat"))',
-            config,
+            'Key([ctrl, alt], "9", scratchpads.toggle_scratchpad("webchat"))',
+            bindings_source,
         )
 
 

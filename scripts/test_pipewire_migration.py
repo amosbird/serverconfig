@@ -10,7 +10,7 @@ WIREPLUMBER = ROOT / ".config/wireplumber/wireplumber.conf.d/51-bluetooth.conf"
 WIREPLUMBER_SESSION = ROOT / ".config/wireplumber/scripts/freeclip-session.lua"
 STABLE_AUDIO = ROOT / ".config/pipewire/pipewire.conf.d/51-freeclip-stable.conf"
 WEMEET = ROOT / "scripts/wemeet"
-QTILE = ROOT / ".config/qtile/config.py"
+QTILE_BINDINGS = ROOT / ".config/qtile/amos_qtile/bindings.py"
 TLP = ROOT / "tlp/tlp.conf"
 AUDIO_POLICY = (
     WIREPLUMBER,
@@ -177,7 +177,7 @@ class PipeWireMigrationTest(unittest.TestCase):
 
     def test_qtile_launches_native_bluetooth_menu(self):
         self.assertIn(
-            'lazy.spawn("bzmenu --launcher rofi --interactive")', QTILE.read_text()
+            'lazy.spawn("bzmenu --launcher rofi --interactive")', QTILE_BINDINGS.read_text()
         )
 
 

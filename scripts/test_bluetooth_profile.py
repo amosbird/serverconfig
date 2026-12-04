@@ -16,12 +16,12 @@ WEMEET = ROOT / "scripts/wemeet"
 MUTE = ROOT / "scripts/microphone-mute"
 LED_SYNC = ROOT / "scripts/audio-mute-led"
 LED_SERVICE = ROOT / "systemd/audio-mute-led.service"
-CONFIG = ROOT / ".config/qtile/config.py"
+QTILE_BINDINGS = ROOT / ".config/qtile/amos_qtile/bindings.py"
 
 
 class AudioControlTest(unittest.TestCase):
     def test_qtile_ctrl_f4_toggles_default_microphone(self):
-        config = CONFIG.read_text()
+        config = QTILE_BINDINGS.read_text()
         self.assertIn('Key([ctrl], "F4", lazy.spawn("microphone-mute"))', config)
         self.assertIn(
             'Key([ctrl, shift], "F4", lazy.spawn("bluetooth-profile"))', config

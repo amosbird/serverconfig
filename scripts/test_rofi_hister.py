@@ -403,7 +403,7 @@ class RofiHisterTest(unittest.TestCase):
     def test_chromium_reuses_main_profile_and_switches_to_browser_group(self):
         root = SCRIPT.parent.parent
         launcher = SCRIPT.with_name("chromium").read_text()
-        qtile_config = (root / ".config/qtile/config.py").read_text()
+        qtile_bindings = (root / ".config/qtile/amos_qtile/bindings.py").read_text()
         self.assertIn('python3 "$root/scripts/ordinary-open-client.py" --focus-desktop', launcher)
         client = SCRIPT.with_name("ordinary-open-client.py").read_text()
         self.assertIn('[[["group", "f"]], "toscreen", [], {}, True]', client)
@@ -419,18 +419,19 @@ class RofiHisterTest(unittest.TestCase):
         self.assertIn("--disable-smooth-scrolling", launcher)
         self.assertIn('--user-data-dir="$profile"', launcher)
         self.assertIn("--app=chrome-extension://jpgfhlaplofoaempbhliigmjbpofeghk/download.html",
-                      qtile_config)
-        self.assertIn("--user-data-dir=/home/amos/.config/google-chrome-downloads", qtile_config)
+                      qtile_bindings)
+        self.assertIn("--user-data-dir=/home/amos/.config/google-chrome-downloads", qtile_bindings)
         self.assertNotIn(
             "chromium chrome-extension://jpgfhlaplofoaempbhliigmjbpofeghk/download.html",
-            qtile_config,
+            qtile_bindings,
         )
 
     def test_chromium_popups_float_and_match_telegram_geometry(self):
         root = SCRIPT.parent.parent
-        qtile_config = (root / ".config/qtile/config.py").read_text()
-        managed_hook = qtile_config.split("def after_window_created(client):", 1)[1]
-        self.assertIn('Match(wm_class="Google-chrome", role="pop-up")', qtile_config)
+        qtile_desktop = (root / ".config/qtile/amos_qtile/desktop.py").read_text()
+        qtile_runtime = (root / ".config/qtile/amos_qtile/runtime.py").read_text()
+        managed_hook = qtile_runtime.split("def after_window_created(client):", 1)[1]
+        self.assertIn('Match(wm_class="Google-chrome", role="pop-up")', qtile_desktop)
         self.assertIn('client.get_wm_role() == "pop-up"', managed_hook)
         self.assertIn("int(screen.width * 0.7)", managed_hook)
         self.assertIn("int(screen.height * 0.8)", managed_hook)
@@ -441,7 +442,7 @@ class RofiHisterTest(unittest.TestCase):
         root = SCRIPT.parent.parent
         launcher = SCRIPT.with_name("chromium").read_text()
         remote = SCRIPT.with_name("chromium-remote").read_text()
-        qtile_config = (root / ".config/qtile/config.py").read_text()
+        qtile_desktop = (root / ".config/qtile/amos_qtile/desktop.py").read_text()
         restore = (root / "restore.sh").read_text()
         self.assertIn('.config/google-chrome-main', launcher)
         self.assertIn("/usr/bin/google-chrome-stable", launcher)
@@ -449,7 +450,7 @@ class RofiHisterTest(unittest.TestCase):
         self.assertIn("--user-data-dir=\"$profile\"", launcher)
         self.assertIn("--silent-debugger-extension-api", launcher)
         self.assertIn('"/usr/bin/google-chrome-stable"', remote)
-        self.assertIn('Match(wm_class="Google-chrome")', qtile_config)
+        self.assertIn('Match(wm_class="Google-chrome")', qtile_desktop)
         self.assertIn(".config/google-chrome-main/NativeMessagingHosts", restore)
 
     def test_default_browser_uses_chromium_wrapper(self):
