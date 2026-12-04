@@ -230,6 +230,22 @@ if ! awk '
     echo 'FAIL office transition ordering opens a DNS, routing, or table-19 gap' >&2
     fail=1
 fi
+if ! awk '
+    /uplink_recovered=1/ { uplink_recover = NR }
+    uplink_recover && !uplink_dns && /systemctl restart smartdns/ { uplink_dns = NR }
+    /discover_portal_hostname "\$IFACE"/ { portal_probe = NR }
+    END { exit !(uplink_recover && uplink_dns && portal_probe && uplink_dns < portal_probe) }
+' scripts/network-reconfigure; then
+    echo 'FAIL uplink recovery does not clear SmartDNS prohibit before captive-portal probes' >&2
+    fail=1
+fi
+if [ ! -x network/ioa-reap-idle ] ||
+   ! grep -Fq 'ioa-reap-idle.timer' restore.sh ||
+   ! grep -Fq 'ConditionPathExists=/run/netns/ioa' network/systemd/ioa-reap-idle.service ||
+   ! grep -Fq 'is_loopback' network/ioa-reap-idle; then
+    echo 'FAIL ioa-reap-idle script, unit, or restore.sh wiring is incomplete' >&2
+    fail=1
+fi
 # iOA lives in the ioa namespace (network/ioa-netns). Its host-side owner mark, SmartGate audit and
 # tun0 NAT are gone.
 reject 'no host-side iOA owner mark, SmartGate audit, or tun0 payload NAT' \
@@ -261,9 +277,15 @@ if ! grep -Fq 'reconcile_link_local_routes "$link_local_dev" "$link_local_gatewa
     echo 'FAIL declared link-local destinations get no physical route' >&2
     fail=1
 fi
-if ! grep -Fq 'resolve_through "$resolver" "$host" "$link_local_bind"' \
+if ! grep -Fq 'resolve_through "$resolver" "$host" "$link_local_bind" "$IFACE"' \
+        scripts/network-reconfigure ||
+   ! grep -Fq -- '--source "$bind" --interface "$dev" --mark "$PROBE_MARK"' \
         scripts/network-reconfigure; then
-    echo 'FAIL link-local names resolve without being bound to the physical address' >&2
+    echo 'FAIL link-local names resolve without physical source, interface, and mark pinning' >&2
+    fail=1
+fi
+if ! grep -Fq 'link_has_carrier "$IFACE"' scripts/network-reconfigure; then
+    echo 'FAIL captive-portal probing is not gated on L1 carrier' >&2
     fail=1
 fi
 # RFC 8910 option 114 is not commonly sent — neither the JinJiang network nor the Atour one sends

@@ -57,7 +57,7 @@ DIRECT_PROTO=66
 # that cannot be reached is not evidence about a name, so it must not be allowed to
 # withdraw a pin; see resolve_through for the distinction.
 LINK_LOCAL_CACHE="${LINK_LOCAL_CACHE_OVERRIDE:-/var/lib/network-reconfigure/link-local-resolved}"
-DIG="${DIG_OVERRIDE:-dig}"
+RESOLVER="${RESOLVER_OVERRIDE:-/home/amos/scripts/network-resolve-a}"
 CURL="${CURL_OVERRIDE:-curl}"
 # How long a captive-portal probe may take. The intercepting device is on the LAN, so a link that
 # is gated answers immediately; this only has to outlast a slow but honest network.
@@ -68,6 +68,7 @@ SMARTDNS_BASE="/etc/smartdns/smartdns.conf"
 IOA_RESOLVERS_DST="/etc/smartdns/ioa-resolvers.conf"
 INTRANET_RESOLVER_CACHE="/var/lib/network-reconfigure/intranet-resolvers"
 IOA_ENV_STATE="${IOA_ENV_STATE_OVERRIDE:-/run/network-reconfigure/ioa-environment}"
+UPLINK_STATE="${UPLINK_STATE_OVERRIDE:-/run/network-reconfigure/physical-uplink}"
 # The URL a captive portal redirected us to, complete with the session token the gateway minted for
 # it. Kept because that token is the whole reason the URL works and the bare hostname does not:
 # `https://wifiportal.yaduo.com/` answers `1` — a health check — while the page that can actually
@@ -188,6 +189,7 @@ reconcile_desired_band() {
 reconcile_mark_masquerade() {
     local mark=$1 dev=$2
     local base desired rule kept=false
+    [ -n "$dev" ] || return 0
     base=${mark%%/*}
     iptables -t nat -C POSTROUTING -o "$dev" -m mark --mark "$mark" \
         -j MASQUERADE 2>/dev/null ||
@@ -242,6 +244,20 @@ physical_gateway() {
 physical_device() {
     ip -4 route show table main default 2>/dev/null |
         awk '$5 ~ /^(wlan|wlp|enp|eth|eno|ens)/ {print $5; exit}'
+}
+
+# Whether a link is administratively up and currently has L1 carrier (UP + LOWER_UP).
+# Queried via netlink (`ip link`) rather than /sys/class/net so the check reads the active
+# network namespace and does not stall on a Lost-carrier event whose old IPv4 lease has not
+# been withdrawn yet.
+link_has_carrier() {
+    local dev=$1 line flags
+    [ -n "$dev" ] || return 1
+    line=$(ip -o link show dev "$dev" 2>/dev/null) || return 1
+    [[ "$line" == *'<'*'>'* ]] || return 1
+    flags=${line#*<}
+    flags=",${flags%%>*},"
+    [[ "$flags" == *,UP,* && "$flags" == *,LOWER_UP,* ]]
 }
 
 # Wi-Fi association, DHCP lease, and captive-portal state are per wireless link. Prefer the
@@ -379,33 +395,38 @@ physical_address() {
     awk '{ split($4, a, "/"); print a[1]; exit }' <<<"$addrs"
 }
 
-# Resolve through one specific resolver, bound to the physical address so the query
-# cannot be captured by the exit node.
+# Resolve through one specific resolver, pinned to the physical mark, interface, and
+# address so the query cannot be captured by the exit node or iOA's 10/8 table.
 #
-# The binding is the whole mechanism, not a detail. An unbound query is routed by the
-# first lookup, which is the tailnet's table 52 whenever an exit node is selected, and
-# the answer that comes back is the public one — for the portal name that is a
-# placeholder page on 106.14.39.79, while the address this link actually needs is 1.1.1.5.
-# Binding to the physical address matches the interface's own source rule, which sends
-# the query out the physical gateway where the network's real answer lives.
+# Source binding alone (`dig -b <ip>`) is not enough: this host has no `from <ip> lookup
+# main` rule, so any off-link non-CN DHCP resolver (e.g. overseas ISP DNS 202.152.254.65)
+# falls through to Tailscale's table 52, where WireGuard drops the non-tailnet source, and
+# an off-link 10/8 resolver hits rule 1150 into iOA. Pinning SO_MARK + SO_BINDTODEVICE +
+# bind via `network-resolve-a` keeps the query strictly on the physical path, the same way
+# `network-probe-tcp` does.
 #
 # Returns 0 with the addresses, 1 when the resolver answered and has none for this name,
 # and 2 when it never answered. The last two must not be conflated: a lease that is mid
 # renewal has no resolvers to ask at all, and treating that as "this link has no such
 # name" deletes the pin, silently, on a run that still exits zero.
 resolve_through() {
-    local resolver=$1 host=$2 bind=$3 raw addresses rc=0
-    local scope=()
-    [ -n "$bind" ] && scope=(-b "$bind")
-    # No pipeline here on purpose. In `A | B` the command substitution reports B's exit
-    # status, so filtering dig's output through awk would report awk's success and lose
-    # dig's failure — turning "the resolver never answered" into "the name has no address"
-    # and withdrawing a pin over a transient outage.
-    raw=$("$DIG" +short +time=2 +tries=1 "@$resolver" "${scope[@]}" "$host" A 2>/dev/null) || rc=$?
-    [ "$rc" -eq 0 ] || return 2
-    addresses=$(awk '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/' <<<"$raw")
-    [ -n "$addresses" ] || return 1
-    printf '%s\n' "$addresses"
+    local resolver=$1 host=$2 bind=$3 dev=$4 raw addresses rc=0
+    [ -n "$bind" ] && [ -n "$dev" ] || return 2
+    # No pipeline here on purpose: command substitution would report awk's exit status and
+    # turn a resolver timeout (exit 2) into an empty answer (exit 1), withdrawing a pin.
+    raw=$("$RESOLVER" --server "$resolver" --name "$host" \
+        --source "$bind" --interface "$dev" --mark "$PROBE_MARK" \
+        --timeout 2 2>/dev/null) || rc=$?
+    case $rc in
+        0)
+            addresses=$(awk '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/' <<<"$raw")
+            [ -n "$addresses" ] || return 1
+            printf '%s\n' "$addresses"
+            return 0
+            ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 # Ask every resolver this link advertises. The first answer wins, because the lease
@@ -413,11 +434,11 @@ resolve_through() {
 # that knows the link-local name. Only if none of them answers is the result unknown.
 resolve_link_local() {
     local host=$1 resolver rc addresses definitive=0
-    [ -n "$link_local_bind" ] || return 2
+    [ -n "$link_local_bind" ] && [ -n "$IFACE" ] || return 2
     while read -r resolver; do
         [ -n "$resolver" ] || continue
         rc=0
-        addresses=$(resolve_through "$resolver" "$host" "$link_local_bind") || rc=$?
+        addresses=$(resolve_through "$resolver" "$host" "$link_local_bind" "$IFACE") || rc=$?
         case $rc in
             0) printf '%s\n' "$addresses"; return 0 ;;
             1) definitive=1 ;;
@@ -633,7 +654,7 @@ query_captive_api() {
     addr=''
     for resolver in ${dns:-}; do
         [ -n "$resolver" ] || continue
-        addr=$(resolve_through "$resolver" "$host" "$bind") || addr=''
+        addr=$(resolve_through "$resolver" "$host" "$bind" "$dev") || addr=''
         addr=${addr%%$'\n'*}
         [ -n "$addr" ] && break
     done
@@ -1166,32 +1187,76 @@ ensure_ipset() {
 ensure_ipset "$CN_SET" hash:net
 ensure_ipset "$CN_NEXT_SET" hash:net
 
-for _ in {1..10}; do
-    [ -n "$(ip route show table main scope link dev "$IFACE" 2>/dev/null)" ] && break
-    sleep 1
-done || true
-for _ in {1..10}; do
-    dns=$(dhcp_dns_servers "$IFACE")
-    [ -n "${dns:-}" ] && break
-    sleep 1
-done || true
-lease_portal=$(dhcp_captive_portal_hostname "$IFACE")
-# No RFC 8910 endpoint advertised is the common case, not the exception: neither the JinJiang
-# network nor the Atour one sends option 114. Ask the network directly instead, so a hotel that
-# redirects to its own portal is handled without anyone having to write its hostname down.
-# When option 114 is present the API answer is authoritative. A transport failure leaves the
-# verdict unknown and the canary still runs; that is the path those two hotels take.
-note_association
+# Before waiting on or probing a wireless link — or building any band from main's default —
+# settle whether a wired link (e.g. USB tethering) deserves to own main's default route.
+# Running this after wireless waits stalled wired default-route installation for 20-32s whenever
+# Wi-Fi was associated without an IPv4 lease.
+reconcile_wired_default_route
+if [ -z "$IFACE" ]; then
+    IFACE=$(physical_device)
+fi
+
+# Track the usable physical uplink (device|gateway while carrier is up). SmartDNS marks
+# every upstream `prohibit` for 5s (60s per single server) when sendto hits ENETUNREACH/
+# EACCES during a carrier drop or DHCP loss, and exposes no reload signal to clear it.
+# Restart SmartDNS here — before captive-portal curl probes run — whenever a physical uplink
+# recovers or switches gateway, so neither the portal probes nor iOA's post-wake reconnect
+# sit behind that 5s SERVFAIL window.
+SMARTDNS_CHANGED=0
+SMARTDNS_RESTARTED=0
+physical_uplink=''
+uplink_dev=$(physical_device)
+uplink_gw=$(physical_gateway)
+if [ -n "$uplink_dev" ] && [ -n "$uplink_gw" ] && link_has_carrier "$uplink_dev"; then
+    physical_uplink="${uplink_dev}|${uplink_gw}"
+fi
+prev_uplink=$(cat "$UPLINK_STATE" 2>/dev/null || true)
+uplink_recovered=0
+if [ -n "$physical_uplink" ] && [ "$physical_uplink" != "$prev_uplink" ]; then
+    uplink_recovered=1
+    if systemctl restart smartdns 2>/dev/null; then
+        SMARTDNS_RESTARTED=1
+    fi
+fi
+
+dns=''
+lease_portal=''
 portal_verdict=unknown
-api_host=
-# Not a command substitution. Both functions record the verdict in this shell; a subshell
-# would keep the URL they wrote and throw the verdict away, and the desktop would stay quiet.
-query_captive_api "$IFACE" || true
-probed_portal=
-if [ "$portal_verdict" = unknown ]; then
-    discover_portal_hostname "$IFACE"
-elif [ "$portal_verdict" = captive ]; then
-    probed_portal=$api_host
+api_host=''
+probed_portal=''
+portal_hostname=''
+link_local_bind=''
+if [ -n "$IFACE" ]; then
+    link_local_bind=$(physical_address "$IFACE")
+fi
+# Only poll DHCP DNS and probe captive portals when IFACE actually has L1 carrier and holds
+# an IPv4 address. A carrier-less link (e.g. a Lost-carrier event right before DHCP lease
+# teardown on resume) or an IP-less wireless association cannot carry HTTP probes; running
+# 3x4s curl timeouts against it holds the shared lock for ~10s and delays the immediately
+# following post-DHCP reconciliation and wired failover.
+if [ -n "$IFACE" ] && [ -n "$link_local_bind" ] && link_has_carrier "$IFACE"; then
+    for _ in {1..2}; do
+        dns=$(dhcp_dns_servers "$IFACE")
+        [ -n "${dns:-}" ] && break
+        sleep 0.5
+    done || true
+    lease_portal=$(dhcp_captive_portal_hostname "$IFACE")
+    # No RFC 8910 endpoint advertised is the common case, not the exception: neither the JinJiang
+    # network nor the Atour one sends option 114. Ask the network directly instead, so a hotel that
+    # redirects to its own portal is handled without anyone having to write its hostname down.
+    # When option 114 is present the API answer is authoritative. A transport failure leaves the
+    # verdict unknown and the canary still runs; that is the path those two hotels take.
+    note_association
+    # Not a command substitution. Both functions record the verdict in this shell; a subshell
+    # would keep the URL they wrote and throw the verdict away, and the desktop would stay quiet.
+    query_captive_api "$IFACE" || true
+    if [ "$portal_verdict" = unknown ]; then
+        discover_portal_hostname "$IFACE"
+    elif [ "$portal_verdict" = captive ]; then
+        probed_portal=$api_host
+    fi
+elif [ -n "$IFACE" ]; then
+    note_association
 fi
 if [ -n "$lease_portal" ]; then
     portal_hostname=$lease_portal
@@ -1206,13 +1271,9 @@ offer_portal_login
 # Resolve before anything builds a band: the pinned names are rule specs at pref 1000 and
 # routes through the physical gateway at the same time, and the state file has to carry
 # the resolved set so a change to it re-triggers reconciliation.
-link_local_bind=$(physical_address "$IFACE")
 mkdir -p "$(dirname "$LINK_LOCAL_CACHE")" 2>/dev/null || true
 link_local_addrs=$(link_local_addresses)
 mv "$LINK_LOCAL_CACHE.candidate" "$LINK_LOCAL_CACHE" 2>/dev/null || true
-# Before anything reads main's default route — the local band among others — settle
-# whether a wired link deserves to own it.
-reconcile_wired_default_route
 wired_dev=''
 wired_gateway=''
 read -r wired_dev wired_gateway < <(office_wired_candidate || true) || true
@@ -1222,8 +1283,8 @@ else
     ioa_environment=external
 fi
 
-# Keep SmartDNS fragments atomic and restart only when their contents change.
-SMARTDNS_CHANGED=0
+# Keep SmartDNS fragments atomic and restart only when their contents change or a physical
+# uplink recovers/switches gateway (clearing SmartDNS's hardcoded upstream prohibit window).
 write_if_changed() {
     local dst=$1 content=$2 tmp
     tmp=$(mktemp "$dst.XXXXXX" 2>/dev/null) ||
@@ -1295,6 +1356,7 @@ fi
 if [ "$ioa_environment" = external ] && [ "$SMARTDNS_CHANGED" -eq 1 ]; then
     if systemctl restart smartdns 2>/dev/null; then
         SMARTDNS_CHANGED=0
+        SMARTDNS_RESTARTED=1
     fi
 fi
 
@@ -1324,7 +1386,7 @@ mkdir -p "$CACHE_DIR"
 routefile_state=$(sha256sum "$ROUTEFILE" 2>/dev/null | awk '{print $1}' || printf missing)
 cn_exclude_state=$(sha256sum "$CN_EXCLUDE_FILE" 2>/dev/null |
     awk '{print $1}' || printf missing)
-current_state="iface=$IFACE gw=$(physical_gateway) dev=$(physical_device) dns=${dns:-}"
+current_state="iface=$IFACE gw=$(physical_gateway) dev=$(physical_device) dns=$(paste -sd, <<<"${dns:-}")"
 current_state+=" portal=${portal_hostname:-} routefile=$routefile_state exclude=$cn_exclude_state"
 current_state+=" direct=$(paste -sd, <<<"$link_local_addrs")"
 cn_input_state="routefile=$routefile_state exclude=$cn_exclude_state"
@@ -1488,8 +1550,10 @@ firewall_fingerprint_ok() {
     local physical_dev
     physical_dev=$(physical_device)
     [ -n "$physical_dev" ] || physical_dev=$IFACE
-    [ "$(iptables -t nat -S POSTROUTING 2>/dev/null |
-        grep -E -c -- "-A POSTROUTING -o $physical_dev -m mark --mark 0x2(/0xffffffff)? -j MASQUERADE")" -eq 1 ]
+    if [ -n "$physical_dev" ]; then
+        [ "$(iptables -t nat -S POSTROUTING 2>/dev/null |
+            grep -E -c -- "-A POSTROUTING -o $physical_dev -m mark --mark 0x2(/0xffffffff)? -j MASQUERADE")" -eq 1 ]
+    fi
 }
 
 legacy_cn_tables_absent() {
@@ -1535,6 +1599,14 @@ record_ioa_environment() {
     printf '%s\n' "$ioa_environment" > "$IOA_ENV_STATE"
 }
 
+record_physical_uplink() {
+    local state_dir
+    [ "$prev_uplink" != "$physical_uplink" ] || return 0
+    state_dir=${UPLINK_STATE%/*}
+    mkdir -p "$state_dir"
+    printf '%s\n' "$physical_uplink" > "$UPLINK_STATE"
+}
+
 if [ "${FORCE:-0}" != 1 ] &&
    [ "$SMARTDNS_CHANGED" -eq 0 ] &&
    [ "$(cat "$IOA_ENV_STATE" 2>/dev/null || true)" = "$ioa_environment" ] &&
@@ -1545,6 +1617,10 @@ if [ "${FORCE:-0}" != 1 ] &&
    source_guard_fingerprint_ok &&
    legacy_cn_tables_absent &&
    [ "$(desired_fingerprint)" = "$(actual_fingerprint)" ]; then
+    if [ "$uplink_recovered" -eq 1 ] && [ "$SMARTDNS_RESTARTED" -eq 0 ]; then
+        systemctl restart smartdns 2>/dev/null || true
+    fi
+    record_physical_uplink
     logger -t network-reconfigure -p daemon.info "no change ($current_state); nothing to do"
     exit 0
 fi
@@ -1763,14 +1839,17 @@ install_source_guard
 ipset destroy ioa_intranet 2>/dev/null || true
 
 # During DHCP replacement main temporarily has no default, but IFACE remains the device that is
-# about to receive it. Keep its NAT rule installed throughout that interval.
+# about to receive it. Keep its NAT rule installed throughout that interval. When all physical
+# interfaces are down, skip rather than passing an empty -o interface to iptables.
 physical_dev=$(physical_device)
 [ -n "$physical_dev" ] || physical_dev=$IFACE
 
 # The first route lookup can select a Tailscale source before mangle OUTPUT classifies a CN
 # destination. The mark-triggered reroute uses main, and this exact-mark NAT rewrites that stale
 # source to the current physical address without touching IOA traffic.
-reconcile_mark_masquerade "$CN_MARK" "$physical_dev"
+if [ -n "$physical_dev" ]; then
+    reconcile_mark_masquerade "$CN_MARK" "$physical_dev"
+fi
 
 # The stop rule is part of the CN band. On upgrade, install it before exposing lookup main; when CN
 # acceleration is disabled, remove lookup main before its stop. Thus no transition can expose 0x2
@@ -1795,7 +1874,9 @@ done
 # Publish DNS only after its matching routes are ready. On office entry this prevents the old
 # failure where SmartDNS returned an internal bootstrap address while iOA's traffic still left over
 # Wi-Fi.
-if [ "$SMARTDNS_CHANGED" -eq 1 ]; then
+if [ "$SMARTDNS_CHANGED" -eq 1 ] ||
+   { [ "$uplink_recovered" -eq 1 ] && [ "$SMARTDNS_RESTARTED" -eq 0 ]; }; then
     systemctl restart smartdns 2>/dev/null || true
 fi
 record_ioa_environment
+record_physical_uplink

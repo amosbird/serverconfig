@@ -42,19 +42,47 @@ case "$1" in
     renew) [ -z "$RENEW_FAILS" ] || exit 1 ;;
     reconfigure)
         [ -z "$RECONFIGURE_FAILS" ] || exit 1
-        [ "$FIXED_BY" != reconfigure ] || { printf 1 >"$ARP_ANSWERS"; printf 1 >"$FORWARDING"; }
+        [ "$FIXED_BY" != reconfigure ] || {
+            printf '%s' "$GRANT_ADDR" >"$ADDR_FILE"
+            printf 1 >"$ARP_ANSWERS"
+            printf 1 >"$FORWARDING"
+        }
         # reconfigure2: only a lease taken after a reassociation works.
-        [ "$FIXED_BY" != reconfigure2 ] || [ ! -e "$REASSOCIATED_MARK" ] ||
-            { printf 1 >"$ARP_ANSWERS"; printf 1 >"$FORWARDING"; }
+        [ "$FIXED_BY" != reconfigure2 ] || [ ! -e "$REASSOCIATED_MARK" ] || {
+            printf '%s' "$GRANT_ADDR" >"$ADDR_FILE"
+            printf 1 >"$ARP_ANSWERS"
+            printf 1 >"$FORWARDING"
+        }
         ;;
 esac
 SH
 cat >"$WORK/bin/iwctl" <<'SH'
 #!/bin/sh
+if [ "$3" = show ]; then
+    if [ -n "${SCAN_POLLS_FILE:-}" ] && [ -r "$SCAN_POLLS_FILE" ]; then
+        left=$(cat "$SCAN_POLLS_FILE")
+        if [ "$left" -gt 0 ]; then
+            printf '%s\n' "$((left - 1))" >"$SCAN_POLLS_FILE"
+            printf '            Scanning              yes\n'
+            exit 0
+        fi
+    fi
+    printf '            Scanning              no\n'
+    exit 0
+fi
 printf 'iwctl %s\n' "$*" >>"$ACTION_LOG"
 [ -z "$IWCTL_FAILS" ] || exit 1
 [ "$3" != connect ] || : >"$REASSOCIATED_MARK"
-[ "$3" != connect ] || [ "$FIXED_BY" != reassociate ] || { printf 1 >"$ARP_ANSWERS"; printf 1 >"$FORWARDING"; }
+if [ "$3" = connect ] && [ -n "${REASSOC_BSSID:-}" ]; then
+    [ -z "${REASSOC_UPTIME:-}" ] || printf '%s.42 %s.00\n' "$REASSOC_UPTIME" "$REASSOC_UPTIME" >"$UPTIME_FILE_OVERRIDE"
+    printf 'Station %s (on wlan0)\n\tinactive time:\t0 ms\n\tconnected time:\t0 seconds\n' \
+        "$REASSOC_BSSID" >"$STATION_FILE"
+fi
+[ "$3" != connect ] || [ "$FIXED_BY" != reassociate ] || {
+    printf '%s' "$GRANT_ADDR" >"$ADDR_FILE"
+    printf 1 >"$ARP_ANSWERS"
+    printf 1 >"$FORWARDING"
+}
 SH
 cat >"$WORK/bin/iw" <<'SH'
 #!/bin/sh
@@ -79,7 +107,7 @@ case "$*" in
                    "$(printf '%s' "$*" | awk '{print $4}')" ;;
         esac
         ;;
-    *) printf '%s' "$ADDR_OUTPUT" ;;
+    *) [ -r "$ADDR_FILE" ] && cat "$ADDR_FILE" || printf '%s' "$ADDR_OUTPUT" ;;
 esac
 SH
 cat >"$WORK/bin/arping" <<'SH'
@@ -96,7 +124,7 @@ printf 'probe %s\n' "$*" >>"$PROBE_LOG"
 [ -z "$PROBE_UNPLACEABLE" ] || exit 2
 # PROBE_HANG names a target that never answers: the probe sleeps far past its timeout, so only an
 # early verdict from another witness can keep the run fast.
-case "$*" in *"--target ${PROBE_HANG:-none} "*) echo $$ >>"$PROBE_PIDS"; sleep 30; exit 1 ;; esac
+case "$*" in *"--target ${PROBE_HANG:-none} "*) echo $$ >>"$PROBE_PIDS"; exec sleep 30 ;; esac
 verdict=$(cat "$FORWARDING")
 case "$*" in
     *216.239.32.117*)
@@ -134,9 +162,14 @@ printf '   1 subnet mask 255.255.240.0\n   3 router 10.36.48.1\n' >"$WORK/lease-
 
 run() {
     local rc=0
+    local addr_file="${ADDR_FILE-$WORK/addr}"
+    if [ -z "${ADDR_FILE+x}" ]; then
+        printf '%s' "${ADDR_OUTPUT-$ADDRESS}" >"$addr_file"
+    fi
     IW="$WORK/bin/iw" IP="$WORK/bin/ip" NETWORKCTL="$WORK/bin/networkctl" \
         ARPING="$WORK/bin/arping" IWCTL="$WORK/bin/iwctl" STATION_FILE="$WORK/station" \
-        ADDR_OUTPUT="${ADDR_OUTPUT-$ADDRESS}" ACTION_LOG="$WORK/actions" \
+        ADDR_OUTPUT="${ADDR_OUTPUT-$ADDRESS}" ADDR_FILE="$addr_file" GRANT_ADDR="$ADDRESS" \
+        ACTION_LOG="$WORK/actions" \
         ARP_ANSWERS="$WORK/arp" FORWARDING="$WORK/fwd" PROBE="$WORK/bin/probe" \
         PROBE_LOG="$WORK/probes" PROBE_UNPLACEABLE="${PROBE_UNPLACEABLE-}" \
         PROBE_HANG="${PROBE_HANG-}" PROBE_PIDS="$WORK/probe-pids" \
@@ -147,8 +180,12 @@ run() {
         RENEW_FAILS="${RENEW_FAILS-}" RECONFIGURE_FAILS="${RECONFIGURE_FAILS-}" \
         IWCTL_FAILS="${IWCTL_FAILS-}" REASSOCIATE_COOLDOWN="${REASSOCIATE_COOLDOWN-20}" \
         RECONFIGURE_LOCK="${RECONFIGURE_LOCK-$WORK/reconfigure.lock}" \
+        ACQUIRE_SETTLE="${ACQUIRE_SETTLE-1}" SCAN_SETTLE="${SCAN_SETTLE-0}" \
         RENEW_SETTLE="${RENEW_SETTLE-1}" REASSOCIATE_SETTLE="${REASSOCIATE_SETTLE-1}" \
+        REASSOCIATE_GAP="${REASSOCIATE_GAP-0.05}" \
         RECONFIGURE_SETTLE="${RECONFIGURE_SETTLE-1}" POLL_INTERVAL=0.1 PATH="$WORK/bin:$PATH" \
+        SCAN_POLLS_FILE="${SCAN_POLLS_FILE-}" REASSOC_BSSID="${REASSOC_BSSID-}" \
+        REASSOC_UPTIME="${REASSOC_UPTIME-}" \
         UPTIME_FILE_OVERRIDE="$WORK/uptime" STATE_DIR_OVERRIDE="$WORK/state" \
         "$SCRIPT" wlan0 >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
@@ -233,22 +270,80 @@ else
     echo 'OK   disassociating forgets the association'
 fi
 
+# An association with no IPv4 lease after ACQUIRE_SETTLE (e.g. IgnoreCarrierLoss=3s keeping
+# networkd in DHCP backoff across a fast roam/reconnect) must be recovered by full DHCP without
+# touching iwd or attempting a meaningless renew.
 reset_actions
+segment 0 0
 uptime_at 1700
 associate aa:bb:cc:dd:ee:04 4
-check 'associated without an address is a no-op' 0 "$(ADDR_OUTPUT= run)"
-check 'no address means no action' '' "$(actions)"
+check 'missing lease after fast roam is recovered by full DHCP' 0 \
+    "$(ADDR_OUTPUT= FIXED_BY=reconfigure run)"
+check 'missing lease skips renew and never touches iwd when DHCP succeeds' \
+    "$RECONFIGURE" "$(actions)"
+
+# A dead BSS that never answers DHCP escalates to disconnect + scan + connect + full DHCP so
+# iwlwifi runs an uninterrupted full-band scan across 5GHz channels, and records the post-reassoc
+# association so it does not loop or stall later unrelated link events (such as USB tethering).
+reset_actions
+segment 0 0
+uptime_at 1740
+associate aa:bb:cc:dd:ee:14 4
+printf '2\n' >"$WORK/scan-polls"
+check 'dead BSS with no DHCP is recovered by disconnected scan+reassociate+DHCP' 0 \
+    "$(ADDR_OUTPUT= FIXED_BY=reconfigure2 SCAN_SETTLE=2 SCAN_POLLS_FILE=$WORK/scan-polls run)"
+check 'missing lease ladder disconnects before scanning and reconnecting' \
+    "$RECONFIGURE,iwctl station wlan0 disconnect,iwctl station wlan0 scan,iwctl station wlan0 connect Example WLAN,$RECONFIGURE" \
+    "$(actions)"
+check 'disconnected scan waited until Scanning became no' 0 "$(cat "$WORK/scan-polls")"
+reset_actions
+uptime_at 1742
+associate aa:bb:cc:dd:ee:14 6
+check 'handled missing-lease association is not retried' 0 "$(ADDR_OUTPUT= run)"
+check 'handled missing-lease association acts on nothing' '' "$(actions)"
+
+# When reassociation falls back to the same broken BSSID, the kernel resets `connected time` to 0
+# (advancing the derived start timestamp past TOLERANCE). Recording the post-reassociation stamp
+# ensures a later unrelated link change (e.g. plugging in USB tethering minutes later) exits
+# immediately instead of re-running the full 20+s ladder and blocking network-reconfigure.
+reset_actions
+segment 0 0
+uptime_at 1765
+associate aa:bb:cc:dd:ee:16 1
+check 'failed reassociation onto the same broken BSSID reports failure' 1 \
+    "$(ADDR_OUTPUT= REASSOC_BSSID=aa:bb:cc:dd:ee:16 REASSOC_UPTIME=1779 run)"
+reset_actions
+uptime_at 1981
+associate aa:bb:cc:dd:ee:16 202
+check 'unrelated link change after failed reassociation is a no-op' 0 "$(ADDR_OUTPUT= run)"
+check 'unrelated link change does not re-run recovery ladder' '' "$(actions)"
+
+# Fresh association where networkd delivers the IPv4 lease on its own during ACQUIRE_SETTLE:
+# wait for it instead of interrupting DORA with reconfigure or reassociate.
+reset_actions
+segment 1 1
+uptime_at 2020
+associate aa:bb:cc:dd:ee:15 0
+delayed_addr=$WORK/delayed-addr
+: >"$delayed_addr"
+( sleep 0.3; printf '%s' "$ADDRESS" >"$delayed_addr" ) &
+delay_pid=$!
+check 'fresh association waits for networkd DHCP during ACQUIRE_SETTLE' 0 \
+    "$(ADDR_FILE=$delayed_addr ACQUIRE_SETTLE=2 run)"
+wait "$delay_pid" 2>/dev/null || true
+check 'lease arriving during ACQUIRE_SETTLE does not trigger reconfigure or reassociate' \
+    "$RENEW" "$(actions)"
 
 # Past the cooldown the reassociation is available again.
 reset_actions
 segment 0 0
-uptime_at 1800
+uptime_at 2050
 associate aa:bb:cc:dd:ee:06 3
 check 'reassociation is available past the cooldown' 0 "$(FIXED_BY=reassociate run)"
 check 'ladder reassociates again past the cooldown' "$RENEW,$RECONFIGURE,$REASSOCIATE" "$(actions)"
 # One attempt per association: retrying here would loop, because every step changes link state.
 reset_actions
-uptime_at 1802
+uptime_at 2052
 associate aa:bb:cc:dd:ee:06 5
 check 'a handled association is not retried' 0 "$(run)"
 check 'no repair loop' '' "$(actions)"
@@ -259,7 +354,7 @@ check 'no repair loop' '' "$(actions)"
 # and did nothing for three minutes, until the access point deauthenticated the client on its own.
 reset_actions
 segment 0 0
-uptime_at 1900
+uptime_at 2100
 printf '99999\n' >"$WORK/state/reassociated"
 associate aa:bb:cc:dd:ee:0e 3
 check 'a stamp from a previous boot is not a cooldown' 0 "$(FIXED_BY=reassociate run)"
@@ -268,7 +363,7 @@ check 'stale stamp still reassociates' "$RENEW,$RECONFIGURE,$REASSOCIATE" "$(act
 # When nothing recovers the segment, that must be reported rather than reported as success.
 reset_actions
 segment 0 0
-uptime_at 2000
+uptime_at 2200
 associate aa:bb:cc:dd:ee:07 3
 check 'unrecoverable segment reports failure' 1 "$(run)"
 check 'unrecoverable segment tried the whole ladder' \
@@ -277,7 +372,7 @@ check 'unrecoverable segment tried the whole ladder' \
 # iwd being undrivable must not matter when DHCP alone repairs the segment.
 reset_actions
 segment 0 0
-uptime_at 2100
+uptime_at 2300
 associate aa:bb:cc:dd:ee:08 3
 check 'unusable iwd does not block a DHCP repair' 0 "$(IWCTL_FAILS=1 FIXED_BY=reconfigure run)"
 check 'a DHCP repair never touches iwd' "$RENEW,$RECONFIGURE" "$(actions)"
@@ -285,7 +380,7 @@ check 'a DHCP repair never touches iwd' "$RENEW,$RECONFIGURE" "$(actions)"
 # A renew that cannot be delivered must not stop the escalation either.
 reset_actions
 segment 0 0
-uptime_at 2200
+uptime_at 2400
 associate aa:bb:cc:dd:ee:09 3
 check 'undeliverable renew still escalates' 0 "$(RENEW_FAILS=1 FIXED_BY=reassociate run)"
 check 'escalation follows a failed renew' "$RENEW,$RECONFIGURE,$REASSOCIATE" "$(actions)"
@@ -295,7 +390,7 @@ check 'escalation follows a failed renew' "$RENEW,$RECONFIGURE,$REASSOCIATE" "$(
 # that the lease names the right segment. Escalation has to happen on the probe, not on the ARP reply.
 reset_actions
 segment 1 0
-uptime_at 2400
+uptime_at 2500
 associate aa:bb:cc:dd:ee:0b 3
 check 'an answering gateway that does not forward is repaired' 0 "$(FIXED_BY=reassociate run)"
 check 'forwarding failure escalates despite ARP' "$RENEW,$RECONFIGURE,$REASSOCIATE" "$(actions)"
@@ -321,7 +416,7 @@ fi
 # association whenever the probe itself is broken, so it must not be a verdict.
 reset_actions
 segment 1 0
-uptime_at 2500
+uptime_at 2600
 associate aa:bb:cc:dd:ee:0c 3
 check 'an unplaceable probe does not trigger a repair' 0 "$(PROBE_UNPLACEABLE=1 run)"
 check 'unplaceable probe acts only on the renew' "$RENEW" "$(actions)"

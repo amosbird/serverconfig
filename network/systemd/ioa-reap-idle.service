@@ -1,0 +1,15 @@
+# Close idle external iOA.bin pool sockets before the server LB's 3600s lifetime cliff.
+#
+# iOA.bin (1.0.4.55) keeps ~30 persistent ApplyST connections and never retries when the peer
+# sends FIN on the first request after 3600s, returning fake ticket 103000 (HTTP 401). Reaping
+# sockets that have carried no application data for >= 300s (Recv-Q=0, Send-Q=0) closes them
+# while idle, where iOA.bin cleanly opens a fresh connection on the next request. Active 60s
+# heartbeats, SmartGateAgent tunnels, and loopback IPC are untouched.
+[Unit]
+Description=Reap idle external iOA control connections
+After=ioa-netns.service ngnclient.service
+ConditionPathExists=/run/netns/ioa
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ioa/ioa-reap-idle

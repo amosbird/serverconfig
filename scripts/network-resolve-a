@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Resolve IPv4 A records through one resolver on an explicitly selected physical path.
+
+Unlike `dig -b <source>`, which only binds the source address and still lets the kernel
+route an off-link resolver into Tailscale's exit-node table (52) or iOA's 10/8 table, this
+helper pins mark, egress device, and source before connecting — the same three-part pin
+`scripts/network-probe-tcp` uses.
+
+Exit codes:
+
+    0  resolver answered NOERROR with at least one A record (printed one per line)
+    1  resolver answered definitively without an A record (NOERROR empty or NXDOMAIN)
+    2  resolver could not be reached, returned a server error, or socket could not be placed
+"""
+
+import argparse
+import ipaddress
+import secrets
+import socket
+import struct
+import sys
+import time
+
+ANSWERED = 0
+NO_RECORD = 1
+UNREACHABLE = 2
+
+DNS_TYPE_A = 1
+DNS_CLASS_IN = 1
+RCODE_NOERROR = 0
+RCODE_NXDOMAIN = 3
+
+
+def ipv4(value: str) -> str:
+    address = ipaddress.ip_address(value)
+    if address.version != 4:
+        raise argparse.ArgumentTypeError("IPv4 address required")
+    return str(address)
+
+
+def port_number(value: str) -> int:
+    number = int(value, 10)
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError("port must be 1-65535")
+    return number
+
+
+def fwmark(value: str) -> int:
+    number = int(value, 0)
+    if number < 0:
+        raise argparse.ArgumentTypeError("mark must not be negative")
+    return number
+
+
+def positive_float(value: str) -> float:
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("timeout must be positive")
+    return number
+
+
+def encode_qname(name: str) -> bytes:
+    stripped = name.rstrip(".")
+    if not stripped:
+        raise ValueError("empty domain name")
+    encoded = bytearray()
+    for label in stripped.split("."):
+        raw = label.encode("ascii")
+        if not 1 <= len(raw) <= 63:
+            raise ValueError(f"invalid DNS label length: {label!r}")
+        encoded.append(len(raw))
+        encoded.extend(raw)
+    encoded.append(0)
+    if len(encoded) > 255:
+        raise ValueError("domain name exceeds 255 octets")
+    return bytes(encoded)
+
+
+def build_query(txid: int, name: str) -> bytes:
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    question = encode_qname(name) + struct.pack("!HH", DNS_TYPE_A, DNS_CLASS_IN)
+    return header + question
+
+
+def skip_name(packet: bytes, offset: int) -> int:
+    length = len(packet)
+    seen = 0
+    while offset < length:
+        tag = packet[offset]
+        if tag == 0:
+            return offset + 1
+        if (tag & 0xC0) == 0xC0:
+            if offset + 1 >= length:
+                raise ValueError("truncated DNS name pointer")
+            return offset + 2
+        if tag & 0xC0:
+            raise ValueError("unsupported DNS label type")
+        offset += 1 + tag
+        seen += 1
+        if seen > 128 or offset > length:
+            raise ValueError("malformed DNS name")
+    raise ValueError("truncated DNS name")
+
+
+def parse_response(packet: bytes, txid: int) -> tuple[int, bool, list[str]]:
+    if len(packet) < 12:
+        raise ValueError("DNS response shorter than header")
+    resp_id, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", packet[:12])
+    if resp_id != txid:
+        raise ValueError("DNS transaction id mismatch")
+    if not (flags & 0x8000):
+        raise ValueError("DNS packet is not a response")
+    truncated = bool(flags & 0x0200)
+    rcode = flags & 0x000F
+    if rcode != RCODE_NOERROR or truncated:
+        return rcode, truncated, []
+
+    offset = 12
+    for _ in range(qdcount):
+        offset = skip_name(packet, offset)
+        if offset + 4 > len(packet):
+            raise ValueError("truncated DNS question")
+        offset += 4
+
+    addresses: list[str] = []
+    for _ in range(ancount):
+        offset = skip_name(packet, offset)
+        if offset + 10 > len(packet):
+            raise ValueError("truncated DNS answer header")
+        rtype, rclass, _, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        if offset + rdlength > len(packet):
+            raise ValueError("truncated DNS answer rdata")
+        if rtype == DNS_TYPE_A and rclass == DNS_CLASS_IN and rdlength == 4:
+            addr = socket.inet_ntoa(packet[offset : offset + 4])
+            if addr not in addresses:
+                addresses.append(addr)
+        offset += rdlength
+    return rcode, False, addresses
+
+
+def open_pinned_socket(
+    sock_type: int, interface: str, source: str, mark: int, timeout: float
+) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, sock_type)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+        sock.bind((source, 0))
+        sock.settimeout(timeout)
+        return sock
+    except OSError:
+        sock.close()
+        raise
+
+
+def query_udp(
+    server: str, port: int, interface: str, source: str, mark: int, timeout: float, packet: bytes
+) -> bytes:
+    deadline = time.monotonic() + timeout
+    with open_pinned_socket(socket.SOCK_DGRAM, interface, source, mark, timeout) as sock:
+        sock.connect((server, port))
+        sock.send(packet)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DNS UDP query timed out")
+            sock.settimeout(remaining)
+            reply = sock.recv(4096)
+            if len(reply) >= 2 and reply[:2] == packet[:2]:
+                return reply
+
+
+def recv_exact(sock: socket.socket, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        chunk = sock.recv(count - len(chunks))
+        if not chunk:
+            raise EOFError("short read on DNS TCP response")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def query_tcp(
+    server: str, port: int, interface: str, source: str, mark: int, timeout: float, packet: bytes
+) -> bytes:
+    with open_pinned_socket(socket.SOCK_STREAM, interface, source, mark, timeout) as sock:
+        sock.connect((server, port))
+        sock.sendall(struct.pack("!H", len(packet)) + packet)
+        length = struct.unpack("!H", recv_exact(sock, 2))[0]
+        return recv_exact(sock, length)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--server", required=True, type=ipv4)
+    parser.add_argument("--port", type=port_number, default=53)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--source", required=True, type=ipv4)
+    parser.add_argument("--interface", required=True)
+    parser.add_argument("--mark", required=True, type=fwmark)
+    parser.add_argument("--timeout", type=positive_float, default=2.0)
+    args = parser.parse_args()
+
+    try:
+        socket.if_nametoindex(args.interface)
+        txid = secrets.randbits(16)
+        query = build_query(txid, args.name)
+    except (OSError, ValueError) as error:
+        print(f"resolver query not placed: {error}", file=sys.stderr)
+        raise SystemExit(UNREACHABLE)
+
+    try:
+        reply = query_udp(
+            args.server, args.port, args.interface, args.source, args.mark, args.timeout, query
+        )
+        rcode, truncated, addresses = parse_response(reply, txid)
+        if truncated:
+            reply = query_tcp(
+                args.server, args.port, args.interface, args.source, args.mark, args.timeout, query
+            )
+            rcode, _, addresses = parse_response(reply, txid)
+    except (OSError, EOFError, ValueError) as error:
+        print(f"resolver query failed: {error}", file=sys.stderr)
+        raise SystemExit(UNREACHABLE)
+
+    if rcode == RCODE_NXDOMAIN:
+        raise SystemExit(NO_RECORD)
+    if rcode != RCODE_NOERROR:
+        print(f"resolver error rcode={rcode}", file=sys.stderr)
+        raise SystemExit(UNREACHABLE)
+    if not addresses:
+        raise SystemExit(NO_RECORD)
+    for addr in addresses:
+        print(addr)
+    raise SystemExit(ANSWERED)
+
+
+if __name__ == "__main__":
+    main()

@@ -588,13 +588,29 @@ Live on 2026-10-26 18:05: four `iOA.bin` connections had `backoff:9..11`, `rto:1
 unacknowledged Send-Q, and tcpdump showed correctly NATed retransmissions leaving `wlan0` without
 any answer. `ss -K` on just those four brought `type:10003` back within 36s and ST within 52s.
 
-The fix is `TCP_USER_TIMEOUT=30s` on every non-loopback connection the ngnclient cgroup opens.
-`network/ioa-sockops.bpf.c` sets it from a cgroup `sock_ops` program, `ioa-sockops.service`
-pins it, and `ngnclient.service.d/user-timeout.conf` attaches it with `BPFProgram=`. Nothing is
-injected into the vendor process, and SmartGateAgent (statically linked) is covered as well. The
-drop-in only `Wants=` the loader: systemd skips a missing pin with a warning, so a failed load
-falls back to the old behaviour and never stops the tunnel. The option only affects new
-connections, so it applies after the next ngnclient start.
+The fix is `TCP_USER_TIMEOUT=20s` plus short TCP keepalive (`10s` idle, `3s` interval, `3` probes)
+on every non-loopback connection the ngnclient cgroup opens. `iOA.bin` sets `TCP_KEEPIDLE=120s`
+before `connect()`, which never fires because its ngn heartbeat writes every 60s and resets the
+idle timer; overriding keepalive in `BPF_SOCK_OPS_TCP_CONNECT_CB` lets the kernel reap a dead
+control connection while idle (typically 10-20s after resume) instead of waiting for the next beat
+to write into the dead socket and stall another full 60s cycle. `network/ioa-sockops.bpf.c` sets
+these options from a cgroup `sock_ops` program, `ioa-sockops.service` pins it, and
+`ngnclient.service.d/user-timeout.conf` attaches it with `BPFProgram=`. Nothing is injected into
+the vendor process, and SmartGateAgent (statically linked) is covered as well. The drop-in only
+`Wants=` the loader: systemd skips a missing pin with a warning, so a failed load falls back to
+the old behaviour and never stops the tunnel. The option only affects new connections, so it
+applies after the next ngnclient start.
+
+Keeping sockets alive past 60 minutes exposes a second vendor bug in `iOA.bin 1.0.4.55`: its
+`[TicketOwner]` pool holds ~30 persistent `ApplyST` connections, the server load balancer closes
+any connection with FIN on the first request after 3600s, and `iOA.bin` responds to an in-flight
+FIN by replying with a default fake ticket (`103000`, HTTP 401) instead of reconnecting and
+retrying. When a connection is closed while idle (`app_extra1 == NULL`), `iOA.bin` removes it
+silently and opens a fresh connection on the next request with zero 401s. `ioa-reap-idle.timer`
+runs `/usr/local/lib/ioa/ioa-reap-idle` every 5 minutes (stateless) to `ss -K` only `iOA`
+non-loopback `ESTABLISHED` sockets with `Recv-Q=0`, `Send-Q=0`, and kernel `tcp_info`
+`lastsnd`/`lastrcv >= 300s` (application data only, unaffected by keepalive probes), leaving
+active 60s heartbeats, `SmartGateAgent`, and loopback IPC untouched.
 
 A dead connection is not the only cause of 103009. `Current ticket expired, time = 86400` means the
 server has expired the TGT, and only logging in again in the GUI fixes it. While iOA.bin keeps

@@ -35,7 +35,7 @@ RECONFIGURE_LOCK=${RECONFIGURE_LOCK:-/run/lock/network-reconfigure.lock}
 FLOCK=${FLOCK:-/usr/bin/flock}
 if [ -z "${NETWORK_DHCP_REFRESH_LOCKED:-}" ]; then
     export NETWORK_DHCP_REFRESH_LOCKED=1
-    exec "$FLOCK" -w 60 "$RECONFIGURE_LOCK" "$0" "$@"
+    exec "$FLOCK" -o -w 60 "$RECONFIGURE_LOCK" "$0" "$@"
 fi
 
 if [ -z "$IFACE" ]; then
@@ -59,9 +59,12 @@ fi
 # `connected time` has one-second resolution, so the derived association start jitters by a second.
 TOLERANCE=3
 # How long each step may take to show forwarding before the next one is tried, in seconds.
+ACQUIRE_SETTLE=${ACQUIRE_SETTLE:-4}
+SCAN_SETTLE=${SCAN_SETTLE:-5}
 RENEW_SETTLE=${RENEW_SETTLE:-3}
 RECONFIGURE_SETTLE=${RECONFIGURE_SETTLE:-6}
 REASSOCIATE_SETTLE=${REASSOCIATE_SETTLE:-6}
+REASSOCIATE_GAP=${REASSOCIATE_GAP:-1}
 # A forced reassociation is itself a new association, so it needs a floor to avoid a loop.
 REASSOCIATE_COOLDOWN=${REASSOCIATE_COOLDOWN:-20}
 
@@ -188,20 +191,118 @@ claim_reassociation_slot() {
     printf '%s\n' "$now" >"$STATE_DIR/reassociated"
 }
 
+# Wait until iwd reports Scanning=no (up to SCAN_SETTLE seconds) so connect runs against a
+# completed full-band scan rather than racing an in-progress scan or sleeping blindly.
+wait_for_scan() {
+    local deadline now
+    [ "$SCAN_SETTLE" -gt 0 ] || return 0
+    now_ms now
+    deadline=$((now + SCAN_SETTLE * 1000))
+    sleep "$POLL_INTERVAL"
+    while :; do
+        if "$IWCTL" station "$IFACE" show 2>/dev/null |
+            awk '$1 == "Scanning" && $2 == "no" { found = 1 } END { exit !found }'; then
+            return 0
+        fi
+        now_ms now
+        [ "$now" -lt "$deadline" ] || return 0
+        sleep "$POLL_INTERVAL"
+    done
+}
+
+# Keep $state aligned with the live association after a forced reassociation. Reassociating resets
+# the kernel's `connected time` (and may change BSSID); leaving the pre-reassociation start stamp in
+# $state makes the very next unrelated link event (such as plugging in USB tethering) mistake the
+# post-reassociation link for a brand-new association and re-run the entire 20+s recovery ladder,
+# stalling network-reconfigure behind After=network-dhcp-refresh.service.
+record_current_association() {
+    local cur_station cur_bssid cur_connected cur_uptime cur_start
+    cur_station=$("$IW" dev "$IFACE" station dump 2>/dev/null) || cur_station=
+    cur_bssid=$(awk '$1 == "Station" {print $2; exit}' <<<"$cur_station")
+    cur_connected=$(awk '$1 == "connected" && $2 == "time:" {print $3; exit}' <<<"$cur_station")
+    if [ -n "$cur_bssid" ] && [ -n "$cur_connected" ]; then
+        read -r cur_uptime _ <"$UPTIME_FILE"
+        cur_start=$((${cur_uptime%.*} - cur_connected))
+        mkdir -p "$STATE_DIR"
+        printf '%s %s\n' "$cur_bssid" "$cur_start" >"$state"
+    else
+        rm -f "$state"
+    fi
+}
+
 # Reconnects to the SSID and lets iwd pick the BSS; disconnect clears autoconnect, so the reconnect
-# has to be explicit.
+# has to be explicit. When scan=1 (missing-lease recovery), disconnect before scanning so iwlwifi
+# can perform an uninterrupted full-band scan across 5GHz channels and populate a fresh cfg80211 BSS
+# cache immediately before connect.
 reassociate() {
-    local ssid
+    local scan=${1:-0} ssid
     ssid=$("$IW" dev "$IFACE" link | sed -n 's/^[[:space:]]*SSID:[[:space:]]*//p')
     [ -n "$ssid" ] || return 1
     claim_reassociation_slot || return 1
     "$IWCTL" station "$IFACE" disconnect || return 1
-    sleep 1
-    "$IWCTL" station "$IFACE" connect "$ssid" || return 1
+    if [ "$scan" -eq 1 ]; then
+        "$IWCTL" station "$IFACE" scan >/dev/null 2>&1 || true
+        wait_for_scan
+    else
+        sleep "$REASSOCIATE_GAP"
+    fi
+    if ! "$IWCTL" station "$IFACE" connect "$ssid"; then
+        record_current_association
+        return 1
+    fi
+    record_current_association
+}
+
+has_ipv4() {
+    [ -n "$("$IP" -4 -o addr show dev "$IFACE" scope global 2>/dev/null)" ]
+}
+
+wait_for_ipv4() {
+    local deadline now
+    has_ipv4 && return 0
+    [ "$1" -gt 0 ] || return 1
+    now_ms now
+    deadline=$((now + $1 * 1000))
+    while :; do
+        has_ipv4 && return 0
+        now_ms now
+        [ "$now" -lt "$deadline" ] || return 1
+        sleep "$POLL_INTERVAL"
+    done
 }
 
 full_dhcp() {
     "$NETWORKCTL" reconfigure "$IFACE" && segment_usable "$RECONFIGURE_SETTLE"
+}
+
+# Recover an association that still has no IPv4 lease after ACQUIRE_SETTLE. Two real failures
+# present this way: IgnoreCarrierLoss=3s keeping networkd's backed-off DHCP timer across a fast
+# roam/reconnect onto a healthy BSS (full DHCP fixes it without touching iwd), and associating to
+# a BSS that never answers DHCP while another BSS for the same SSID is missing from iwd's scan
+# cache (scan + reassociate + full DHCP recovers it).
+recover_missing_lease() {
+    local association=$1
+    log warning "$association: no IPv4 lease after ${ACQUIRE_SETTLE}s ($(elapsed)); running a full DHCP"
+    if full_dhcp; then
+        log info "$association: full DHCP acquired a working lease ($(elapsed))"
+        return 0
+    fi
+    if reassociate 1; then
+        log warning "$association: still no working lease after DHCP ($(elapsed)); reassociated"
+        if segment_usable "$RENEW_SETTLE"; then
+            record_current_association
+            log info "$association: reassociating acquired a working lease ($(elapsed))"
+            return 0
+        fi
+        if full_dhcp; then
+            record_current_association
+            log info "$association: full DHCP after reassociating acquired a working lease ($(elapsed))"
+            return 0
+        fi
+        record_current_association
+    fi
+    log err "$association: still no working lease after DHCP and reassociating ($(elapsed))"
+    return 1
 }
 
 # Path triggers that arrive while this runs are merged into this run, so the ladder has to finish
@@ -223,13 +324,16 @@ reassert_lease() {
     if reassociate; then
         log warning "$association: still not forwarding after DHCP ($(elapsed)); reassociated"
         if segment_usable "$REASSOCIATE_SETTLE"; then
+            record_current_association
             log info "$association: reassociating restored forwarding ($(elapsed))"
             return 0
         fi
         if full_dhcp; then
+            record_current_association
             log info "$association: full DHCP after reassociating restored forwarding ($(elapsed))"
             return 0
         fi
+        record_current_association
     fi
     log err "$association: still not forwarding after DHCP and reassociating ($(elapsed))"
     return 1
@@ -245,12 +349,6 @@ if [ -z "$bssid" ] || [ -z "$connected" ]; then
     exit 0
 fi
 
-# Without an address networkd is already running a full DHCP, and the resulting link change brings
-# this hook back once there is something to validate.
-if [ -z "$("$IP" -4 -o addr show dev "$IFACE" scope global)" ]; then
-    exit 0
-fi
-
 read -r uptime _ <"$UPTIME_FILE"
 start=$((${uptime%.*} - connected))
 
@@ -261,6 +359,26 @@ if [ -r "$state" ]; then
         [ "$((start > previous_start ? start - previous_start : previous_start - start))" \
             -le "$TOLERANCE" ]; then
         exit 0
+    fi
+fi
+
+# Give networkd ACQUIRE_SETTLE seconds from association start to finish its own initial DHCP before
+# intervening. If no IPv4 lease arrives in time, recover via full DHCP and scan+reassociate once
+# for this association rather than leaving the link permanently IP-less.
+if ! has_ipv4; then
+    wait_s=$((ACQUIRE_SETTLE - connected))
+    [ "$wait_s" -gt 0 ] || wait_s=0
+    if ! wait_for_ipv4 "$wait_s"; then
+        station=$("$IW" dev "$IFACE" station dump 2>/dev/null) || station=
+        current_bssid=$(awk '$1 == "Station" {print $2; exit}' <<<"$station")
+        if [ "$current_bssid" != "$bssid" ]; then
+            [ -n "$current_bssid" ] || rm -f "$state"
+            exit 0
+        fi
+        mkdir -p "$STATE_DIR"
+        printf '%s %s\n' "$bssid" "$start" >"$state"
+        recover_missing_lease "association $bssid on $IFACE (${connected}s old)"
+        exit $?
     fi
 fi
 

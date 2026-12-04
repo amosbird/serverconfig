@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reap idle external iOA control connections
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=ioa-reap-idle.service
+
+[Install]
+WantedBy=timers.target

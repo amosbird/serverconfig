@@ -6,12 +6,14 @@
 # private network namespace wired by veth to a server namespace. Nothing touches the host network.
 #
 # Checks:
-#   1. a non-loopback IPv4, IPv6 and v4-mapped connect gets TCP_USER_TIMEOUT;
+#   1. a non-loopback IPv4, IPv6 and v4-mapped connect gets TCP_USER_TIMEOUT and short keepalive
+#      (including overriding pre-connect setsockopt(TCP_KEEPIDLE=120) as iOA.bin does);
 #   2. a loopback connect (127/8, ::1, ::ffff:127/104) does not;
 #   3. an established connection whose peer goes silent with data in flight fails with ETIMEDOUT
 #      within the bound;
-#   4. negative control: the same client in a unit *without* the program is still waiting well past
-#      the bound, so check 3 cannot pass for some unrelated reason;
+#   4. an established *idle* connection (no data sent after peer goes silent) also fails with
+#      ETIMEDOUT via keepalive within the bound, while negative controls without the program stay
+#      alive well past the bound;
 #   5. deployment: the pin path, the loader unit and the ngnclient drop-in agree, and the drop-in only
 #      wants the loader, so a failed load can never take the tunnel down.
 #   6. mutation: each deliberate break of the program is caught by checks 1-4.
@@ -23,6 +25,9 @@ SRC=$(realpath "${1:-$ROOT/network/ioa-sockops.bpf.c}")
 LOADER="$ROOT/network/systemd/ioa-sockops.service"
 DROPIN="$ROOT/systemd/ngnclient.service.d/user-timeout.conf"
 TIMEOUT_MS=2000
+KEEPIDLE_S=1
+KEEPINTVL_S=1
+KEEPCNT=2
 
 [ "$(id -u)" -eq 0 ] || exec sudo -n bash "$0" "$SRC"
 
@@ -37,8 +42,11 @@ grep -Eq '^Wants=ioa-sockops.service$' "$DROPIN" || fail 'drop-in does not pull 
 grep -Eq '^After=ioa-sockops.service$' "$DROPIN" || fail 'drop-in is not ordered after the loader'
 grep -Eq '^(Requires|BindsTo|Requisite)=' "$DROPIN" && fail 'drop-in makes ngnclient depend hard on BPF'
 grep -Eq '^Before=ngnclient.service$' "$LOADER" || fail 'loader is not ordered before ngnclient'
-grep -Fq 'IOA_USER_TIMEOUT_MS 30000' "$ROOT/network/ioa-sockops.bpf.c" || fail 'production timeout is not 30s'
-ok 'deployment: pin path, ordering and soft dependency agree'
+grep -Fq 'IOA_USER_TIMEOUT_MS 20000' "$ROOT/network/ioa-sockops.bpf.c" || fail 'production timeout is not 20s'
+grep -Fq 'IOA_KEEPIDLE_S 10' "$ROOT/network/ioa-sockops.bpf.c" || fail 'production keepidle is not 10s'
+grep -Fq 'IOA_KEEPINTVL_S 3' "$ROOT/network/ioa-sockops.bpf.c" || fail 'production keepintvl is not 3s'
+grep -Fq 'IOA_KEEPCNT 3' "$ROOT/network/ioa-sockops.bpf.c" || fail 'production keepcnt is not 3'
+ok 'deployment: pin path, ordering, production bounds and soft dependency agree'
 
 # --- runtime ---------------------------------------------------------------------------------------
 
@@ -59,7 +67,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-clang -O2 -target bpf -Wall -Werror -DIOA_USER_TIMEOUT_MS=$TIMEOUT_MS -c "$SRC" -o "$WORK/prog.o"
+clang -O2 -target bpf -Wall -Werror \
+    -DIOA_USER_TIMEOUT_MS=$TIMEOUT_MS \
+    -DIOA_KEEPIDLE_S=$KEEPIDLE_S \
+    -DIOA_KEEPINTVL_S=$KEEPINTVL_S \
+    -DIOA_KEEPCNT=$KEEPCNT \
+    -c "$SRC" -o "$WORK/prog.o"
 bpftool prog load "$WORK/prog.o" "$PIN" type sockops
 
 ip netns add "$NS_C"
@@ -101,30 +114,56 @@ for _ in $(seq 50); do
     sleep 0.1
 done
 
-# Prints "<target> <TCP_USER_TIMEOUT>" for each target.
+# Prints "<target> <TCP_USER_TIMEOUT> <SO_KEEPALIVE> <TCP_KEEPIDLE> <TCP_KEEPINTVL> <TCP_KEEPCNT>"
+# for each target. Prefix a target with "preka:" to simulate iOA.bin setting keepalive (120s/60s*5)
+# before connect().
 cat >"$WORK/probe.py" <<'EOF'
 import socket, sys
-for t in sys.argv[1:]:
+for spec in sys.argv[1:]:
+    preka = spec.startswith('preka:')
+    t = spec[6:] if preka else spec
     fam = socket.AF_INET6 if ':' in t else socket.AF_INET
     s = socket.socket(fam, socket.SOCK_STREAM)
     s.settimeout(5)
+    if preka:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 120)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 60)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
     s.connect((t, 7000))
-    print(t, s.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT), flush=True)
+    print(
+        spec,
+        s.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT),
+        s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+        s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+        s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+        s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+        flush=True,
+    )
     s.close()
 EOF
 
-# Connects, proves the path works, waits for the blackhole, then writes and measures the failure.
+# Connects, proves the path works, waits for the blackhole, then either writes data ("write") or
+# sits completely idle ("idle", simulating iOA's sleep(60) heartbeat loop) and measures the failure.
 cat >"$WORK/stall.py" <<'EOF'
 import errno, os, socket, sys, time
-work, limit = sys.argv[1], float(sys.argv[2])
-s = socket.create_connection(('192.0.2.2', 7000), timeout=5)
+work, mode, limit = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(5)
+# Simulate iOA.bin setting its ineffective 120s keepalive before connect().
+s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 120)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 60)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
+s.connect(('192.0.2.2', 7000))
 s.sendall(b'x'); assert s.recv(1) == b'x'
 open(f'{work}/established', 'w').close()
 while not os.path.exists(f'{work}/blackholed'):
     time.sleep(0.05)
 s.settimeout(limit)
 start = time.monotonic()
-s.sendall(b'y' * 1024)
+if mode == 'write':
+    s.sendall(b'y' * 1024)
 try:
     s.recv(1)
     print('unexpected-data')
@@ -142,31 +181,35 @@ in_unit() {  # in_unit <attach:yes|no> <cmd...>
     systemd-run --quiet --wait --pipe --collect "${props[@]}" "$@"
 }
 
-# --- 1/2. which connects get the option ------------------------------------------------------------
+# --- 1/2. which connects get the options -----------------------------------------------------------
 out=$(in_unit yes python3 "$WORK/probe.py" \
-    192.0.2.2 2001:db8::2 ::ffff:192.0.2.2 127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1)
-declare -A want=(
-    [192.0.2.2]=$TIMEOUT_MS [2001:db8::2]=$TIMEOUT_MS [::ffff:192.0.2.2]=$TIMEOUT_MS
-    [127.0.0.1]=0 [127.0.0.2]=0 [::1]=0 [::ffff:127.0.0.1]=0
-)
-for t in "${!want[@]}"; do
-    got=$(awk -v t="$t" '$1 == t { print $2 }' <<<"$out")
-    [ "$got" = "${want[$t]}" ] || fail "connect to $t: TCP_USER_TIMEOUT=${got:-missing}, want ${want[$t]}"
+    192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2 \
+    127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1)
+wan_want="$TIMEOUT_MS 1 $KEEPIDLE_S $KEEPINTVL_S $KEEPCNT"
+for t in 192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2; do
+    got=$(awk -v t="$t" '$1 == t { print $2, $3, $4, $5, $6 }' <<<"$out")
+    [ "$got" = "$wan_want" ] || fail "connect to $t: got '${got:-missing}', want '$wan_want'"
 done
-ok 'non-loopback IPv4/IPv6/v4-mapped connects get the timeout; loopback connects do not'
+for t in 127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1; do
+    got=$(awk -v t="$t" '$1 == t { print $2, $3 }' <<<"$out")
+    [ "$got" = "0 0" ] || fail "loopback connect to $t: got '${got:-missing}', want '0 0'"
+done
+ok 'non-loopback IPv4/IPv6/v4-mapped connects get timeout+keepalive (overriding pre-connect 120s); loopback does not'
 
 out=$(in_unit no python3 "$WORK/probe.py" 192.0.2.2)
-[ "$out" = "192.0.2.2 0" ] || fail "unit without the program still got a timeout: $out"
+got=$(awk '$1 == "192.0.2.2" { print $2, $3 }' <<<"$out")
+[ "$got" = "0 0" ] || fail "unit without the program still got options: $out"
 ok 'a unit without BPFProgram= is unaffected'
 
 # The loader failing must degrade to the old behaviour, never to a daemon that cannot start.
 out=$(systemd-run --quiet --wait --pipe --collect -p "NetworkNamespacePath=/run/netns/$NS_C" \
     -p "BPFProgram=sock_ops:$PIN-missing" python3 "$WORK/probe.py" 192.0.2.2) ||
     fail 'a unit whose pinned program is missing failed to start'
-[ "$out" = "192.0.2.2 0" ] || fail "missing pin produced: $out"
+got=$(awk '$1 == "192.0.2.2" { print $2, $3 }' <<<"$out")
+[ "$got" = "0 0" ] || fail "missing pin produced: $out"
 ok 'a missing pin is skipped and the unit still runs'
 
-# --- 3/4. a silent peer with data in flight --------------------------------------------------------
+# --- 3/4. silent peer: data in flight and idle keepalive ------------------------------------------
 blackhole() { ip netns exec "$NS_S" nft -f - <<'EOF'
 table inet ioa_uto_test {
     chain inbound {
@@ -177,9 +220,9 @@ EOF
 }
 unblackhole() { ip netns exec "$NS_S" nft delete table inet ioa_uto_test 2>/dev/null || true; }
 
-run_stall() {  # run_stall <attach> <limit-seconds>
+run_stall() {  # run_stall <attach> <mode:write|idle> <limit-seconds>
     rm -f "$WORK/established" "$WORK/blackholed"
-    in_unit "$1" python3 "$WORK/stall.py" "$WORK" "$2" >"$WORK/stall.out" 2>&1 &
+    in_unit "$1" python3 "$WORK/stall.py" "$WORK" "$2" "$3" >"$WORK/stall.out" 2>&1 &
     local pid=$!
     for _ in $(seq 100); do [ -e "$WORK/established" ] && break; sleep 0.05; done
     [ -e "$WORK/established" ] || fail "stall client never established ($(cat "$WORK/stall.out"))"
@@ -190,16 +233,27 @@ run_stall() {  # run_stall <attach> <limit-seconds>
     cat "$WORK/stall.out"
 }
 
-read -r verdict secs < <(run_stall yes 15)
-[ "$verdict" = ETIMEDOUT ] || fail "stalled connection ended with '$verdict $secs', want ETIMEDOUT"
+read -r verdict secs < <(run_stall yes write 15)
+[ "$verdict" = ETIMEDOUT ] || fail "stalled write connection ended with '$verdict $secs', want ETIMEDOUT"
 awk -v s="$secs" -v t=$TIMEOUT_MS 'BEGIN { exit !(s * 1000 >= t * 0.9 && s * 1000 <= t + 3000) }' ||
-    fail "stalled connection aborted after ${secs}s, want about $((TIMEOUT_MS / 1000))s"
-ok "stalled connection aborts with ETIMEDOUT after ${secs}s"
+    fail "stalled write connection aborted after ${secs}s, want about $((TIMEOUT_MS / 1000))s"
+ok "stalled connection with data in flight aborts with ETIMEDOUT after ${secs}s"
 
-read -r verdict secs < <(run_stall no 8)
+read -r verdict secs < <(run_stall no write 8)
 [ "$verdict" = alive ] ||
-    fail "negative control ended with '$verdict $secs'; the stall check proves nothing"
-ok "negative control: without the program the same stall is still pending after ${secs}s"
+    fail "write negative control ended with '$verdict $secs'; the stall check proves nothing"
+ok "negative control (write): without the program the stall is still pending after ${secs}s"
+
+read -r verdict secs < <(run_stall yes idle 15)
+[ "$verdict" = ETIMEDOUT ] || fail "idle dead connection ended with '$verdict $secs', want ETIMEDOUT"
+awk -v s="$secs" -v t=$TIMEOUT_MS 'BEGIN { exit !(s * 1000 >= t * 0.8 && s * 1000 <= t + 3000) }' ||
+    fail "idle dead connection aborted after ${secs}s, want about $((TIMEOUT_MS / 1000))s"
+ok "idle dead connection (no data sent) aborts with ETIMEDOUT via keepalive after ${secs}s"
+
+read -r verdict secs < <(run_stall no idle 6)
+[ "$verdict" = alive ] ||
+    fail "idle negative control ended with '$verdict $secs'; the idle keepalive check proves nothing"
+ok "negative control (idle): without the program the dead socket stays alive after ${secs}s"
 
 # --- 6. mutation checks ---------------------------------------------------------------------------
 # Each mutant must be rejected by the assertions above, or they prove less than they claim. Runs only
@@ -217,5 +271,9 @@ mutate wrong-op 's/BPF_SOCK_OPS_TCP_CONNECT_CB/BPF_SOCK_OPS_PASSIVE_ESTABLISHED_
 mutate only-127001 's/(bpf_ntohl(skops->remote_ip4) >> 24) == 127/skops->remote_ip4 == bpf_htonl(0x7f000001)/'
 mutate v6-loopback 's|return 1;  // ::1|return 0;  // ::1|'
 mutate mapped-loopback 's|>> 24) == 127;  // ::ffff|>> 24) == 10;  // ::ffff|'
-mutate zero-timeout "s/int timeout = IOA_USER_TIMEOUT_MS;/int timeout = 0;/"
+mutate zero-timeout 's/int timeout = IOA_USER_TIMEOUT_MS;/int timeout = 0;/'
+mutate no-keepalive 's/int keepalive = 1;/int keepalive = 0;/'
+mutate long-keepidle 's/int keepidle = IOA_KEEPIDLE_S;/int keepidle = 120;/'
+mutate long-keepintvl 's/int keepintvl = IOA_KEEPINTVL_S;/int keepintvl = 60;/'
+mutate long-keepcnt 's/int keepcnt = IOA_KEEPCNT;/int keepcnt = 9;/'
 ok 'mutation checks: every mutant of the program is rejected'

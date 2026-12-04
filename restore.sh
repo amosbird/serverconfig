@@ -315,10 +315,11 @@ if [[ -n $GUI ]]; then
     sudo install -Dm644 "$DIR/systemd/ngnclient.service.d/gui-bounce.conf" \
         /etc/systemd/system/ngnclient.service.d/gui-bounce.conf
     # A connection killed by a suspend or a network change otherwise keeps iOA's TGT renewal stuck
-    # for 10-15 minutes while the GUI shows logged in. The sock_ops program bounds unacknowledged
-    # data on iOA's connections to 30s; the loader pins it and the drop-in attaches it. It only
-    # applies to connections opened after ngnclient next starts; never restart it to get there,
-    # because a restart forces a TGT re-validation that can log the session out.
+    # for 10-15 minutes while the GUI shows logged in. The sock_ops program bounds iOA's WAN
+    # connections with TCP_USER_TIMEOUT=20s and short keepalive (10s/3s*3); the loader pins it and
+    # the drop-in attaches it. It only applies to connections opened after ngnclient next starts;
+    # never restart it to get there, because a restart forces a TGT re-validation that can log the
+    # session out.
     paru -S --needed --noconfirm bpf libbpf clang
     clang -O2 -target bpf -Wall -Werror -c "$DIR/network/ioa-sockops.bpf.c" \
         -o /tmp/ioa-sockops.bpf.o
@@ -345,6 +346,16 @@ if [[ -n $GUI ]]; then
     sudo systemctl daemon-reload
     sudo systemctl enable ioa-netns.service
     sudo systemctl enable ioa-port@{12639,12649,12679,12759,12769,12101,56100,56101}.socket
+    # Close idle external iOA.bin ticket-pool sockets (>=300s without app data) before the server
+    # LB's 3600s lifetime cliff triggers unretried ApplyST FIN -> fake ticket 103000 (HTTP 401).
+    # Stateless, touches only iOA non-loopback idle sockets, and never restarts ngnclient.
+    sudo install -Dm755 "$DIR/network/ioa-reap-idle" /usr/local/lib/ioa/ioa-reap-idle
+    sudo install -Dm644 "$DIR/network/systemd/ioa-reap-idle.service" \
+        /etc/systemd/system/ioa-reap-idle.service
+    sudo install -Dm644 "$DIR/network/systemd/ioa-reap-idle.timer" \
+        /etc/systemd/system/ioa-reap-idle.timer
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ioa-reap-idle.timer
     install -Dm644 "$DIR/systemd/ioa-health.service" \
         "$HOME/.config/systemd/user/ioa-health.service"
     install -Dm644 "$DIR/systemd/ioa-health.timer" \

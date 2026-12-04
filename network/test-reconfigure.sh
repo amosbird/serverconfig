@@ -84,29 +84,28 @@ EOF
     # the reconciler: portal.hotel.test comes from the declared file, login.hotel.test from
     # the lease's RFC 8910 option, and neither is reachable through the other.
     #
-    # `-b` takes an argument, so the parser has to consume it. Treating the bind address as
-    # the queried name made this stub answer nothing at all, which silently turned every
-    # assertion below into a pass for the wrong reason. The call is also logged, because the
-    # binding is what keeps the query off the exit node: without it the same name resolves
-    # to the public placeholder address and the pin lands on the wrong host.
-    cat >"$WORK/dig" <<'EOF'
+    # The physical A-record resolver stub replaces scripts/network-resolve-a inside the
+    # sandbox. It logs every invocation so the assertions below verify that queries carry the
+    # three-part physical pin (--source, --interface, --mark) rather than relying on source
+    # binding alone.
+    cat >"$WORK/resolver" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$(dirname "$0")/dig-calls"
-[ -e "$(dirname "$0")/dig-unreachable" ] && exit 9
-host='' skip_next=''
-for arg in "$@"; do
-    if [ -n "$skip_next" ]; then skip_next=''; continue; fi
-    case $arg in
-        -b) skip_next=1 ;;
-        @*|+*|A|AAAA|ANY) ;;
-        *) [ -n "$host" ] || host=$arg ;;
+printf '%s\n' "$*" >> "$(dirname "$0")/resolver-calls"
+[ -e "$(dirname "$0")/resolver-unreachable" ] && exit 2
+host=''
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --name) host=${2:-}; shift 2 ;;
+        --server|--source|--interface|--mark|--timeout|--port) shift 2 ;;
+        *) shift ;;
     esac
 done
-[ -e "$(dirname "$0")/dig-no-answer" ] && exit 0
+[ -e "$(dirname "$0")/resolver-no-answer" ] && exit 1
 case $host in
-    portal.hotel.test) printf '198.51.100.9\n' ;;
-    login.hotel.test)  printf '198.51.100.11\n' ;;
-    portal.atour.test) printf '198.51.100.12\n' ;;
+    portal.hotel.test) printf '198.51.100.9\n'; exit 0 ;;
+    login.hotel.test)  printf '198.51.100.11\n'; exit 0 ;;
+    portal.atour.test) printf '198.51.100.12\n'; exit 0 ;;
+    *) exit 1 ;;
 esac
 EOF
     # The desktop notification is a stub that only records being asked. Whether a daemon actually
@@ -116,7 +115,7 @@ EOF
 #!/usr/bin/env bash
 printf 'notify\n' >>"$(dirname "$0")/portal-notify-calls"
 EOF
-    chmod 755 "$WORK/wpa_cli" "$WORK/probe" "$WORK/dig" "$WORK/portal-notify"
+    chmod 755 "$WORK/wpa_cli" "$WORK/probe" "$WORK/resolver" "$WORK/portal-notify"
 }
 
 setup() {
@@ -280,6 +279,7 @@ networkctl() {
 }
 systemctl()  {
     printf '%s\n' "$*" >> WORKDIR/systemctl-calls
+    printf 'systemctl:%s\n' "$*" >> WORKDIR/event-order
     return 0
 }
 tailscale()  { return 1; }
@@ -297,6 +297,7 @@ dig()        { return 9; }
 curl() {
     local redirect='WORKDIR/portal-redirect' url='' landing code=204
     printf '%s\n' "$*" >> WORKDIR/curl-calls
+    printf 'curl:%s\n' "$*" >> WORKDIR/event-order
     case "$*" in
         *captive+json*)
             if [ -r 'WORKDIR/portal-api-json' ]; then
@@ -383,6 +384,7 @@ STATE_FILE_OVERRIDE=WORKDIR/last-applied
 CN_STATE_FILE_OVERRIDE=WORKDIR/cn-last-applied
 CACHE_DIR_OVERRIDE=WORKDIR/cache
 IOA_ENV_STATE_OVERRIDE=WORKDIR/ioa-environment
+UPLINK_STATE_OVERRIDE=WORKDIR/physical-uplink
 # The URL a captive portal redirected to. Recorded so scripts/portal-login can open the page
 # that can actually authenticate this station, rather than the health check its bare host
 # serves.
@@ -414,7 +416,8 @@ for old, new in [
      'DIRECT_FILE="%s/direct.conf"' % work),
     ('LINK_LOCAL_CACHE="${LINK_LOCAL_CACHE_OVERRIDE:-/var/lib/network-reconfigure/link-local-resolved}"',
      'LINK_LOCAL_CACHE="%s/link-local-resolved"' % work),
-    ('DIG="${DIG_OVERRIDE:-dig}"', 'DIG="%s/dig"' % work),
+    ('RESOLVER="${RESOLVER_OVERRIDE:-/home/amos/scripts/network-resolve-a}"',
+     'RESOLVER="%s/resolver"' % work),
     # OFFICE_SRC points at a *copy* of the shipped fragment rather than a hand-written stub. The stub
     # is what let the intranet bootstrap override slip in: it never had those lines, so the assertion
     # that forbids them passed while the shipped file broke iOA login. The copy is needed because
@@ -887,7 +890,7 @@ main() {
     run_script 0 >/dev/null
     if [ "$(band 1000 | grep -Fxc 'from all to 198.51.100.12 lookup main')" -eq 1 ] &&
        [ "$(ip -4 route show table main proto 66 | grep -Fc '198.51.100.12')" -eq 1 ] &&
-       grep -qF 'portal.atour.test' "$WORK/dig-calls"; then
+       grep -qF 'portal.atour.test' "$WORK/resolver-calls"; then
         ok "a portal discovered by probing the link is pinned like a declared one"
     else
         bad "a discovered portal was not pinned: $(band 1000)"
@@ -1060,13 +1063,15 @@ main() {
 
     # The rules are inert without routes behind them: a match whose main-table lookup
     # finds nothing continues at the next rule, which is the exit node.
-    # The resolver query has to name the physical address. Unbound, it is routed by the
-    # first lookup — the tailnet's table 52 — and the same name answers with the public
-    # placeholder instead of this link's address.
-    if grep -Fq -- '-b 10.36.48.162' "$WORK/dig-calls"; then
-        ok "the resolver query is bound to the physical address"
+    # The resolver query must carry the three-part physical pin (source, interface, mark).
+    # Source binding alone (`dig -b`) still falls through to table 52 for off-link non-CN
+    # DHCP resolvers and to table ioa for off-link 10/8 resolvers.
+    if grep -Fq -- '--source 10.36.48.162' "$WORK/resolver-calls" &&
+       grep -Fq -- '--interface wlan0' "$WORK/resolver-calls" &&
+       grep -Fq -- '--mark 0x80000' "$WORK/resolver-calls"; then
+        ok "the resolver query pins physical source, interface, and mark"
     else
-        bad "the resolver query is not bound to the physical address: $(cat "$WORK/dig-calls" 2>/dev/null)"
+        bad "the resolver query is missing physical pins: $(cat "$WORK/resolver-calls" 2>/dev/null)"
     fi
     if ip -4 route show table main proto 66 | grep -Fq '203.0.113.7'; then
         ok "declared address has a route through the physical gateway"
@@ -1087,7 +1092,7 @@ main() {
     # what a DHCP renewal looks like, so treating it as "this link has no such name"
     # withdraws the pin on a transient failure — and the run still exits zero, so nothing
     # reports it. The pin has to survive that.
-    : >"$WORK/dig-unreachable"
+    : >"$WORK/resolver-unreachable"
     run_script 0 >/dev/null
     if [ "$(ip -4 route show table main proto 66 | grep -Fc '198.51.100.9')" -eq 1 ] &&
        [ "$(band 1000 | grep -Fxc 'from all to 198.51.100.9 lookup main')" -eq 1 ]; then
@@ -1095,18 +1100,18 @@ main() {
     else
         bad "an unreachable resolver withdrew the pin: $(ip -4 route show table main proto 66)"
     fi
-    rm -f "$WORK/dig-unreachable"
+    rm -f "$WORK/resolver-unreachable"
 
     # The opposite case must still withdraw, or a pin would outlive the network that
     # justified it. A resolver that answers without an address is real evidence.
-    : >"$WORK/dig-no-answer"
+    : >"$WORK/resolver-no-answer"
     run_script 0 >/dev/null
     if [ "$(ip -4 route show table main proto 66 | grep -Fc '198.51.100.9')" -eq 0 ]; then
         ok "a resolver that answers without an address withdraws the pin"
     else
         bad "a definitive empty answer left the pin behind: $(ip -4 route show table main proto 66)"
     fi
-    rm -f "$WORK/dig-no-answer"
+    rm -f "$WORK/resolver-no-answer"
     run_script 0 >/dev/null
 
     # An entry that stops being declared is withdrawn, which is what makes the file the
@@ -1755,6 +1760,149 @@ main() {
         || bad "cold boot modified tunnel-owned tables or rules"
     [ -s "$WORK/last-applied" ] && ok "state written only after a clean run" \
                                 || bad "no state file after a clean run"
+
+    head_ "offline reconciliation and wired failover while Wi-Fi has no IPv4"
+    # Production runs network-reconfigure with no positional IFACE argument. When all physical
+    # links are down, both physical_device() and wireless_device() are empty; reconciliation must
+    # complete without crashing iptables with an empty -o interface and without sleeping 20s.
+    ip link set wlan0 down
+    ip link set enp1s0 down
+    ip route flush table main dev wlan0 2>/dev/null || true
+    ip route flush table main dev enp1s0 2>/dev/null || true
+    local before_offline took_offline offline_rc
+    before_offline=$EPOCHREALTIME
+    FORCE=1 NSTEST=1 NETWORK_RECONFIGURE_LOCKED=1 \
+        WPA_CLI_OVERRIDE="$WORK/wpa_cli" PROBE_OVERRIDE="$WORK/probe" \
+        bash "$SCRIPT" >/dev/null 2>&1
+    offline_rc=$?
+    took_offline=$(awk -v a="$before_offline" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')
+    [ "$offline_rc" -eq 0 ] \
+        && ok "offline reconciliation with no UP physical links exits clean" \
+        || bad "offline reconciliation exited $offline_rc"
+    awk -v t="$took_offline" 'BEGIN { exit !(t < 3) }' \
+        && ok "offline reconciliation does not stall (${took_offline}s)" \
+        || bad "offline reconciliation stalled for ${took_offline}s"
+
+    # Wi-Fi associated (UP) with no IPv4 lease while USB tethering (enp1s0) comes up with a
+    # working gateway: wired default route and CN NAT must land immediately, without 20s DHCP
+    # waits or captive-portal curl probes on IP-less wlan0.
+    ip addr flush dev wlan0
+    ip link set wlan0 up
+    : > "$WORK/lease"
+    ip addr flush dev enp1s0
+    ip addr add 10.192.253.175/24 dev enp1s0
+    ip link set enp1s0 up
+    printf '   3 router 10.192.253.242\n' > "$WORK/wired-lease"
+    supplicant_says Unauthorized
+    probe_verdict 0
+    : > "$WORK/curl-calls"
+    local before_tether took_tether tether_rc
+    before_tether=$EPOCHREALTIME
+    FORCE=0 NSTEST=1 NETWORK_RECONFIGURE_LOCKED=1 \
+        WPA_CLI_OVERRIDE="$WORK/wpa_cli" PROBE_OVERRIDE="$WORK/probe" \
+        bash "$SCRIPT" >/dev/null 2>&1
+    tether_rc=$?
+    took_tether=$(awk -v a="$before_tether" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')
+    [ "$tether_rc" -eq 0 ] \
+        && ok "wired failover with IP-less Wi-Fi exits clean" \
+        || bad "wired failover with IP-less Wi-Fi exited $tether_rc"
+    awk -v t="$took_tether" 'BEGIN { exit !(t < 3) }' \
+        && ok "wired failover does not wait on IP-less Wi-Fi (${took_tether}s)" \
+        || bad "wired failover stalled for ${took_tether}s"
+    if ip -4 route show table main default | grep -Fq 'default via 10.192.253.242 dev enp1s0 metric 100'; then
+        ok "wired tether earns main's default route immediately"
+    else
+        bad "wired tether got no default route: $(ip -4 route show table main default)"
+    fi
+    if iptables -t nat -S POSTROUTING | grep -Eq -- '^-A POSTROUTING -o enp1s0 -m mark --mark 0x2(/0xffffffff)? -j MASQUERADE$'; then
+        ok "CN source NAT switches to the wired tether"
+    else
+        bad "CN source NAT did not switch to enp1s0: $(iptables -t nat -S POSTROUTING)"
+    fi
+    if [ ! -s "$WORK/curl-calls" ]; then
+        ok "IP-less Wi-Fi is not probed for captive portals"
+    else
+        bad "IP-less Wi-Fi triggered captive-portal probes: $(cat "$WORK/curl-calls")"
+    fi
+
+    head_ "carrier loss skips probes and uplink recovery clears SmartDNS prohibit"
+    # Restore a healthy wireless uplink with a resolved link-local pin, then simulate a
+    # resume Lost-carrier event where the old IPv4 lease and default route are momentarily
+    # still present on wlan0.
+    ip link set enp1s0 down
+    ip addr flush dev enp1s0
+    ip route flush table main dev enp1s0 2>/dev/null || true
+    ip addr replace 10.36.48.162/20 dev wlan0
+    ip link set wlan0 up
+    ip link set wlan0 carrier on
+    ip route replace 10.36.48.1/32 dev wlan0 scope link
+    ip route replace default via 10.36.48.1 dev wlan0
+    printf '   6 domain name server 202.152.254.65\n' > "$WORK/lease"
+    printf 'portal.hotel.test\n' > "$WORK/direct.conf"
+    run_script 0 >/dev/null
+
+    # Steady-state rerun must not restart SmartDNS.
+    : > "$WORK/systemctl-calls"
+    run_script 0 >/dev/null
+    if ! grep -Fq 'restart smartdns' "$WORK/systemctl-calls"; then
+        ok "steady-state wireless uplink does not restart SmartDNS"
+    else
+        bad "steady-state wireless uplink restarted SmartDNS: $(cat "$WORK/systemctl-calls")"
+    fi
+
+    # Lost carrier while old IPv4 address + default route are still attached: must skip
+    # curl/resolver probes, keep the cached link-local pin, and not restart SmartDNS while down.
+    ip link set wlan0 carrier off
+    : > "$WORK/curl-calls"
+    : > "$WORK/resolver-calls"
+    : > "$WORK/systemctl-calls"
+    run_script 0 >/dev/null
+    if [ ! -s "$WORK/curl-calls" ] &&
+       [ ! -s "$WORK/resolver-calls" ] &&
+       ip -4 route show table main proto 66 | grep -Fq '198.51.100.9' &&
+       ! grep -Fq 'restart smartdns' "$WORK/systemctl-calls"; then
+        ok "carrier-less Wi-Fi skips probes, keeps pins, and does not restart SmartDNS"
+    else
+        bad "carrier-less Wi-Fi misbehaved: curl=$(cat "$WORK/curl-calls") resolver=$(cat "$WORK/resolver-calls") systemctl=$(cat "$WORK/systemctl-calls")"
+    fi
+
+    # Carrier returns on the exact same gateway/IP: must restart SmartDNS exactly once to
+    # clear its hardcoded 5s upstream prohibit window — and do so BEFORE captive-portal curl
+    # probes run so the probes themselves do not stall on SERVFAIL.
+    ip link set wlan0 carrier on
+    : > "$WORK/systemctl-calls"
+    : > "$WORK/event-order"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'restart smartdns' "$WORK/systemctl-calls")" -eq 1 ] &&
+       awk '
+           /^systemctl:restart smartdns$/ && !dns { dns = NR }
+           /^curl:/ && !curl { curl = NR }
+           END { exit !(dns > 0 && curl > 0 && dns < curl) }
+       ' "$WORK/event-order"; then
+        ok "uplink recovery restarts SmartDNS once before captive-portal curl probes"
+    else
+        bad "uplink recovery SmartDNS ordering wrong: calls=$(cat "$WORK/systemctl-calls") order=$(cat "$WORK/event-order")"
+    fi
+
+    # Following steady-state run must not restart SmartDNS again.
+    : > "$WORK/systemctl-calls"
+    run_script 0 >/dev/null
+    if ! grep -Fq 'restart smartdns' "$WORK/systemctl-calls"; then
+        ok "post-recovery steady state does not restart SmartDNS"
+    else
+        bad "post-recovery steady state restarted SmartDNS: $(cat "$WORK/systemctl-calls")"
+    fi
+
+    # Direct gateway switch (roaming without an observed offline event) restarts SmartDNS once.
+    ip route replace 10.36.48.2/32 dev wlan0 scope link
+    ip route replace default via 10.36.48.2 dev wlan0
+    : > "$WORK/systemctl-calls"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'restart smartdns' "$WORK/systemctl-calls")" -eq 1 ]; then
+        ok "gateway switch restarts SmartDNS once"
+    else
+        bad "gateway switch expected 1 SmartDNS restart, got: $(cat "$WORK/systemctl-calls")"
+    fi
 
     printf '\n\033[1m%s passed, %s failed\033[0m\n' "$pass" "$fail"
     [ "$fail" -eq 0 ]

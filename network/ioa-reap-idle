@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Reap idle external iOA.bin TCP connections inside netns ioa before the server LB's
+# 3600s connection lifetime cliff triggers unretried ApplyST FIN -> fake ticket 103000 (401).
+#
+# Stateless by design: kernel tcp_info lastsnd/lastrcv measure application-layer data only
+# (unaffected by TCP keepalive probes), cleanly separating idle ticket-pool connections
+# (>=300s idle) from active 60s heartbeats, SmartGateAgent tunnels, and loopback IPC.
+
+set -euo pipefail
+
+NETNS="${IOA_REAP_NETNS-ioa}"
+PROC="${IOA_REAP_PROC:-iOA}"
+IDLE_SEC="${IOA_REAP_IDLE_SEC:-300}"
+
+[[ "$IDLE_SEC" =~ ^[1-9][0-9]*$ ]] || {
+    echo "invalid IOA_REAP_IDLE_SEC: $IDLE_SEC" >&2
+    exit 2
+}
+
+if [ -n "$NETNS" ] && [ ! -e "/run/netns/$NETNS" ]; then
+    exit 0
+fi
+
+run_ss() {
+    if [ -n "$NETNS" ]; then
+        ip netns exec "$NETNS" ss "$@"
+    else
+        ss "$@"
+    fi
+}
+
+reaped=0
+while read -r local_ep peer_ep; do
+    [ -n "$local_ep" ] && [ -n "$peer_ep" ] || continue
+    killed=$(run_ss -K -Htn src "$local_ep" dst "$peer_ep" 2>/dev/null || true)
+    if [ -n "$killed" ]; then
+        reaped=$((reaped + 1))
+    fi
+done < <(
+    run_ss -HOnipt state established | awk -v proc="$PROC" -v idle_ms="$((IDLE_SEC * 1000))" '
+        function is_loopback(ep,    addr) {
+            addr = ep
+            sub(/:[0-9]+$/, "", addr)
+            gsub(/^\[|\]$/, "", addr)
+            sub(/%.*$/, "", addr)
+            return (addr ~ /^127\./ || addr == "::1" || addr ~ /^::ffff:127\./)
+        }
+        function owned_only_by(line, name,    u, n, parts, k, prefix) {
+            if (!match(line, /users:\(\([^ ]+\)\)/)) return 0
+            u = substr(line, RSTART + 8, RLENGTH - 10)
+            n = split(u, parts, /\),\(/)
+            prefix = "\"" name "\",pid="
+            for (k = 1; k <= n; k++) {
+                if (index(parts[k], prefix) != 1) return 0
+            }
+            return n > 0
+        }
+        $1 == "0" && $2 == "0" && !is_loopback($3) && !is_loopback($4) &&
+        owned_only_by($0, proc) {
+            lastsnd = -1
+            lastrcv = -1
+            for (i = 5; i <= NF; i++) {
+                if ($i ~ /^lastsnd:[0-9]+$/) lastsnd = substr($i, 9) + 0
+                else if ($i ~ /^lastrcv:[0-9]+$/) lastrcv = substr($i, 9) + 0
+            }
+            if (lastsnd >= idle_ms && lastrcv >= idle_ms) {
+                print $3, $4
+            }
+        }
+    '
+)
+
+if [ "$reaped" -gt 0 ] && [ "${IOA_REAP_LOG:-1}" = 1 ] && command -v logger >/dev/null 2>&1; then
+    logger -t ioa-reap-idle -p daemon.info \
+        "reaped $reaped idle $PROC connection(s) (>=${IDLE_SEC}s)"
+fi
