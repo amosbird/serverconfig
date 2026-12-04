@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+
 function on() {
-    redshift -P -O 4500
-    echo "on" >/tmp/gamma
+    redshift -P -O 4500 && echo "on" >/tmp/gamma
 }
 
 function off() {
-    redshift -x
-    echo "off" >/tmp/gamma
+    redshift -x && echo "off" >/tmp/gamma
 }
 
 function toggle() {
@@ -23,7 +24,7 @@ function toggle() {
     fi
 }
 
-case $1 in
+case ${1:-} in
 on)
     on
     ;;

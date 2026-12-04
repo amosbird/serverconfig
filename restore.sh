@@ -160,9 +160,16 @@ if [[ -n $GUI ]]; then
     systemctl --user restart xdg-desktop-portal.service
     update-desktop-database "$HOME/.local/share/applications"
     sudo cp "$DIR"/xkb/symbols/{us,pc,inet} /usr/share/X11/xkb/symbols/
+    sudo install -Dm644 "$DIR"/xorg/10-nvidia-prime.conf \
+        /etc/X11/xorg.conf.d/10-nvidia-prime.conf
+    sudo rm -f /etc/X11/xorg.conf.d/10-nvidia-prime.conf.bak
     sudo install -Dm644 "$DIR"/xorg/30-touchpad.conf \
         /etc/X11/xorg.conf.d/30-touchpad.conf
     sudo install -Dm644 "$DIR"/modprobe.d/psmouse.conf /etc/modprobe.d/psmouse.conf
+    sudo install -Dm644 "$DIR"/modprobe.d/nvidia-rtd3.conf /etc/modprobe.d/nvidia-rtd3.conf
+    sudo rm -f /etc/modprobe.d/nvidia-gsp.conf
+    sudo install -Dm644 "$DIR"/udev/rules.d/80-nvidia-pm.rules \
+        /etc/udev/rules.d/80-nvidia-pm.rules
     sudo install -Dm644 "$DIR"/tlp/tlp.conf /etc/tlp.conf
     sudo tlp start >/dev/null
     setxkbmap us
@@ -260,14 +267,20 @@ if [[ -n $GUI ]]; then
 
     systemctl --user enable --now gcr-ssh-agent.socket
 
-    sudo cp "$DIR"/gpu-switch/gpu-switch.service /etc/systemd/system/
-    sudo cp "$DIR"/gpu-switch/gpu-power.{service,timer} /etc/systemd/system/
-    sudo cp "$DIR"/gpu-switch/99-gpu-power.rules /etc/udev/rules.d/
+    # Retired: unified Intel primary + NVIDIA Reverse PRIME + RTD3 (xorg/10-nvidia-prime.conf,
+    # modprobe.d/nvidia-rtd3.conf, udev/rules.d/80-nvidia-pm.rules) replaces dual boot switching
+    # and the battery driver-unloading timer. nvidia-persistenced pins the GPU in D0 and blocks
+    # RTD3 D3cold, so keep it disabled.
+    sudo systemctl disable --now gpu-switch.service gpu-power.timer gpu-power.service \
+        nvidia-persistenced.service 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/gpu-switch.service \
+        /etc/systemd/system/gpu-power.service \
+        /etc/systemd/system/gpu-power.timer \
+        /etc/udev/rules.d/99-gpu-power.rules
     sudo cp "$DIR"/systemd/power-log.service /etc/systemd/system/
     sudo udevadm control --reload-rules
     sudo systemctl daemon-reload
-    sudo systemctl enable gpu-switch.service
-    sudo systemctl enable --now gpu-power.timer power-log.service
+    sudo systemctl enable --now power-log.service
     paru -S --needed --noconfirm bzmenu-bin pavucontrol luajit
     sudo systemctl disable --now libinput-gestures.service 2>/dev/null || true
     sudo install -Dm644 "$DIR/systemd/touchegg.service.d/override.conf" \
@@ -286,6 +299,8 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/fcitx5-indicator.service"
     install -Dm644 "$DIR/systemd/clock-indicator.service" \
         "$HOME/.config/systemd/user/clock-indicator.service"
+    install -Dm644 "$DIR/systemd/display-watcher.service" \
+        "$HOME/.config/systemd/user/display-watcher.service"
     # A unit of its own: the indicators restart the tray for a row of icons
     # that will not come right, and a tray they had spawned themselves would
     # go down with the next restart of the indicator that spawned it.

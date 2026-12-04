@@ -8,7 +8,7 @@
 Whole system = battery discharge rate (only meaningful on battery). Components = Intel RAPL
 (package/core/uncore/dram/psys). Per process = package power split by CPU time share -- an
 estimate, same approach as powertop/Scaphandre/Kepler. GPU = dGPU PCI power state; nvidia-smi
-is never called because it would load the driver and wake the card.
+is never called because it would wake the dGPU out of D3cold.
 """
 import os
 import sqlite3

@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""Unified XRandR display layout manager and hotplug/resume watcher.
+
+Centralizes laptop/external/extend layout switching, PRIME provider binding,
+ghost-output filtering, stale CRTC cleanup, and event-driven hotplug/wake
+reconciliation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Sequence, TypeVar
+
+T = TypeVar("T")
+
+INTERNAL_RE = re.compile(r"^(?:eDP|LVDS)", re.IGNORECASE)
+DRM_INTERNAL_RE = re.compile(r"^card\d+-(?:eDP|LVDS)-", re.IGNORECASE)
+DRM_CONNECTOR_RE = re.compile(r"^card\d+-.+")
+
+PROVIDER_RE = re.compile(
+    r"^Provider\s+(?P<index>\d+):\s+id:\s+\S+\s+"
+    r"cap:\s+0x[0-9a-fA-F]+(?:,\s*(?P<caps>.*?))?\s+"
+    r"crtcs:\s+\d+\s+outputs:\s+\d+\s+"
+    r"associated providers:\s+(?P<assoc>\d+)\s+"
+    r"name:(?P<name>.+)$"
+)
+OUTPUT_HEADER_RE = re.compile(
+    r"^(?P<name>\S+)\s+(?P<status>connected|disconnected|unknown connection)"
+    r"(?:\s+(?P<rest>.*))?$"
+)
+GEOMETRY_RE = re.compile(r"\b(\d+)x(\d+)\+(\d+)\+(\d+)\b")
+PHYS_MM_RE = re.compile(r"\b(\d+)mm\s+x\s+(\d+)mm\b")
+ORPHAN_MODE_RE = re.compile(r"^\s+\S+\s+\(0x[0-9a-fA-F]+\)")
+MODE_LINE_RE = re.compile(r"^\s+(?P<name>\S+)\s+(?P<rates>.+)$")
+RATES_LINE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:\s*[*+]+)?(?:\s+|$))+$")
+RATE_PAIR_RE = re.compile(r"(\d+(?:\.\d+)?)(?:\s*([*+]+))?")
+MODE_DIM_RE = re.compile(r"^(?P<w>\d+)x(?P<h>\d+)(?P<interlaced>i)?")
+
+VALID_MODES = ("laptop", "external", "extend")
+WALLPAPER_PATH = Path.home() / "git/serverconfig/black_4k.jpg"
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+@dataclasses.dataclass(frozen=True)
+class Provider:
+    index: int
+    name: str
+    caps: tuple[str, ...]
+    associated: int
+
+    @property
+    def is_source_output(self) -> bool:
+        return "Source Output" in self.caps
+
+    @property
+    def is_sink_output(self) -> bool:
+        return "Sink Output" in self.caps
+
+
+@dataclasses.dataclass(frozen=True)
+class Mode:
+    name: str
+    width: int
+    height: int
+    rate: float
+    preferred: bool = False
+    current: bool = False
+    interlaced: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class Output:
+    name: str
+    connected: bool
+    primary: bool
+    active: bool
+    geometry: tuple[int, int, int, int] | None
+    phys_mm: tuple[int, int] | None
+    modes: tuple[Mode, ...]
+
+    @property
+    def is_internal(self) -> bool:
+        return bool(INTERNAL_RE.match(self.name))
+
+    @property
+    def max_pixels(self) -> int:
+        if not self.modes:
+            return 0
+        return max(m.width * m.height for m in self.modes)
+
+
+@dataclasses.dataclass(frozen=True)
+class OutputTarget:
+    name: str
+    mode: Mode | None
+    x: int
+    y: int
+    primary: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class LayoutPlan:
+    requested_mode: str
+    effective_mode: str
+    enabled: tuple[OutputTarget, ...]
+    disabled: tuple[str, ...]
+    ghosts: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class SavedState:
+    topology: tuple[str, ...]
+    mode: str
+    source: str
+
+
+def runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base and os.path.isdir(base):
+        return Path(base) / "displayctl"
+    return Path(f"/tmp/displayctl-{os.getuid()}")
+
+
+def state_file_path() -> Path:
+    return runtime_dir() / "state.json"
+
+
+def lock_file_path() -> Path:
+    return runtime_dir() / "displayctl.lock"
+
+
+def parse_providers(text: str) -> list[Provider]:
+    providers: list[Provider] = []
+    for line in text.splitlines():
+        match = PROVIDER_RE.match(line.strip())
+        if not match:
+            continue
+        raw_caps = (match.group("caps") or "").strip()
+        caps = tuple(c.strip() for c in raw_caps.split(",") if c.strip())
+        providers.append(
+            Provider(
+                index=int(match.group("index")),
+                name=match.group("name").strip(),
+                caps=caps,
+                associated=int(match.group("assoc")),
+            )
+        )
+    return providers
+
+
+def planned_provider_bindings(providers: Sequence[Provider]) -> list[tuple[str, str]]:
+    """Return (sink, source) pairs that need xrandr --setprovideroutputsource."""
+    if len(providers) < 2:
+        return []
+    primary = next((p for p in providers if p.index == 0 and p.is_source_output), None)
+    if primary is None:
+        return []
+    bindings: list[tuple[str, str]] = []
+    for prov in providers:
+        if prov.index == primary.index:
+            continue
+        if prov.is_sink_output and prov.associated == 0:
+            bindings.append((prov.name, primary.name))
+    return bindings
+
+
+def parse_xrandr_query(text: str) -> list[Output]:
+    outputs: list[Output] = []
+    current_header: dict | None = None
+    current_modes: list[Mode] = []
+
+    def flush() -> None:
+        nonlocal current_header, current_modes
+        if current_header is None:
+            return
+        outputs.append(
+            Output(
+                name=current_header["name"],
+                connected=current_header["connected"],
+                primary=current_header["primary"],
+                active=current_header["active"],
+                geometry=current_header["geometry"],
+                phys_mm=current_header["phys_mm"],
+                modes=tuple(current_modes),
+            )
+        )
+        current_header = None
+        current_modes = []
+
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("Screen "):
+            continue
+        if not line[0].isspace():
+            flush()
+            match = OUTPUT_HEADER_RE.match(line)
+            if not match:
+                continue
+            rest = match.group("rest") or ""
+            geom_match = GEOMETRY_RE.search(rest)
+            geometry = (
+                tuple(int(g) for g in geom_match.groups())
+                if geom_match
+                else None
+            )
+            mm_match = PHYS_MM_RE.search(rest)
+            phys_mm = (
+                (int(mm_match.group(1)), int(mm_match.group(2)))
+                if mm_match
+                else None
+            )
+            tokens = rest.split()
+            current_header = {
+                "name": match.group("name"),
+                "connected": match.group("status") == "connected",
+                "primary": "primary" in tokens,
+                "active": geometry is not None,
+                "geometry": geometry,
+                "phys_mm": phys_mm,
+            }
+            continue
+
+        if current_header is None:
+            continue
+        if ORPHAN_MODE_RE.match(line):
+            flush()
+            continue
+
+        mode_match = MODE_LINE_RE.match(line)
+        if not mode_match:
+            continue
+        mode_name = mode_match.group("name")
+        dim_match = MODE_DIM_RE.match(mode_name)
+        if not dim_match:
+            continue
+        rates_raw = mode_match.group("rates").strip()
+        if not RATES_LINE_RE.match(rates_raw):
+            continue
+        parsed_rates: list[tuple[float, bool, bool]] = []
+        for rate_str, flags in RATE_PAIR_RE.findall(rates_raw):
+            parsed_rates.append(
+                (float(rate_str), "*" in flags, "+" in flags)
+            )
+        if not parsed_rates:
+            continue
+
+        w = int(dim_match.group("w"))
+        h = int(dim_match.group("h"))
+        interlaced = bool(dim_match.group("interlaced"))
+        best_rate = max(
+            parsed_rates,
+            key=lambda item: (item[2], item[0]),
+        )
+        current_modes.append(
+            Mode(
+                name=mode_name,
+                width=w,
+                height=h,
+                rate=best_rate[0],
+                preferred=any(item[2] for item in parsed_rates),
+                current=any(item[1] for item in parsed_rates),
+                interlaced=interlaced,
+            )
+        )
+
+    flush()
+    return outputs
+
+
+def read_drm_external_connected(drm_root: Path = Path("/sys/class/drm")) -> tuple[bool, int]:
+    """Return (drm_available, connected_external_connector_count)."""
+    if not drm_root.is_dir():
+        return (False, 0)
+    saw_external_connector = False
+    connected_count = 0
+    for entry in sorted(drm_root.iterdir()):
+        name = entry.name
+        if not DRM_CONNECTOR_RE.match(name):
+            continue
+        status_path = entry / "status"
+        if not status_path.is_file():
+            continue
+        if DRM_INTERNAL_RE.match(name):
+            continue
+        saw_external_connector = True
+        try:
+            status = status_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if status == "connected":
+            connected_count += 1
+    return (saw_external_connector, connected_count)
+
+
+def classify_outputs(
+    outputs: Sequence[Output],
+    drm_external: tuple[bool, int],
+) -> tuple[Output | None, list[Output], list[Output]]:
+    """Split outputs into (internal, real_externals, ghost_externals)."""
+    connected_internal = [o for o in outputs if o.connected and o.is_internal]
+    internal = connected_internal[0] if connected_internal else None
+
+    connected_externals = sorted(
+        (o for o in outputs if o.connected and not o.is_internal),
+        key=lambda o: o.name,
+    )
+    drm_available, drm_ext_count = drm_external
+
+    if not drm_available:
+        return (internal, connected_externals, [])
+
+    if drm_ext_count == 0:
+        return (internal, [], connected_externals)
+
+    if len(connected_externals) <= drm_ext_count:
+        return (internal, connected_externals, [])
+
+    # More RandR externals report connected than DRM reports physically attached
+    # (for example, a stale ConnectedMonitor fake output alongside a real one).
+    # Drop the weakest 0mm x 0mm synthetic candidates first.
+    ranked = sorted(
+        connected_externals,
+        key=lambda o: (
+            o.phys_mm is not None and o.phys_mm != (0, 0),
+            o.max_pixels,
+            o.name,
+        ),
+        reverse=True,
+    )
+    real = sorted(ranked[:drm_ext_count], key=lambda o: o.name)
+    ghosts = sorted(ranked[drm_ext_count:], key=lambda o: o.name)
+    return (internal, real, ghosts)
+
+
+def pick_mode(output: Output) -> Mode | None:
+    if not output.modes:
+        return None
+    progressive = [m for m in output.modes if not m.interlaced]
+    pool = progressive if progressive else list(output.modes)
+    preferred = [m for m in pool if m.preferred]
+    if preferred:
+        return max(preferred, key=lambda m: (m.width * m.height, m.rate))
+    return max(pool, key=lambda m: (m.width * m.height, m.rate))
+
+
+def _layout_externals(externals: Sequence[Output]) -> list[OutputTarget]:
+    targets: list[OutputTarget] = []
+    x = 0
+    for idx, ext in enumerate(externals):
+        chosen = pick_mode(ext)
+        targets.append(OutputTarget(ext.name, chosen, x, 0, idx == 0))
+        x += chosen.width if chosen else 0
+    return targets
+
+
+def build_layout_plan(
+    mode: str,
+    outputs: Sequence[Output],
+    drm_external: tuple[bool, int],
+) -> LayoutPlan:
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unsupported display mode: {mode}")
+
+    internal, externals, ghosts = classify_outputs(outputs, drm_external)
+    effective_mode = mode
+    enabled: list[OutputTarget] = []
+
+    if mode == "laptop":
+        if internal is not None:
+            enabled.append(OutputTarget(internal.name, pick_mode(internal), 0, 0, True))
+        elif externals:
+            effective_mode = "external"
+            enabled.extend(_layout_externals(externals))
+    elif mode == "external":
+        if externals:
+            enabled.extend(_layout_externals(externals))
+        elif internal is not None:
+            effective_mode = "laptop"
+            enabled.append(OutputTarget(internal.name, pick_mode(internal), 0, 0, True))
+    elif mode == "extend":
+        if internal is not None and externals:
+            int_mode = pick_mode(internal)
+            int_w = int_mode.width if int_mode else 0
+            ext_modes = [(ext, pick_mode(ext)) for ext in externals]
+            ext_total_w = sum(m.width for _, m in ext_modes if m is not None)
+            top_row_h = max((m.height for _, m in ext_modes if m is not None), default=0)
+            row_w = max(int_w, ext_total_w)
+            int_x = (row_w - int_w) // 2
+            ext_x = (row_w - ext_total_w) // 2
+
+            enabled.append(OutputTarget(internal.name, int_mode, int_x, top_row_h, True))
+            for ext, chosen in ext_modes:
+                ext_h = chosen.height if chosen else 0
+                ext_y = top_row_h - ext_h
+                enabled.append(OutputTarget(ext.name, chosen, ext_x, ext_y, False))
+                ext_x += chosen.width if chosen else 0
+        elif internal is not None:
+            effective_mode = "laptop"
+            enabled.append(OutputTarget(internal.name, pick_mode(internal), 0, 0, True))
+        elif externals:
+            effective_mode = "external"
+            enabled.extend(_layout_externals(externals))
+
+    enabled_names = {t.name for t in enabled}
+    disabled = sorted(
+        o.name
+        for o in outputs
+        if o.name not in enabled_names and (o.active or o.connected)
+    )
+
+    return LayoutPlan(
+        requested_mode=mode,
+        effective_mode=effective_mode,
+        enabled=tuple(enabled),
+        disabled=tuple(disabled),
+        ghosts=tuple(g.name for g in ghosts),
+    )
+
+
+def layout_matches_current(plan: LayoutPlan, outputs: Sequence[Output]) -> bool:
+    by_name = {o.name: o for o in outputs}
+
+    for name in plan.disabled:
+        out = by_name.get(name)
+        if out is not None and out.active:
+            return False
+
+    for target in plan.enabled:
+        out = by_name.get(target.name)
+        if out is None or not out.active or out.geometry is None:
+            return False
+        if out.primary != target.primary:
+            return False
+        cur_w, cur_h, cur_x, cur_y = out.geometry
+        if (cur_x, cur_y) != (target.x, target.y):
+            return False
+        if target.mode is not None and (cur_w, cur_h) != (
+            target.mode.width,
+            target.mode.height,
+        ):
+            return False
+
+    return True
+
+
+def build_xrandr_args(plan: LayoutPlan, *, only_off: bool = False) -> list[str]:
+    args = ["xrandr"]
+    for name in plan.disabled:
+        args.extend(["--output", name, "--off"])
+    if only_off:
+        return args
+    for target in plan.enabled:
+        args.extend(["--output", target.name])
+        if target.primary:
+            args.append("--primary")
+        if target.mode is not None:
+            args.extend(["--mode", target.mode.name])
+        else:
+            args.append("--auto")
+        args.extend(["--pos", f"{target.x}x{target.y}", "--rotate", "normal"])
+    return args
+
+
+def topology_signature(
+    outputs: Sequence[Output],
+    drm_external: tuple[bool, int],
+) -> tuple[str, ...]:
+    internal, externals, _ = classify_outputs(outputs, drm_external)
+    names: list[str] = []
+    if internal is not None:
+        names.append(internal.name)
+    names.extend(o.name for o in externals)
+    return tuple(names)
+
+
+def decide_auto_mode(
+    outputs: Sequence[Output],
+    drm_external: tuple[bool, int],
+    saved: SavedState | None,
+    *,
+    is_init: bool = False,
+) -> tuple[str, str]:
+    """Decide (target_mode, source) for init or hotplug/wake reconciliation."""
+    _internal, externals, _ghosts = classify_outputs(outputs, drm_external)
+    current_topology = topology_signature(outputs, drm_external)
+
+    if not externals:
+        return ("laptop", "auto")
+
+    if is_init or saved is None:
+        return ("extend", "auto")
+
+    if saved.topology == current_topology and saved.mode in VALID_MODES:
+        return (saved.mode, saved.source)
+
+    return ("extend", "auto")
+
+
+def load_state(path: Path | None = None) -> SavedState | None:
+    target = path or state_file_path()
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        topo = tuple(str(x) for x in data.get("topology", ()))
+        mode = str(data.get("mode", ""))
+        source = str(data.get("source", "auto"))
+        if mode not in VALID_MODES:
+            return None
+        return SavedState(topology=topo, mode=mode, source=source)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_state(state: SavedState, path: Path | None = None) -> None:
+    target = path or state_file_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    payload = {
+        "topology": list(state.topology),
+        "mode": state.mode,
+        "source": state.source,
+    }
+    tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
+def run_cmd(
+    argv: Sequence[str],
+    *,
+    timeout: float = 10.0,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def ensure_prime_providers(
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[tuple[str, str]]:
+    res = runner(["xrandr", "--current", "--listproviders"], check=False)
+    if res.returncode != 0:
+        return []
+    providers = parse_providers(res.stdout)
+    bindings = planned_provider_bindings(providers)
+    applied: list[tuple[str, str]] = []
+    for sink, source in bindings:
+        bind_res = runner(
+            ["xrandr", "--current", "--setprovideroutputsource", sink, source],
+            check=False,
+        )
+        if bind_res.returncode == 0:
+            applied.append((sink, source))
+    return applied
+
+
+def resolve_redshift_cmd(
+    script_dir: Path = SCRIPT_DIR,
+    which: Callable[[str], str | None] = shutil.which,
+) -> list[str] | None:
+    sibling = script_dir / "redshiftctl"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return [str(sibling), "on"]
+    found_ctl = which("redshiftctl")
+    if found_ctl:
+        return [found_ctl, "on"]
+    found_bin = which("redshift")
+    if found_bin:
+        return [found_bin, "-P", "-O", "4500"]
+    return None
+
+
+def apply_redshift(
+    *,
+    script_dir: Path = SCRIPT_DIR,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> bool:
+    cmd = resolve_redshift_cmd(script_dir=script_dir, which=which)
+    if not cmd:
+        return False
+    try:
+        res = runner(cmd, timeout=5.0, check=False)
+        return res.returncode == 0
+    except subprocess.SubprocessError:
+        return False
+
+
+def apply_post_hooks(
+    *,
+    apply_wallpaper: bool = True,
+    wallpaper: Path = WALLPAPER_PATH,
+    script_dir: Path = SCRIPT_DIR,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> None:
+    if apply_wallpaper and wallpaper.is_file() and which("feh"):
+        try:
+            runner(["feh", "--bg-fill", str(wallpaper)], timeout=5.0, check=False)
+        except subprocess.SubprocessError:
+            pass
+
+    apply_redshift(script_dir=script_dir, which=which, runner=runner)
+
+
+def apply_layout_plan(
+    plan: LayoutPlan,
+    outputs: Sequence[Output],
+    *,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> bool:
+    """Apply plan if current state differs. Returns True if xrandr was run."""
+    if not plan.enabled and not plan.disabled:
+        return False
+    if layout_matches_current(plan, outputs):
+        return False
+
+    argv = build_xrandr_args(plan)
+    if dry_run:
+        print(" ".join(argv))
+        return True
+
+    res = runner(argv, check=False)
+    if res.returncode == 0:
+        return True
+
+    # Two-step fallback for drivers/Reverse PRIME that reject CRTC re-allocation
+    # when turning outputs off and on in a single transaction.
+    if plan.disabled:
+        runner(build_xrandr_args(plan, only_off=True), check=False)
+    res2 = runner(argv, check=False)
+    if res2.returncode != 0:
+        err = (res2.stderr or res.stderr or "").strip()
+        raise RuntimeError(f"xrandr failed ({res2.returncode}): {err}")
+    return True
+
+
+def _with_lock(fn: Callable[[], T]) -> T:
+    lock_path = lock_file_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _needs_hardware_probe(
+    action: str,
+    outputs: Sequence[Output],
+    drm_external: tuple[bool, int],
+    *,
+    bound_providers: Sequence[tuple[str, str]] = (),
+    probe: bool = False,
+) -> bool:
+    """Return True only when a hardware RandR probe (XRRGetScreenResources) is needed.
+
+    A hardware probe wakes a runtime-suspended NVIDIA dGPU from D3cold and stalls
+    the X server while probing disconnected HDMI/DP outputs. When DRM sysfs
+    confirms zero physical external connectors are attached, cached RandR state
+    (--current) is sufficient for laptop mode and stale-CRTC cleanup.
+    """
+    drm_available, drm_ext_count = drm_external
+    if drm_available and drm_ext_count == 0:
+        return False
+
+    if bound_providers or probe:
+        return True
+
+    if not drm_available:
+        return action != "auto"
+
+    _internal, externals, _ghosts = classify_outputs(outputs, drm_external)
+    if len(externals) < drm_ext_count:
+        return True
+    if any(not o.modes for o in externals):
+        return True
+    return False
+
+
+def execute_action(
+    action: str,
+    *,
+    dry_run: bool = False,
+    skip_hooks: bool = False,
+    force_hooks: bool = True,
+    probe: bool = False,
+    drm_root: Path = Path("/sys/class/drm"),
+    state_path: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> tuple[LayoutPlan, bool]:
+    drm_ext = read_drm_external_connected(drm_root)
+    drm_available, drm_ext_count = drm_ext
+
+    bound: list[tuple[str, str]] = []
+    if (
+        action in ("init", "external", "extend")
+        or not drm_available
+        or drm_ext_count > 0
+    ):
+        bound = ensure_prime_providers(runner=runner)
+
+    query_res = runner(["xrandr", "--current", "--query"], check=True)
+    outputs = parse_xrandr_query(query_res.stdout)
+
+    if _needs_hardware_probe(
+        action,
+        outputs,
+        drm_ext,
+        bound_providers=bound,
+        probe=probe,
+    ):
+        query_res = runner(["xrandr", "--query"], check=True)
+        outputs = parse_xrandr_query(query_res.stdout)
+
+    topology = topology_signature(outputs, drm_ext)
+
+    if action in ("auto", "init"):
+        saved = load_state(state_path)
+        target_mode, source = decide_auto_mode(
+            outputs, drm_ext, saved, is_init=(action == "init")
+        )
+    else:
+        target_mode, source = action, "manual"
+
+    plan = build_layout_plan(target_mode, outputs, drm_ext)
+    changed = apply_layout_plan(plan, outputs, dry_run=dry_run, runner=runner)
+
+    if not dry_run:
+        save_state(
+            SavedState(topology=topology, mode=plan.effective_mode, source=source),
+            path=state_path,
+        )
+        if not skip_hooks and (changed or force_hooks):
+            apply_post_hooks(apply_wallpaper=changed, runner=runner)
+
+    return (plan, changed)
+
+
+def cmd_status(
+    *,
+    probe: bool = False,
+    drm_root: Path = Path("/sys/class/drm"),
+    state_path: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> int:
+    prov_argv = ["xrandr", "--listproviders"] if probe else ["xrandr", "--current", "--listproviders"]
+    query_argv = ["xrandr", "--query"] if probe else ["xrandr", "--current", "--query"]
+    prov_res = runner(prov_argv, check=False)
+    providers = parse_providers(prov_res.stdout) if prov_res.returncode == 0 else []
+    query_res = runner(query_argv, check=True)
+    outputs = parse_xrandr_query(query_res.stdout)
+    drm_ext = read_drm_external_connected(drm_root)
+    internal, externals, ghosts = classify_outputs(outputs, drm_ext)
+    saved = load_state(state_path)
+
+    print("Providers:")
+    for prov in providers:
+        print(
+            f"  [{prov.index}] {prov.name} (assoc={prov.associated}, "
+            f"caps={', '.join(prov.caps)})"
+        )
+    print(f"DRM external connected: available={drm_ext[0]}, count={drm_ext[1]}")
+    print(f"Internal: {internal.name if internal else 'none'}")
+    print(f"Externals: {', '.join(o.name for o in externals) or 'none'}")
+    print(f"Ghosts filtered: {', '.join(o.name for o in ghosts) or 'none'}")
+    print("Outputs:")
+    for out in outputs:
+        geom = (
+            f"{out.geometry[0]}x{out.geometry[1]}+{out.geometry[2]}+{out.geometry[3]}"
+            if out.geometry
+            else "off"
+        )
+        prim = " primary" if out.primary else ""
+        status = "connected" if out.connected else "disconnected"
+        print(f"  {out.name}: {status}{prim} {geom}")
+    if saved:
+        print(
+            f"Saved state: mode={saved.mode} source={saved.source} "
+            f"topology={list(saved.topology)}"
+        )
+    else:
+        print("Saved state: none")
+    return 0
+
+
+class DbusMonitorParser:
+    """State machine for dbus-monitor --system output.
+
+    Emits:
+      - "resume" when logind PrepareForSleep transitions to false (wake).
+      - "vt-active" when a logind Session Active property becomes true (VT return).
+      - "unlock" when a logind Session LockedHint property becomes false.
+    """
+
+    def __init__(self) -> None:
+        self._signal: str | None = None
+        self._prop: str | None = None
+
+    def feed(self, line: str) -> str | None:
+        if line.startswith("signal "):
+            self._prop = None
+            if (
+                "interface=org.freedesktop.login1.Manager" in line
+                and "member=PrepareForSleep" in line
+            ):
+                self._signal = "sleep"
+            elif (
+                "interface=org.freedesktop.DBus.Properties" in line
+                and "member=PropertiesChanged" in line
+            ):
+                self._signal = "props"
+            else:
+                self._signal = None
+            return None
+
+        if self._signal == "sleep":
+            if "boolean false" in line:
+                self._signal = None
+                return "resume"
+            if "boolean true" in line:
+                self._signal = None
+            return None
+
+        if self._signal == "props":
+            if 'string "Active"' in line:
+                self._prop = "Active"
+            elif 'string "LockedHint"' in line:
+                self._prop = "LockedHint"
+            elif self._prop == "Active":
+                if "boolean true" in line:
+                    self._prop = None
+                    return "vt-active"
+                if "boolean false" in line:
+                    self._prop = None
+            elif self._prop == "LockedHint":
+                if "boolean false" in line:
+                    self._prop = None
+                    return "unlock"
+                if "boolean true" in line:
+                    self._prop = None
+        return None
+
+
+def _start_system_monitor(
+    event_fd: int, stop_event: threading.Event
+) -> subprocess.Popen[str] | None:
+    if not shutil.which("dbus-monitor"):
+        return None
+    try:
+        proc = subprocess.Popen(
+            [
+                "dbus-monitor",
+                "--system",
+                "type='signal',interface='org.freedesktop.login1.Manager',"
+                "member='PrepareForSleep'",
+                "type='signal',interface='org.freedesktop.DBus.Properties',"
+                "member='PropertiesChanged',arg0='org.freedesktop.login1.Session'",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+    except OSError:
+        return None
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        parser = DbusMonitorParser()
+        for line in proc.stdout:
+            if stop_event.is_set():
+                break
+            event = parser.feed(line)
+            if event == "resume":
+                token = b"w"
+            elif event in ("vt-active", "unlock"):
+                token = b"v"
+            else:
+                continue
+            try:
+                os.write(event_fd, token)
+            except OSError:
+                break
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    return proc
+
+
+def cmd_watch(
+    debounce_sec: float = 0.6,
+    wake_delay_sec: float = 2.0,
+    vt_delay_sec: float = 0.5,
+    self_event_quiet_sec: float = 0.5,
+) -> int:
+    from Xlib import display as xdisplay
+    from Xlib import error as xerror
+    from Xlib.ext import randr
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    dpy = xdisplay.Display()
+    root = dpy.screen().root
+    root.xrandr_select_input(
+        randr.RRScreenChangeNotifyMask
+        | randr.RROutputChangeNotifyMask
+        | randr.RRCrtcChangeNotifyMask
+    )
+    dpy.flush()
+
+    event_r, event_w = os.pipe()
+    os.set_blocking(event_r, False)
+    sys_proc = _start_system_monitor(event_w, stop_event)
+    ignore_randr_until = 0.0
+
+    def drain_x_events() -> int:
+        count = 0
+        while dpy.pending_events() > 0:
+            dpy.next_event()
+            count += 1
+        return count
+
+    def reconcile(reason: str) -> None:
+        nonlocal ignore_randr_until
+        try:
+            plan, changed = _with_lock(
+                lambda: execute_action(
+                    "auto",
+                    force_hooks=(reason != "randr"),
+                    probe=(reason == "resume"),
+                )
+            )
+            if changed:
+                enabled_desc = ", ".join(
+                    f"{t.name}@{t.x},{t.y}" for t in plan.enabled
+                )
+                print(
+                    f"displayctl watch ({reason}): applied {plan.effective_mode} "
+                    f"[{enabled_desc}]",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(f"displayctl watch ({reason}): error: {exc}", file=sys.stderr, flush=True)
+        finally:
+            try:
+                drain_x_events()
+            except Exception:  # noqa: BLE001
+                pass
+            ignore_randr_until = time.monotonic() + self_event_quiet_sec
+
+    def refresh_redshift(reason: str) -> None:
+        try:
+            _with_lock(apply_redshift)
+        except Exception as exc:  # noqa: BLE001
+            print(f"displayctl watch ({reason}): redshift error: {exc}", file=sys.stderr, flush=True)
+
+    # Initial reconciliation on watcher startup (always enforces redshift).
+    reconcile("startup")
+
+    deadline: float | None = None
+    pending_kind: str | None = None  # "reconcile" or "redshift"
+    pending_reason = "randr"
+
+    def schedule_pending(kind: str, reason: str, delay: float, now: float) -> None:
+        nonlocal deadline, pending_kind, pending_reason
+        pending_kind = kind
+        pending_reason = reason
+        new_deadline = now + delay
+        deadline = max(deadline, new_deadline) if deadline is not None else new_deadline
+
+    try:
+        while not stop_event.is_set():
+            timeout: float | None = 1.0
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if pending_kind == "redshift":
+                        refresh_redshift(pending_reason)
+                    else:
+                        reconcile(pending_reason)
+                    deadline = None
+                    pending_kind = None
+                    continue
+                timeout = min(remaining, 1.0)
+
+            readable, _, _ = select.select([dpy.fileno(), event_r], [], [], timeout)
+            now = time.monotonic()
+
+            if dpy.fileno() in readable:
+                try:
+                    n_events = drain_x_events()
+                except xerror.ConnectionClosedError:
+                    break
+                if n_events > 0 and now >= ignore_randr_until:
+                    schedule_pending("reconcile", "randr", debounce_sec, now)
+
+            if event_r in readable:
+                try:
+                    tokens = os.read(event_r, 4096)
+                except BlockingIOError:
+                    tokens = b""
+                if b"w" in tokens:
+                    schedule_pending("reconcile", "resume", wake_delay_sec, now)
+                elif b"v" in tokens and pending_kind != "reconcile":
+                    schedule_pending("redshift", "vt-active", vt_delay_sec, now)
+    finally:
+        stop_event.set()
+        if sys_proc is not None:
+            sys_proc.terminate()
+            try:
+                sys_proc.wait(timeout=2.0)
+            except subprocess.SubprocessError:
+                sys_proc.kill()
+        os.close(event_r)
+        os.close(event_w)
+        try:
+            dpy.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Print the xrandr command without executing it.",
+    )
+    root_common.add_argument(
+        "--no-hooks",
+        action="store_true",
+        default=False,
+        help="Skip wallpaper and redshift post-hooks.",
+    )
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Print the xrandr command without executing it.",
+    )
+    sub_common.add_argument(
+        "--no-hooks",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Skip wallpaper and redshift post-hooks.",
+    )
+
+    parser = argparse.ArgumentParser(
+        description="Unified XRandR display manager.",
+        parents=[root_common],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("laptop", "external", "extend", "auto", "init"):
+        sub.add_parser(name, parents=[sub_common])
+    status_parser = sub.add_parser("status", parents=[sub_common])
+    status_parser.add_argument(
+        "--probe",
+        action="store_true",
+        default=False,
+        help="Force a hardware xrandr probe instead of reading cached state.",
+    )
+    watch_parser = sub.add_parser("watch")
+    watch_parser.add_argument("--debounce", type=float, default=0.6)
+    watch_parser.add_argument("--wake-delay", type=float, default=2.0)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "status":
+        return cmd_status(probe=args.probe)
+    if args.command == "watch":
+        return cmd_watch(debounce_sec=args.debounce, wake_delay_sec=args.wake_delay)
+
+    def _run() -> int:
+        execute_action(
+            args.command,
+            dry_run=args.dry_run,
+            skip_hooks=args.no_hooks,
+        )
+        return 0
+
+    return _with_lock(_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

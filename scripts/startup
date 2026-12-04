@@ -40,6 +40,8 @@ run "tray" systemctl --user start tray.service
 # Start order does not decide the icon order: the indicators sort out the end
 # of the row between them (scripts/trayorder.py).
 run "clock-indicator" systemctl --user start clock-indicator.service
+run "display-watcher" systemctl --user start display-watcher.service
+run "redshift" redshiftctl on
 run "xset-dpms" xset s off -dpms
 run "xset-bell" xset b off
 run "feh-wallpaper" timeout 5 feh --bg-fill ~/git/serverconfig/black_4k.jpg

@@ -1,0 +1,8 @@
+[Unit]
+Description=Display hotplug and wake layout manager
+
+[Service]
+ExecStart=/home/amos/scripts/displayctl watch
+Environment=PATH=/home/amos/scripts:/usr/local/bin:/usr/bin DISPLAY=:0 XAUTHORITY=/home/amos/.Xauthority PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2
