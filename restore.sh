@@ -56,7 +56,6 @@ configs=(
     .gdbinit.d
     .cgdb
     .docker
-    .jelly-conky
     .direnvrc
     .clang-format
     .ctags
@@ -65,7 +64,6 @@ configs=(
     .xprofile
     .xinitrc
     .xserverrc
-    .gtkrc-2.0
     .stalonetrayrc
     .bashrc
     .perltidyrc
@@ -360,8 +358,6 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/ioa-health.service"
     install -Dm644 "$DIR/systemd/ioa-health.timer" \
         "$HOME/.config/systemd/user/ioa-health.timer"
-    systemctl --user daemon-reload
-    systemctl --user enable --now ioa-health.timer
     # Seed the FreeClip session intent on first install so a fresh machine
     # brings the headset up in HFP out of the box (StateMetadata state file,
     # owned and rewritten by WirePlumber afterwards).
@@ -372,6 +368,7 @@ if [[ -n $GUI ]]; then
     rm -f "$HOME/.config/systemd/user/bluetooth-audio-default.service" \
         "$HOME/.config/systemd/user/bluetooth-sco-watchdog.service"
     systemctl --user daemon-reload
+    systemctl --user enable --now ioa-health.timer
     systemctl --user enable --now audio-mute-led.service
     systemctl --user enable --now \
         pipewire.service pipewire-pulse.service wireplumber.service

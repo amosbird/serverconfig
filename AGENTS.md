@@ -7,15 +7,16 @@ over 10+ years. Everything is symlinked into `$HOME` via `restore.sh`. Edits
 here are immediately live. This repo is the single source of truth.
 
 Dotfiles repository, not a single buildable project. There is no repository-wide CI;
-focused offline regression tests for scripts and configurations live under `scripts/`.
+focused offline regression tests for scripts and configurations live under `scripts/`,
+`tests/`, and `network/`.
 
 ## Key Commands
 
 | Action | Command |
 |---|---|
+| Run all offline regression tests | `bash tests/run-offline.sh` (`--quick` skips `test-dhcp-refresh.sh`) |
 | Deploy/install dotfiles | `bash restore.sh` (symlinks everything to `$HOME`) |
 | Deploy with GUI extras | `GUI=1 bash restore.sh` (also installs udev, systemd, desktop entries) |
-| Build search indexer | `cd tools/crush-search-index && go build -o ../../scripts/crush-search-index .` |
 | Update system (Arch) | `scripts/update` (paru + VCS package rebuilds) |
 
 ### Qtile development
@@ -53,26 +54,32 @@ PYTHONPATH=scripts timeout -s TERM -k 5s 45s python3 -B -m unittest \
 ├── .abemacs/               # Doom Emacs config (init.el, lisp/, snippets)
 ├── .tmux/                  # tmux configs (8 variants: amos, crush, opencode, emacs, ...)
 ├── .config/
+│   ├── abush/              # Abush AI agent config (`scripts/startabush`)
 │   ├── crush/              # Crush AI agent config, skills, global AGENTS.md
 │   ├── opencode/           # OpenCode AI agent config
 │   ├── kitty/              # Terminal config (two modes: standalone + mux)
 │   ├── fish/               # Fish shell config (primary shell)
-│   ├── qtile/              # Window manager
+│   ├── qtile/              # Window manager (`config.py`, `amos_qtile/`, `scratchpads.toml`)
 │   ├── nvim/               # Neovim config
 │   ├── helix/              # Helix editor config
 │   ├── fcitx5/             # Chinese input method (rime)
 │   ├── rofi/               # Launcher/menu
 │   ├── skills/             # Shared AI skills (gh)
 │   └── ...                 # Many more app configs
-├── scripts/                # 400+ utility scripts (all in $PATH)
-├── tools/
-│   └── crush-search-index/ # Go tool: FTS5 search indexer for AI sessions
+├── chromium/               # External-links extension, native host, browser engine bridge
+├── network/                # iwd/networkd/SmartDNS/iOA netns policy, scripts, and tests
+├── rofi-chrome/            # Rofi Chrome native messaging host (LuaJIT + Python fallback)
+├── scripts/                # 400+ utility scripts (all in $PATH) and offline unit tests
+├── systemd/                # User/system service units and drop-ins
+├── tests/                  # Unified offline test runner (`run-offline.sh`) and repo checks
 ├── skills/
 │   └── aidoc/              # AI doc-saving skill
 ├── ab-ebuild-repo/         # Custom Gentoo package repository
 ├── gdbprinters/            # GDB pretty printers (libcxx, ClickHouse)
-├── gpu-switch/             # NVIDIA/Intel GPU switching (systemd service)
+├── modprobe.d/             # Kernel module options (NVIDIA RTD3, psmouse)
+├── tlp/                    # TLP power management config
 ├── udev/                   # Custom udev rules and hwdb
+├── xorg/                   # Xorg config (unified Intel primary + NVIDIA Reverse PRIME, touchpad)
 ├── xkb/                    # Custom keyboard layouts
 └── restore.sh              # Deployment script (symlinks everything)
 ```
@@ -159,7 +166,8 @@ A consistent Emacs + Vim hybrid runs through the entire setup:
    `scripts/opencode`.
 6. **fcitx5 state**: Input method state is tracked per-pane in tmux via hooks.
    If editing tmux config, preserve the `fcitx5-tmux-hook` integration.
-7. **Offline checks**: Use focused regression tests where provided. Never validate
+7. **Offline checks**: Run `bash tests/run-offline.sh` after cross-cutting config
+   or script edits so refactors do not silently rot unrelated tests. Never validate
    window-manager changes by reloading the live desktop without explicit permission.
 8. **Browser executor admission**: Only the canonical primary profile selected by
    `ABUSH_CHROME_PROFILE` (default `~/.config/google-chrome-main`) may connect Abush

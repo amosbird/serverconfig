@@ -71,3 +71,7 @@ fishd.*
 .crush/
 /.config/crush/search.db
 /chromium/external-links/package/
+/.config/kache/.config.toml.lock
+/.ruff_cache/
+/.tmp/
+/.worktrees/
