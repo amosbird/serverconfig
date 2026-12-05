@@ -106,7 +106,17 @@ tunnel, which is the one class of destination the routefile should not be decidi
 
 The routefile is never required for connectivity. Missing, empty, or comment-only input
 atomically disables CN acceleration. Malformed input preserves the last known-good set and
-does not fail reconciliation of LAN, IOA, Tailscale, DNS, or firewall policy. A stale set can
+does not fail reconciliation of LAN, IOA, Tailscale, DNS, or firewall policy.
+
+CN acceleration is also gated adaptively on whether the physical uplink is actually in China:
+`scripts/network-probe-uplink-ip` observes the physical uplink's public IPv4 over a pinned
+(`SO_MARK` + `SO_BINDTODEVICE` + source bind) TLS probe, cached per association
+(`interface|SSID|BSSID|gateway`) in `/run/network-reconfigure/uplink-locality`. When that public
+address falls outside `~/.routefile` (i.e. an overseas gateway), `network-reconfigure` atomically
+empties `cn_direct` and removes priorities 1500/1501 so domestic traffic follows the selected
+Tailscale exit node instead of leaking out the foreign physical link. Roaming back onto a CN
+uplink re-enables `cn_direct` automatically; inconclusive probes (captive portal or timeout) are
+not cached so the next run retries. A stale set can
 only choose direct physical egress for additional destinations; it contains no interface or
 gateway and therefore cannot blackhole traffic after an AP change. The retired tables `cn`
 and `cn_stage` are flushed, their names are removed from `rt_tables`, and no policy rule

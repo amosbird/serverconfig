@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Observe the physical uplink's public IPv4 over an explicitly pinned path.
+
+Each probe pins SO_MARK, SO_BINDTODEVICE, and source IPv4 before connecting
+(the same three-part pin used by network-probe-tcp and network-resolve-a), and
+verifies TLS certificates so a captive portal cannot spoof an address.
+
+Endpoints are raced concurrently so overseas links settle immediately on the
+literal-IP global endpoint while mainland CN links settle on domestic endpoints
+without waiting for blocked targets to time out.
+
+Exit codes:
+
+    0  a verified global IPv4 was observed (printed on stdout)
+    1  all endpoints failed, timed out, or returned no usable global IPv4
+    2  the probe could not be placed on the path at all (invalid arguments/device)
+"""
+
+import argparse
+import ipaddress
+import json
+import queue
+import re
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+
+FOUND = 0
+FAILED = 1
+UNPLACEABLE = 2
+
+DNS_TYPE_A = 1
+DNS_CLASS_IN = 1
+RCODE_NOERROR = 0
+TRACE_IP_RE = re.compile(r"^ip=([^\s]+)$", re.MULTILINE)
+ORAY_IP_RE = re.compile(r"Current IP Address:\s*([0-9.]+)")
+MAX_RESPONSE_BYTES = 16384
+
+DEFAULT_ENDPOINTS = (
+    ("https://1.1.1.1/cdn-cgi/trace", ()),
+    ("https://myip.ipip.net/ip", ("223.5.5.5", "119.29.29.29")),
+    ("https://ddns.oray.com/checkip", ("223.5.5.5", "119.29.29.29")),
+    ("https://checkip.amazonaws.com/", ("223.5.5.5", "1.1.1.1")),
+)
+
+
+def ipv4(value: str) -> str:
+    address = ipaddress.ip_address(value)
+    if address.version != 4:
+        raise argparse.ArgumentTypeError("IPv4 address required")
+    return str(address)
+
+
+def fwmark(value: str) -> int:
+    number = int(value, 0)
+    if number < 0:
+        raise argparse.ArgumentTypeError("mark must not be negative")
+    return number
+
+
+def positive_float(value: str) -> float:
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("timeout must be positive")
+    return number
+
+
+def unplaceable(reason: str) -> None:
+    print(f"probe not placed on path: {reason}", file=sys.stderr)
+    raise SystemExit(UNPLACEABLE)
+
+
+def pin_socket(sock: socket.socket, interface: str, source: str, mark: int) -> None:
+    if mark:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+    if interface:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+    if source:
+        sock.bind((source, 0))
+
+
+def encode_qname(name: str) -> bytes:
+    stripped = name.rstrip(".")
+    if not stripped:
+        raise ValueError("empty domain name")
+    encoded = bytearray()
+    for label in stripped.split("."):
+        raw = label.encode("ascii")
+        if not 1 <= len(raw) <= 63:
+            raise ValueError(f"invalid DNS label length: {label!r}")
+        encoded.append(len(raw))
+        encoded.extend(raw)
+    encoded.append(0)
+    if len(encoded) > 255:
+        raise ValueError("domain name exceeds 255 octets")
+    return bytes(encoded)
+
+
+def skip_name(packet: bytes, offset: int) -> int:
+    length = len(packet)
+    seen = 0
+    while offset < length:
+        tag = packet[offset]
+        if tag == 0:
+            return offset + 1
+        if (tag & 0xC0) == 0xC0:
+            if offset + 1 >= length:
+                raise ValueError("truncated DNS name pointer")
+            return offset + 2
+        if tag & 0xC0:
+            raise ValueError("unsupported DNS label type")
+        offset += 1 + tag
+        seen += 1
+        if seen > 128 or offset > length:
+            raise ValueError("malformed DNS name")
+    raise ValueError("unterminated DNS name")
+
+
+def parse_a_records(packet: bytes, expected_txid: int) -> list[str]:
+    if len(packet) < 12:
+        return []
+    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", packet[:12])
+    if txid != expected_txid or not (flags & 0x8000):
+        return []
+    if (flags & 0x000F) != RCODE_NOERROR:
+        return []
+    offset = 12
+    for _ in range(qdcount):
+        offset = skip_name(packet, offset) + 4
+        if offset > len(packet):
+            return []
+    addresses: list[str] = []
+    for _ in range(ancount):
+        offset = skip_name(packet, offset)
+        if offset + 10 > len(packet):
+            return []
+        rtype, rclass, _, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        if offset + rdlength > len(packet):
+            return []
+        if rtype == DNS_TYPE_A and rclass == DNS_CLASS_IN and rdlength == 4:
+            addresses.append(socket.inet_ntoa(packet[offset : offset + 4]))
+        offset += rdlength
+    return addresses
+
+
+def resolve_a_pinned(
+    host: str,
+    resolvers: list[str],
+    interface: str,
+    source: str,
+    mark: int,
+    deadline: float,
+) -> list[str]:
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.version == 4:
+            return [str(addr)]
+        return []
+    except ValueError:
+        pass
+
+    qname = encode_qname(host)
+    for resolver in resolvers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        txid = secrets.randbits(16)
+        query = (
+            struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+            + qname
+            + struct.pack("!HH", DNS_TYPE_A, DNS_CLASS_IN)
+        )
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                pin_socket(sock, interface, source, mark)
+                sock.settimeout(min(remaining, 0.7))
+                sock.connect((resolver, 53))
+                sock.send(query)
+                packet = sock.recv(4096)
+            answers = parse_a_records(packet, txid)
+            if answers:
+                return answers
+        except (OSError, ValueError):
+            continue
+    return []
+
+
+def parse_public_ipv4(body: str, allow_non_global: bool = False) -> str | None:
+    text = body.strip()
+    if not text:
+        return None
+    candidate: str | None = None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and isinstance(data.get("ip"), str):
+                candidate = data["ip"].strip()
+        except ValueError:
+            return None
+    else:
+        match = TRACE_IP_RE.search(text) or ORAY_IP_RE.search(text)
+        if match:
+            candidate = match.group(1).strip()
+        elif "\n" not in text and len(text) <= 64:
+            candidate = text
+    if not candidate:
+        return None
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if addr.version != 4:
+        return None
+    if not allow_non_global and (not addr.is_global or addr.is_private or addr.is_multicast):
+        return None
+    return str(addr)
+
+
+def decode_chunked(data: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    length = len(data)
+    while pos < length:
+        line_end = data.find(b"\r\n", pos)
+        if line_end == -1:
+            break
+        size_hex = data[pos:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_hex, 16)
+        except ValueError:
+            break
+        pos = line_end + 2
+        if size == 0:
+            break
+        out.extend(data[pos : pos + size])
+        pos += size + 2
+    return bytes(out)
+
+
+def read_http_body(sock: socket.socket) -> tuple[int, str]:
+    chunks = bytearray()
+    while len(chunks) < MAX_RESPONSE_BYTES:
+        try:
+            piece = sock.recv(4096)
+        except OSError:
+            break
+        if not piece:
+            break
+        chunks.extend(piece)
+        header_end = chunks.find(b"\r\n\r\n")
+        if header_end != -1:
+            headers_raw = chunks[:header_end].decode("latin1", errors="replace")
+            body_raw = bytes(chunks[header_end + 4 :])
+            match = re.search(r"(?im)^content-length:\s*(\d+)\s*$", headers_raw)
+            if match and len(body_raw) >= int(match.group(1)):
+                break
+            if re.search(r"(?im)^transfer-encoding:\s*.*chunked", headers_raw):
+                if body_raw.startswith(b"0\r\n\r\n") or b"\r\n0\r\n\r\n" in body_raw:
+                    break
+    header_end = chunks.find(b"\r\n\r\n")
+    if header_end == -1:
+        return 0, ""
+    headers_raw = chunks[:header_end].decode("latin1", errors="replace")
+    body_raw = bytes(chunks[header_end + 4 :])
+    first_line = headers_raw.split("\r\n", 1)[0]
+    parts = first_line.split(" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return 0, ""
+    status = int(parts[1])
+    if re.search(r"(?im)^transfer-encoding:\s*.*chunked", headers_raw):
+        body_raw = decode_chunked(body_raw)
+    return status, body_raw.decode("utf-8", errors="replace")
+
+
+def probe_endpoint(
+    url: str,
+    resolvers: list[str],
+    interface: str,
+    source: str,
+    mark: int,
+    deadline: float,
+    ssl_ctx: ssl.SSLContext,
+    allow_non_global: bool,
+) -> str | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    host = parsed.hostname
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    targets = resolve_a_pinned(host, resolvers, interface, source, mark, deadline)
+    if not targets:
+        return None
+
+    request = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "User-Agent: network-probe-uplink-ip/1\r\n"
+        "Accept: text/plain, application/json\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+
+    for target_ip in targets[:2]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw_sock:
+                pin_socket(raw_sock, interface, source, mark)
+                raw_sock.settimeout(remaining)
+                raw_sock.connect((target_ip, port))
+                with ssl_ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                    tls_sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    tls_sock.sendall(request)
+                    status, body = read_http_body(tls_sock)
+            if status != 200:
+                continue
+            addr = parse_public_ipv4(body, allow_non_global=allow_non_global)
+            if addr:
+                return addr
+        except (OSError, ssl.SSLError, ValueError):
+            continue
+    return None
+
+
+def verify_pinning(interface: str, source: str, mark: int) -> None:
+    if interface:
+        try:
+            socket.if_nametoindex(interface)
+        except OSError as error:
+            unplaceable(f"interface {interface}: {error}")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            pin_socket(sock, interface, source, mark)
+    except OSError as error:
+        unplaceable(f"cannot pin socket to {interface} {source} mark {mark:#x}: {error}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--interface", default="")
+    parser.add_argument("--source", default="", type=lambda v: ipv4(v) if v else "")
+    parser.add_argument("--mark", default=0, type=fwmark)
+    parser.add_argument("--dns", action="append", default=[], type=ipv4)
+    parser.add_argument("--timeout", type=positive_float, default=3.0)
+    parser.add_argument("--endpoint", action="append", default=[])
+    parser.add_argument("--ca-file", default="")
+    parser.add_argument("--allow-non-global", action="store_true")
+    args = parser.parse_args()
+
+    if not args.endpoint and (not args.interface or not args.source):
+        unplaceable("--interface and --source are required")
+
+    verify_pinning(args.interface, args.source, args.mark)
+
+    try:
+        ssl_ctx = ssl.create_default_context(cafile=args.ca_file or None)
+    except OSError as error:
+        unplaceable(f"cannot load CA file: {error}")
+
+    if args.endpoint:
+        endpoints = [(url, ()) for url in args.endpoint]
+    else:
+        endpoints = list(DEFAULT_ENDPOINTS)
+
+    deadline = time.monotonic() + args.timeout
+    results: queue.Queue[str | None] = queue.Queue()
+
+    def worker(url: str, fallback_dns: tuple[str, ...]) -> None:
+        result: str | None = None
+        try:
+            resolvers: list[str] = []
+            for entry in (*args.dns[:2], *fallback_dns):
+                if entry not in resolvers:
+                    resolvers.append(entry)
+            result = probe_endpoint(
+                url,
+                resolvers,
+                args.interface,
+                args.source,
+                args.mark,
+                deadline,
+                ssl_ctx,
+                args.allow_non_global,
+            )
+        finally:
+            results.put(result)
+
+    for url, fallback_dns in endpoints:
+        thread = threading.Thread(target=worker, args=(url, fallback_dns), daemon=True)
+        thread.start()
+
+    finished = 0
+    total = len(endpoints)
+    while finished < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            answer = results.get(timeout=remaining)
+        except queue.Empty:
+            break
+        finished += 1
+        if answer:
+            print(answer, flush=True)
+            raise SystemExit(FOUND)
+
+    raise SystemExit(FAILED)
+
+
+if __name__ == "__main__":
+    main()

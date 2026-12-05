@@ -66,6 +66,7 @@ OFFLINE_NET_TESTS=(
     network/test-ioa-health.sh
     network/test-ioa-reap-idle.sh
     network/test-network-probe-tcp.sh
+    network/test-network-probe-uplink-ip.sh
     network/test-portal-login.sh
     network/test-portal-notify.sh
     network/test-smartdns-no-cache.sh

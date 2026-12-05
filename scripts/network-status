@@ -25,6 +25,12 @@ printf '\nroutefile direct\n'
 cn_prefixes=$(ipset save cn_direct 2>/dev/null |
     awk '$1 == "add" && $NF != "nomatch" {count++} END {print count + 0}')
 printf '  cn prefixes   %s (optional acceleration)\n' "$cn_prefixes"
+if [ -r /run/network-reconfigure/uplink-locality ]; then
+    IFS=$'\t' read -r _loc_id _loc_ip _loc_kind </run/network-reconfigure/uplink-locality || true
+    if [ -n "${_loc_kind:-}" ]; then
+        printf '  uplink        %s%s\n' "$_loc_kind" "${_loc_ip:+ ($_loc_ip)}"
+    fi
+fi
 printf '  pref 1500     %s\n' "$([ -n "$(rules 1500)" ] && echo present || echo missing)"
 printf '  pref 1501     %s\n' "$([ -n "$(rules 1501)" ] && echo fail-closed || echo missing)"
 

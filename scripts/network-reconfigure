@@ -44,6 +44,8 @@ PROBE_TARGET="${PROBE_TARGET_OVERRIDE:-216.239.32.117}"
 PROBE_PORT=80
 PROBE_MARK="0x80000"
 PROBE_TIMEOUT=3
+UPLINK_IP_PROBE="${UPLINK_IP_PROBE_OVERRIDE:-/home/amos/scripts/network-probe-uplink-ip}"
+UPLINK_IP_PROBE_TIMEOUT=${UPLINK_IP_PROBE_TIMEOUT_OVERRIDE:-3}
 RT_TABLES="${RT_TABLES_OVERRIDE:-/etc/iproute2/rt_tables}"
 TMPDIR="${TMPDIR_OVERRIDE:-/tmp}"
 IOA_TABLE="ioa"
@@ -69,6 +71,7 @@ IOA_RESOLVERS_DST="/etc/smartdns/ioa-resolvers.conf"
 INTRANET_RESOLVER_CACHE="/var/lib/network-reconfigure/intranet-resolvers"
 IOA_ENV_STATE="${IOA_ENV_STATE_OVERRIDE:-/run/network-reconfigure/ioa-environment}"
 UPLINK_STATE="${UPLINK_STATE_OVERRIDE:-/run/network-reconfigure/physical-uplink}"
+UPLINK_LOCALITY_STATE="${UPLINK_LOCALITY_STATE_OVERRIDE:-/run/network-reconfigure/uplink-locality}"
 # The URL a captive portal redirected us to, complete with the session token the gateway minted for
 # it. Kept because that token is the whole reason the URL works and the bare hostname does not:
 # `https://wifiportal.yaduo.com/` answers `1` — a health check — while the page that can actually
@@ -1268,6 +1271,158 @@ if [ "$portal_verdict" = captive ] && [ -n "${probed_portal:-}" ]; then
         "captive portal discovered on $IFACE: $probed_portal"
 fi
 offer_portal_login
+
+# Determine whether the physical uplink's public IPv4 is inside CN (~/.routefile) or overseas.
+# CN direct acceleration (`cn_direct`, pref 1500) only makes sense when the physical gateway is
+# inside mainland China: when abroad, marking CN destinations 0x2 bypasses the selected Tailscale
+# exit node and sends domestic traffic directly out the foreign physical link.
+#
+# Cache the observed public IP per association (`interface|SSID|BSSID|gateway`) so steady-state
+# runs make zero network probes, while roaming or `FORCE=1` probes fresh. Unknown results (captive
+# portal, carrier down, or inconclusive probe) are never cached so the next run retries.
+valid_ipv4() {
+    local address=$1 octets octet
+    IFS=. read -r -a octets <<<"$address"
+    [ "${#octets[@]}" -eq 4 ] || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$octet" -le 255 ] || return 1
+    done
+}
+
+uplink_locality_identity() {
+    local dev=$1 gw=$2 ssid='' bssid=''
+    case "$dev" in
+        wlan* | wlp*)
+            ssid=$(iw dev "$dev" link 2>/dev/null | awk -F': ' '/SSID/{print $2; exit}') || true
+            bssid=$(iw dev "$dev" link 2>/dev/null | awk '/Connected to/{print $3; exit}') || true
+            ;;
+    esac
+    printf '%s|%s|%s|%s\n' "$dev" "${ssid:-}" "${bssid:-}" "$gw"
+}
+
+detect_uplink_public_ip() {
+    local cached_id='' cached_ip='' cached_locality='' resolver probed=''
+    local probe_dev='' probe_src='' probe_gw='' probe_dns=''
+    local probe_args=()
+    uplink_public_ip=''
+    uplink_id=''
+    probe_dev=$(physical_device)
+    probe_gw=$(physical_gateway)
+    if [ -z "$probe_dev" ] || [ -z "$probe_gw" ] || ! link_has_carrier "$probe_dev"; then
+        rm -f "$UPLINK_LOCALITY_STATE" 2>/dev/null || true
+        return 0
+    fi
+    uplink_id=$(uplink_locality_identity "$probe_dev" "$probe_gw")
+    if [ -r "$UPLINK_LOCALITY_STATE" ]; then
+        IFS=$'\t' read -r cached_id cached_ip cached_locality <"$UPLINK_LOCALITY_STATE" || true
+    fi
+    if [ -n "$cached_id" ] && [ "$cached_id" != "$uplink_id" ]; then
+        rm -f "$UPLINK_LOCALITY_STATE" 2>/dev/null || true
+        cached_id=''
+        cached_ip=''
+    fi
+    if [ "${FORCE:-0}" != 1 ] &&
+       [ "$cached_id" = "$uplink_id" ] && [ -n "$cached_ip" ] && valid_ipv4 "$cached_ip"; then
+        uplink_public_ip=$cached_ip
+        return 0
+    fi
+    probe_src=$(physical_address "$probe_dev")
+    if [ -z "$probe_src" ] ||
+       { [ "$probe_dev" = "$IFACE" ] && [ "$portal_verdict" = captive ]; } ||
+       [ ! -s "$ROUTEFILE" ] || [ ! -x "$UPLINK_IP_PROBE" ]; then
+        if [ "$cached_id" = "$uplink_id" ] && [ -n "$cached_ip" ] && valid_ipv4 "$cached_ip"; then
+            uplink_public_ip=$cached_ip
+        fi
+        return 0
+    fi
+    probe_args=(
+        --interface "$probe_dev"
+        --source "$probe_src"
+        --mark "$PROBE_MARK"
+        --timeout "$UPLINK_IP_PROBE_TIMEOUT"
+    )
+    if [ "$probe_dev" = "$IFACE" ]; then
+        probe_dns=${dns:-}
+    else
+        probe_dns=$(dhcp_dns_servers "$probe_dev" 2>/dev/null || true)
+    fi
+    for resolver in $probe_dns; do
+        [ -n "$resolver" ] && valid_ipv4 "$resolver" && probe_args+=(--dns "$resolver")
+    done
+    probed=$("$UPLINK_IP_PROBE" "${probe_args[@]}" 2>/dev/null | head -1 || true)
+    if [ -n "$probed" ] && valid_ipv4 "$probed"; then
+        uplink_public_ip=$probed
+    elif [ "$cached_id" = "$uplink_id" ] && [ -n "$cached_ip" ] && valid_ipv4 "$cached_ip"; then
+        uplink_public_ip=$cached_ip
+    fi
+    return 0
+}
+
+classify_uplink_locality() {
+    local ip=$1 rc=0
+    uplink_locality=unknown
+    if [ -n "$ip" ] && [ -s "$ROUTEFILE" ]; then
+        python3 - "$ip" "$ROUTEFILE" <<'PY' || rc=$?
+import ipaddress
+import re
+import sys
+
+ip = ipaddress.IPv4Address(sys.argv[1])
+path = sys.argv[2]
+legacy = re.compile(r"^\s*route\s+(?:add|replace)\s+(\S+)\s+via\s+GATEWAY\s+table\s+cn\s*$")
+plain = re.compile(r"^\s*([^\s#]+)\s*(?:#.*)?$")
+seen = set()
+matched = False
+
+try:
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = legacy.match(line) or plain.match(line)
+            if not match:
+                raise SystemExit(2)
+            prefix = match.group(1)
+            if "/" not in prefix:
+                prefix = f"{prefix}/32"
+            addr_part, len_part = prefix.split("/", 1)
+            if not re.fullmatch(r"0|[1-9]|[12][0-9]|3[0-2]", len_part):
+                raise SystemExit(2)
+            ipaddress.IPv4Address(addr_part)
+            if prefix in seen:
+                raise SystemExit(2)
+            seen.add(prefix)
+            if not matched and ip in ipaddress.IPv4Network(prefix, strict=False):
+                matched = True
+except (OSError, ValueError):
+    raise SystemExit(2)
+
+if not seen:
+    raise SystemExit(2)
+raise SystemExit(0 if matched else 1)
+PY
+        case $rc in
+            0) uplink_locality=cn ;;
+            1) uplink_locality=overseas ;;
+            *) uplink_locality=unknown ;;
+        esac
+    fi
+    if [ -n "$ip" ] && [ -n "${uplink_id:-}" ]; then
+        local state_dir tmp
+        state_dir=$(dirname "$UPLINK_LOCALITY_STATE")
+        mkdir -p "$state_dir" 2>/dev/null || true
+        if tmp=$(mktemp "$UPLINK_LOCALITY_STATE.XXXXXX" 2>/dev/null); then
+            printf '%s\t%s\t%s\n' "$uplink_id" "$ip" "$uplink_locality" >"$tmp" 2>/dev/null &&
+                chmod 644 "$tmp" 2>/dev/null &&
+                mv "$tmp" "$UPLINK_LOCALITY_STATE" 2>/dev/null || rm -f "$tmp"
+        fi
+    fi
+    return 0
+}
+
+detect_uplink_public_ip
+classify_uplink_locality "$uplink_public_ip"
 # Resolve before anything builds a band: the pinned names are rule specs at pref 1000 and
 # routes through the physical gateway at the same time, and the state file has to carry
 # the resolved set so a change to it re-triggers reconciliation.
@@ -1387,9 +1542,10 @@ routefile_state=$(sha256sum "$ROUTEFILE" 2>/dev/null | awk '{print $1}' || print
 cn_exclude_state=$(sha256sum "$CN_EXCLUDE_FILE" 2>/dev/null |
     awk '{print $1}' || printf missing)
 current_state="iface=$IFACE gw=$(physical_gateway) dev=$(physical_device) dns=$(paste -sd, <<<"${dns:-}")"
-current_state+=" portal=${portal_hostname:-} routefile=$routefile_state exclude=$cn_exclude_state"
+current_state+=" portal=${portal_hostname:-} locality=$uplink_locality uplink_ip=${uplink_public_ip:-}"
+current_state+=" routefile=$routefile_state exclude=$cn_exclude_state"
 current_state+=" direct=$(paste -sd, <<<"$link_local_addrs")"
-cn_input_state="routefile=$routefile_state exclude=$cn_exclude_state"
+cn_input_state="routefile=$routefile_state exclude=$cn_exclude_state locality=$uplink_locality"
 
 cn_set_entries() {
     ipset save "$CN_SET" 2>/dev/null |
@@ -1641,15 +1797,6 @@ trap 'finish_state $?' EXIT
 for p in 100 900 1401 2000 2501 3500 4000 4500; do clean_pref "$p"; done
 rm -f "$CACHE_DIR/derp-ips" "$CACHE_DIR/ioa-endpoints"
 
-valid_ipv4() {
-    local address=$1 octets octet
-    IFS=. read -r -a octets <<<"$address"
-    [ "${#octets[@]}" -eq 4 ] || return 1
-    for octet in "${octets[@]}"; do
-        [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$octet" -le 255 ] || return 1
-    done
-}
-
 parse_routefile() {
     local line prefix address length
     local prefixes=()
@@ -1720,7 +1867,12 @@ if [ "${FORCE_CN:-0}" = 1 ] || ! cn_state_matches; then
     cn_restore=$(mktemp "$TMPDIR/cn-restore.XXXXXX")
     TEMP_FILES+=("$cn_candidate" "$cn_excludes" "$cn_restore")
     cn_valid=true
-    if [ -s "$ROUTEFILE" ]; then
+    if [ "$uplink_locality" = overseas ]; then
+        : >"$cn_candidate"
+        : >"$cn_excludes"
+        logger -t network-reconfigure -p daemon.info \
+            "physical uplink ${uplink_public_ip:-unknown} is outside CN; disabling CN direct acceleration"
+    elif [ -s "$ROUTEFILE" ]; then
         if ! parse_routefile | sort -u >"$cn_candidate" ||
            ! parse_cn_excludes | sed 's/ nomatch$//' | sort -u >"$cn_excludes"; then
             cn_valid=false

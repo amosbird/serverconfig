@@ -385,6 +385,8 @@ CN_STATE_FILE_OVERRIDE=WORKDIR/cn-last-applied
 CACHE_DIR_OVERRIDE=WORKDIR/cache
 IOA_ENV_STATE_OVERRIDE=WORKDIR/ioa-environment
 UPLINK_STATE_OVERRIDE=WORKDIR/physical-uplink
+UPLINK_LOCALITY_STATE_OVERRIDE=WORKDIR/uplink-locality
+UPLINK_IP_PROBE_OVERRIDE=WORKDIR/uplink-ip-probe
 # The URL a captive portal redirected to. Recorded so scripts/portal-login can open the page
 # that can actually authenticate this station, rather than the health check its bare host
 # serves.
@@ -1903,6 +1905,158 @@ main() {
     else
         bad "gateway switch expected 1 SmartDNS restart, got: $(cat "$WORK/systemctl-calls")"
     fi
+
+    head_ "adaptive CN acceleration by physical uplink locality"
+    # Prepare a stub uplink-IP probe that records invocations and returns the IP in $WORK/uplink-ip.
+    cat >"$WORK/uplink-ip-probe" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/uplink-probe-calls"
+ip=$(cat "$(dirname "$0")/uplink-ip" 2>/dev/null || true)
+[ -n "$ip" ] || exit 1
+printf '%s\n' "$ip"
+STUB
+    chmod 755 "$WORK/uplink-ip-probe"
+    printf 'route add 1.0.1.0/24 via GATEWAY table cn\nroute add 1.0.2.0/23 via GATEWAY table cn\n' > "$WORK/routefile"
+    rm -f "$WORK/uplink-locality"
+
+    # 1. Overseas physical IP (outside routefile) disables cn_direct and removes pref 1500/1501.
+    printf '202.77.118.4\n' > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    run_script 0 >/dev/null
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] && [ "$(count 1501)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 1 ]; then
+        ok "overseas physical uplink disables CN acceleration and removes pref 1500/1501"
+    else
+        bad "overseas uplink left CN active: cn=$(cn_entries) 1500=$(count 1500) 1501=$(count 1501) probes=$(wc -l < "$WORK/uplink-probe-calls")"
+    fi
+
+    # 2. Steady-state rerun on the same association uses cached locality (0 probes) and keeps CN off.
+    : > "$WORK/uplink-probe-calls"
+    run_script 0 >/dev/null
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 0 ]; then
+        ok "steady-state overseas rerun uses cached locality without re-probing"
+    else
+        bad "steady-state overseas rerun misbehaved: probes=$(wc -l < "$WORK/uplink-probe-calls") cn=$(cn_entries)"
+    fi
+
+    # 3. Updating routefile while overseas still keeps CN acceleration disabled.
+    printf '1.0.1.0/24\n1.0.2.0/23\n1.0.8.0/21\n' > "$WORK/routefile"
+    : > "$WORK/uplink-probe-calls"
+    run_script 0 >/dev/null
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 0 ]; then
+        ok "routefile update while overseas keeps CN acceleration disabled"
+    else
+        bad "routefile update while overseas re-enabled CN: cn=$(cn_entries) 1500=$(count 1500)"
+    fi
+
+    # 4. Roaming onto a CN gateway invalidates cache, probes fresh, and re-enables CN acceleration.
+    ip route replace 10.36.48.3/32 dev wlan0 scope link
+    ip route replace default via 10.36.48.3 dev wlan0
+    printf '1.0.1.42\n' > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    run_script 0 >/dev/null
+    if cn_contains 1.0.1.42 && [ "$(count 1500)" -eq 1 ] && [ "$(count 1501)" -eq 1 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 1 ]; then
+        ok "roaming onto a CN physical uplink re-enables CN acceleration and pref 1500/1501"
+    else
+        bad "CN roam failed to re-enable CN: cn=$(cn_entries) 1500=$(count 1500) 1501=$(count 1501) probes=$(wc -l < "$WORK/uplink-probe-calls")"
+    fi
+
+    # 5. FORCE=1 bypasses locality cache and re-probes immediately on the same association.
+    printf '202.77.118.4\n' > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    run_script 1 >/dev/null
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 1 ]; then
+        ok "FORCE=1 re-probes uplink locality on the same association"
+    else
+        bad "FORCE=1 did not re-probe locality: cn=$(cn_entries) probes=$(wc -l < "$WORK/uplink-probe-calls")"
+    fi
+
+    # 6. Inconclusive probe on a new association does not cache unknown and keeps CN usable.
+    ip route replace 10.36.48.4/32 dev wlan0 scope link
+    ip route replace default via 10.36.48.4 dev wlan0
+    : > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    run_script 0 >/dev/null
+    if cn_contains 1.0.1.42 && [ "$(count 1500)" -eq 1 ] && [ ! -e "$WORK/uplink-locality" ]; then
+        ok "inconclusive locality probe is not cached and keeps CN acceleration available"
+    else
+        bad "inconclusive probe misbehaved: cn=$(cn_entries) locality_exists=$(test -e "$WORK/uplink-locality" && echo yes || echo no)"
+    fi
+
+    # 7. FORCE=1 with a transient inconclusive probe on an already-cached overseas uplink must
+    # preserve the cached overseas classification rather than leaking CN direct traffic.
+    printf '202.77.118.4\n' > "$WORK/uplink-ip"
+    run_script 0 >/dev/null
+    : > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    run_script 1 >/dev/null
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 1 ] &&
+       grep -Fq $'\t202.77.118.4\toverseas' "$WORK/uplink-locality"; then
+        ok "FORCE=1 inconclusive probe preserves cached overseas locality"
+    else
+        bad "FORCE=1 inconclusive probe leaked CN or desynced cache: cn=$(cn_entries) cache=$(cat "$WORK/uplink-locality" 2>/dev/null || true)"
+    fi
+
+    # 8. Dual-interface: captive Wi-Fi + lower-metric wired uplink probes wired with wired DNS,
+    # keys cache on wired uplink identity, and re-probes when the wired gateway changes.
+    ip addr replace 10.192.253.175/24 dev enp1s0
+    ip link set enp1s0 up
+    ip link set enp1s0 carrier on
+    printf '   3 router 10.192.253.242\n   6 domain name server 10.192.253.53\n' > "$WORK/wired-lease"
+    ip route del default dev wlan0 2>/dev/null || true
+    ip route replace default via 10.192.253.242 dev enp1s0 metric 100
+    ip route replace default via 10.36.48.4 dev wlan0 metric 600
+    printf 'http://portal.hotel.test/login\n' > "$WORK/portal-redirect"
+    printf '1.0.1.88\n' > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    FORCE=0 NSTEST=1 NETWORK_RECONFIGURE_LOCKED=1 \
+        WPA_CLI_OVERRIDE="$WORK/wpa_cli" PROBE_OVERRIDE="$WORK/probe" \
+        bash "$SCRIPT" >/dev/null 2>&1
+    if cn_contains 1.0.1.88 && [ "$(count 1500)" -eq 1 ] &&
+       grep -Fq -- '--interface enp1s0' "$WORK/uplink-probe-calls" &&
+       grep -Fq -- '--dns 10.192.253.53' "$WORK/uplink-probe-calls" &&
+       ! grep -Fq -- '--dns 202.152.254.65' "$WORK/uplink-probe-calls" &&
+       grep -Fq 'enp1s0|||10.192.253.242' "$WORK/uplink-locality"; then
+        ok "dual-interface wired default probes wired uplink with wired DNS and its own cache key"
+    else
+        bad "dual-interface wired locality failed: calls=$(cat "$WORK/uplink-probe-calls") cache=$(cat "$WORK/uplink-locality" 2>/dev/null || true)"
+    fi
+
+    # Switching wired gateway while Wi-Fi is unchanged must invalidate cache and re-probe.
+    printf '   3 router 10.192.253.243\n   6 domain name server 10.192.253.53\n' > "$WORK/wired-lease"
+    ip route replace default via 10.192.253.243 dev enp1s0 metric 100
+    printf '202.77.118.4\n' > "$WORK/uplink-ip"
+    : > "$WORK/uplink-probe-calls"
+    FORCE=0 NSTEST=1 NETWORK_RECONFIGURE_LOCKED=1 \
+        WPA_CLI_OVERRIDE="$WORK/wpa_cli" PROBE_OVERRIDE="$WORK/probe" \
+        bash "$SCRIPT" >/dev/null 2>&1
+    if [ -z "$(cn_entries)" ] && [ "$(count 1500)" -eq 0 ] &&
+       [ "$(wc -l < "$WORK/uplink-probe-calls")" -eq 1 ] &&
+       grep -Fq 'enp1s0|||10.192.253.243' "$WORK/uplink-locality"; then
+        ok "wired gateway switch while Wi-Fi is unchanged invalidates locality cache and re-probes"
+    else
+        bad "wired gateway switch kept stale cache: calls=$(cat "$WORK/uplink-probe-calls") cache=$(cat "$WORK/uplink-locality" 2>/dev/null || true)"
+    fi
+
+    # 9. Going offline clears the cached uplink locality file so network-status is never stale.
+    ip link set enp1s0 down
+    ip link set wlan0 down
+    ip route flush table main dev enp1s0 2>/dev/null || true
+    ip route flush table main dev wlan0 2>/dev/null || true
+    FORCE=0 NSTEST=1 NETWORK_RECONFIGURE_LOCKED=1 \
+        WPA_CLI_OVERRIDE="$WORK/wpa_cli" PROBE_OVERRIDE="$WORK/probe" \
+        bash "$SCRIPT" >/dev/null 2>&1
+    if [ ! -e "$WORK/uplink-locality" ]; then
+        ok "offline reconciliation clears stale uplink locality state"
+    else
+        bad "offline reconciliation left stale uplink locality state: $(cat "$WORK/uplink-locality")"
+    fi
+    rm -f "$WORK/uplink-ip-probe" "$WORK/uplink-ip" "$WORK/uplink-locality" "$WORK/portal-redirect"
 
     printf '\n\033[1m%s passed, %s failed\033[0m\n' "$pass" "$fail"
     [ "$fail" -eq 0 ]
