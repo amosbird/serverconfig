@@ -601,6 +601,15 @@ the vendor process, and SmartGateAgent (statically linked) is covered as well. T
 the old behaviour and never stops the tunnel. The option only affects new connections, so it
 applies after the next ngnclient start.
 
+SmartDNS suffers from the same long-lived TCP blackhole when switching Tailscale exit nodes:
+`tailscale0` stays up with the same local IP while the remote NAT egress changes, so established
+DoT connections (`8.8.8.8:853`, `1.1.1.1:853`) silently drop packets and stall default-group DNS
+for 4+ minutes under `tcp_retries2=15` (`tcp-idle-time` never fires while queries keep writing).
+`network/smartdns-sockops.bpf.c`, `smartdns-sockops.service`, and
+`systemd/smartdns.service.d/user-timeout.conf` apply the same cgroup `sock_ops` pattern with
+`TCP_USER_TIMEOUT=2500ms` (skipping loopback), so SmartDNS aborts dead DoT sockets and reconnects
+over the new exit node within ~3 seconds.
+
 Keeping sockets alive past 60 minutes exposes a second vendor bug in `iOA.bin 1.0.4.55`: its
 `[TicketOwner]` pool holds ~30 persistent `ApplyST` connections, the server load balancer closes
 any connection with FIN on the first request after 3600s, and `iOA.bin` responds to an in-flight

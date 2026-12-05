@@ -244,6 +244,23 @@ if [[ -n $GUI ]]; then
         /var/lib/network-reconfigure/ioa-endpoints
 
     sudo systemctl daemon-reload
+    # Bound SmartDNS's persistent upstream DoT TCP sockets with TCP_USER_TIMEOUT=2.5s before
+    # smartdns-deploy.sh restarts smartdns.service, so the restart immediately attaches the
+    # freshly pinned BPF program (skipping loopback).
+    paru -S --needed --noconfirm bpf libbpf clang
+    clang -O2 -target bpf -Wall -Werror -c "$DIR/network/smartdns-sockops.bpf.c" \
+        -o /tmp/smartdns-sockops.bpf.o
+    sudo install -Dm644 /tmp/smartdns-sockops.bpf.o \
+        /usr/local/lib/smartdns/smartdns-sockops.bpf.o
+    rm -f /tmp/smartdns-sockops.bpf.o
+    sudo install -Dm644 "$DIR/network/systemd/smartdns-sockops.service" \
+        /etc/systemd/system/smartdns-sockops.service
+    sudo install -Dm644 "$DIR/systemd/smartdns.service.d/user-timeout.conf" \
+        /etc/systemd/system/smartdns.service.d/user-timeout.conf
+    sudo systemctl daemon-reload
+    sudo systemctl enable smartdns-sockops.service
+    # restart, not start: a rebuilt object must replace the pinned one before smartdns restarts.
+    sudo systemctl restart smartdns-sockops.service
     # SmartDNS includes must exist before validating and atomically installing the base config.
     sudo mkdir -p /etc/smartdns
     [[ -e /etc/smartdns/office.conf ]] ||
@@ -318,7 +335,6 @@ if [[ -n $GUI ]]; then
     # the drop-in attaches it. It only applies to connections opened after ngnclient next starts;
     # never restart it to get there, because a restart forces a TGT re-validation that can log the
     # session out.
-    paru -S --needed --noconfirm bpf libbpf clang
     clang -O2 -target bpf -Wall -Werror -c "$DIR/network/ioa-sockops.bpf.c" \
         -o /tmp/ioa-sockops.bpf.o
     sudo install -Dm644 /tmp/ioa-sockops.bpf.o /usr/local/lib/ioa/ioa-sockops.bpf.o

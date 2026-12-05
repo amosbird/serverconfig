@@ -1,0 +1,18 @@
+# Load and pin the sock_ops program smartdns.service attaches with BPFProgram=.
+#
+# systemd only attaches a program that is already pinned when the unit starts; a missing pin is
+# logged and SmartDNS still starts without the bound. See network/smartdns-sockops.bpf.c.
+[Unit]
+Description=Pin the SmartDNS TCP user-timeout sock_ops program
+Before=smartdns.service
+ConditionPathExists=/usr/local/lib/smartdns/smartdns-sockops.bpf.o
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/rm -f /sys/fs/bpf/smartdns-user-timeout
+ExecStart=/usr/bin/bpftool prog load /usr/local/lib/smartdns/smartdns-sockops.bpf.o /sys/fs/bpf/smartdns-user-timeout type sockops
+ExecStop=/usr/bin/rm -f /sys/fs/bpf/smartdns-user-timeout
+
+[Install]
+WantedBy=multi-user.target

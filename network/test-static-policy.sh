@@ -246,6 +246,41 @@ if [ ! -x network/ioa-reap-idle ] ||
     echo 'FAIL ioa-reap-idle script, unit, or restore.sh wiring is incomplete' >&2
     fail=1
 fi
+# SmartDNS keeps persistent DoT connections (8.8.8.8:853, 1.1.1.1:853). Switching Tailscale exit
+# nodes leaves tailscale0 up with the same local IP while NAT egress changes, blackholing those
+# sockets for minutes under tcp_retries2=15. The sock_ops program bounds them with a short
+# TCP_USER_TIMEOUT while skipping loopback, and smartdns.service only Wants= the loader.
+if ! grep -Fq 'TCP_USER_TIMEOUT' network/smartdns-sockops.bpf.c ||
+   ! grep -Fq '!is_loopback(skops)' network/smartdns-sockops.bpf.c ||
+   ! grep -Fq '/sys/fs/bpf/smartdns-user-timeout' network/systemd/smartdns-sockops.service ||
+   ! grep -Eq '^Before=smartdns\.service$' network/systemd/smartdns-sockops.service ||
+   ! grep -Eq '^Wants=smartdns-sockops\.service$' systemd/smartdns.service.d/user-timeout.conf ||
+   ! grep -Eq '^After=smartdns-sockops\.service$' systemd/smartdns.service.d/user-timeout.conf ||
+   grep -Eq '^(Requires|BindsTo|Requisite)=' systemd/smartdns.service.d/user-timeout.conf ||
+   ! grep -Fq 'BPFProgram=sock_ops:/sys/fs/bpf/smartdns-user-timeout' systemd/smartdns.service.d/user-timeout.conf ||
+   ! grep -Fq 'smartdns-sockops.bpf.c' restore.sh ||
+   ! grep -Fq 'smartdns-sockops.service' restore.sh ||
+   ! grep -Fq 'systemd/smartdns.service.d/user-timeout.conf' restore.sh ||
+   ! awk '
+        !/^[[:space:]]*#/ && /systemctl restart smartdns-sockops\.service/ && !sockops { sockops = NR }
+        !/^[[:space:]]*#/ && /smartdns-deploy\.sh/ && !deploy { deploy = NR }
+        END { exit !(sockops && deploy && sockops < deploy) }
+    ' restore.sh; then
+    echo 'FAIL smartdns-sockops BPF, unit, drop-in, or restore.sh wiring/ordering is incomplete' >&2
+    fail=1
+else
+    echo 'OK   smartdns-sockops BPF, unit, drop-in, and restore.sh wiring/ordering agree'
+fi
+if command -v clang >/dev/null 2>&1; then
+    if clang -O2 -target bpf -Wall -Werror -c network/smartdns-sockops.bpf.c -o /tmp/smartdns-sockops-check.$$.o 2>&1; then
+        rm -f /tmp/smartdns-sockops-check.$$.o
+        echo 'OK   smartdns-sockops.bpf.c compiles cleanly with clang -target bpf -Werror'
+    else
+        rm -f /tmp/smartdns-sockops-check.$$.o
+        echo 'FAIL smartdns-sockops.bpf.c failed to compile' >&2
+        fail=1
+    fi
+fi
 # iOA lives in the ioa namespace (network/ioa-netns). Its host-side owner mark, SmartGate audit and
 # tun0 NAT are gone.
 reject 'no host-side iOA owner mark, SmartGate audit, or tun0 payload NAT' \
@@ -859,7 +894,7 @@ reject 'restore never prints Tencent credential profile contents' \
     'cat .*Tencent-WiFi\.8021x|sed .*Tencent-WiFi\.8021x|grep -v .*Tencent-WiFi\.8021x' \
     restore.sh
 reject 'restore does not restart network owners for Wi-Fi policy deployment' \
-    'systemctl (restart|try-restart) (systemd-networkd|iwd|tailscaled|smartdns|ngnclient)' \
+    'systemctl (restart|try-restart) (systemd-networkd|iwd|tailscaled|smartdns|ngnclient)(\.service)?([[:space:]]|$)' \
     restore.sh
 reject 'restore does not require the retired packet recorder dependency' \
     'tcpdump is required|\[ -x /usr/bin/tcpdump \]' restore.sh
