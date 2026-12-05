@@ -599,17 +599,29 @@ unacknowledged Send-Q, and tcpdump showed correctly NATed retransmissions leavin
 any answer. `ss -K` on just those four brought `type:10003` back within 36s and ST within 52s.
 
 The fix is `TCP_USER_TIMEOUT=20s` plus short TCP keepalive (`10s` idle, `3s` interval, `3` probes)
-on every non-loopback connection the ngnclient cgroup opens. `iOA.bin` sets `TCP_KEEPIDLE=120s`
-before `connect()`, which never fires because its ngn heartbeat writes every 60s and resets the
-idle timer; overriding keepalive in `BPF_SOCK_OPS_TCP_CONNECT_CB` lets the kernel reap a dead
-control connection while idle (typically 10-20s after resume) instead of waiting for the next beat
-to write into the dead socket and stall another full 60s cycle. `network/ioa-sockops.bpf.c` sets
-these options from a cgroup `sock_ops` program, `ioa-sockops.service` pins it, and
-`ngnclient.service.d/user-timeout.conf` attaches it with `BPFProgram=`. Nothing is injected into
-the vendor process, and SmartGateAgent (statically linked) is covered as well. The drop-in only
-`Wants=` the loader: systemd skips a missing pin with a warning, so a failed load falls back to
-the old behaviour and never stops the tunnel. The option only affects new connections, so it
-applies after the next ngnclient start.
+on every non-loopback connection `iOA.bin` opens inside the ngnclient cgroup. `iOA.bin` sets
+`TCP_KEEPIDLE=120s` before `connect()`, which never fires because its ngn heartbeat writes every 60s
+and resets the idle timer; overriding keepalive in `BPF_SOCK_OPS_TCP_CONNECT_CB` lets the kernel
+reap a dead control connection while idle (typically 10-20s after resume) instead of waiting for the
+next beat to write into the dead socket and stall another full 60s cycle.
+`network/ioa-sockops.bpf.c` sets these options from a cgroup `sock_ops` program,
+`ioa-sockops.service` pins it, and `ngnclient.service.d/user-timeout.conf` attaches it with
+`BPFProgram=`. Nothing is injected into the vendor process.
+
+`SmartGateAgent` is explicitly skipped by checking `bpf_get_current_comm` against the 14-byte
+`SmartGateAgent` prefix (covering both the symlink and direct execution of `SmartGateAgent.bin.*`).
+Go's `net.Dialer` calls `SetKeepAlivePeriod(15s)` *after* `connect()` — overwriting BPF's keepalive
+with `15s/15s*9` while leaving `TCP_USER_TIMEOUT` intact. Because Linux's `tcp_keepalive_timer()`
+ignores `TCP_KEEPCNT` whenever `TCP_USER_TIMEOUT > 0` and `15s + 15s >= 20s` (or the earlier `30s`),
+losing even a single keepalive probe at `t=15s` made the kernel abort healthy idle proxy tunnels
+with `ETIMEDOUT` at `t=30s` (measured 11x increase in `ProxyHttp Read ETIMEDOUT`, from `0.06%` to
+`0.65%`), and cut active SSH tunnels during 20-39s transient drops ahead of OpenSSH's own
+`ServerAliveInterval 10 * 3` budget. `SmartGateAgent` already manages its own control-plane timeouts
+and Go keepalive, so leaving its sockets untouched avoids both regressions.
+
+The drop-in only `Wants=` the loader: systemd skips a missing pin with a warning, so a failed load
+falls back to the old behaviour and never stops the tunnel. The option only affects new connections,
+so it applies after the next ngnclient start.
 
 SmartDNS suffers from the same long-lived TCP blackhole when switching Tailscale exit nodes:
 `tailscale0` stays up with the same local IP while the remote NAT egress changes, so established

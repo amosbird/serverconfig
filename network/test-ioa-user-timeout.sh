@@ -6,17 +6,22 @@
 # private network namespace wired by veth to a server namespace. Nothing touches the host network.
 #
 # Checks:
-#   1. a non-loopback IPv4, IPv6 and v4-mapped connect gets TCP_USER_TIMEOUT and short keepalive
-#      (including overriding pre-connect setsockopt(TCP_KEEPIDLE=120) as iOA.bin does);
+#   1. a non-loopback IPv4, IPv6 and v4-mapped connect by iOA (or any non-SmartGateAgent comm,
+#      including near-miss "SmartGateAgen") gets TCP_USER_TIMEOUT and short keepalive (including
+#      overriding pre-connect setsockopt(TCP_KEEPIDLE=120) as iOA.bin does);
 #   2. a loopback connect (127/8, ::1, ::ffff:127/104) does not;
-#   3. an established connection whose peer goes silent with data in flight fails with ETIMEDOUT
+#   3. a SmartGateAgent connect (both "SmartGateAgent" and kernel-truncated "SmartGateAgent." for
+#      direct execution of SmartGateAgent.bin.*) does not get TCP_USER_TIMEOUT or keepalive
+#      overwritten, and survives both a blackhole longer than TIMEOUT_MS and a single lost Go-style
+#      keepalive probe without being killed at idle+intvl;
+#   4. an established iOA connection whose peer goes silent with data in flight fails with ETIMEDOUT
 #      within the bound;
-#   4. an established *idle* connection (no data sent after peer goes silent) also fails with
+#   5. an established *idle* iOA connection (no data sent after peer goes silent) also fails with
 #      ETIMEDOUT via keepalive within the bound, while negative controls without the program stay
 #      alive well past the bound;
-#   5. deployment: the pin path, the loader unit and the ngnclient drop-in agree, and the drop-in only
+#   6. deployment: the pin path, the loader unit and the ngnclient drop-in agree, and the drop-in only
 #      wants the loader, so a failed load can never take the tunnel down.
-#   6. mutation: each deliberate break of the program is caught by checks 1-4.
+#   7. mutation: each deliberate break of the program is caught by checks 1-5.
 # Usage: test-ioa-user-timeout.sh [bpf-source]   (the argument exists for mutation testing)
 set -euo pipefail
 
@@ -34,7 +39,7 @@ KEEPCNT=2
 fail() { echo "FAIL $*" >&2; exit 1; }
 ok() { echo "OK   $*"; }
 
-# --- 5. static deployment contract ---------------------------------------------------------------
+# --- 6. static deployment contract ---------------------------------------------------------------
 pin=$(sed -n 's/^BPFProgram=sock_ops://p' "$DROPIN")
 [ "$pin" = /sys/fs/bpf/ioa-user-timeout ] || fail "drop-in attaches '$pin'"
 grep -Fq " $pin type sockops" "$LOADER" || fail 'loader does not pin the path the drop-in attaches'
@@ -115,11 +120,18 @@ for _ in $(seq 50); do
 done
 
 # Prints "<target> <TCP_USER_TIMEOUT> <SO_KEEPALIVE> <TCP_KEEPIDLE> <TCP_KEEPINTVL> <TCP_KEEPCNT>"
-# for each target. Prefix a target with "preka:" to simulate iOA.bin setting keepalive (120s/60s*5)
-# before connect().
+# for each target. Optional leading "--comm <name>" sets /proc/self/comm before connecting.
+# Prefix a target with "preka:" to simulate a process setting keepalive (120s/60s*5) before connect().
 cat >"$WORK/probe.py" <<'EOF'
 import socket, sys
-for spec in sys.argv[1:]:
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == '--comm':
+    comm = args[1]
+    with open('/proc/self/comm', 'wb') as f:
+        f.write(comm.encode())
+    assert open('/proc/self/comm').read().strip() == comm[:15]
+    args = args[2:]
+for spec in args:
     preka = spec.startswith('preka:')
     t = spec[6:] if preka else spec
     fam = socket.AF_INET6 if ':' in t else socket.AF_INET
@@ -143,25 +155,51 @@ for spec in sys.argv[1:]:
     s.close()
 EOF
 
-# Connects, proves the path works, waits for the blackhole, then either writes data ("write") or
-# sits completely idle ("idle", simulating iOA's sleep(60) heartbeat loop) and measures the failure.
+# Connects, proves the path works, waits for the blackhole, then either writes data ("write"),
+# sits completely idle ("idle", simulating iOA's sleep(60) heartbeat loop), or simulates
+# SmartGateAgent's post-connect Go keepalive surviving a single dropped probe ("go-probe-loss").
 cat >"$WORK/stall.py" <<'EOF'
 import errno, os, socket, sys, time
 work, mode, limit = sys.argv[1], sys.argv[2], float(sys.argv[3])
+comm = sys.argv[4] if len(sys.argv) > 4 else ''
+if comm:
+    with open('/proc/self/comm', 'wb') as f:
+        f.write(comm.encode())
+    assert open('/proc/self/comm').read().strip() == comm[:15]
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.settimeout(5)
-# Simulate iOA.bin setting its ineffective 120s keepalive before connect().
-s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 120)
-s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 60)
-s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
+if mode != 'go-probe-loss':
+    # Simulate iOA.bin setting its ineffective 120s keepalive before connect().
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 120)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 60)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
 s.connect(('192.0.2.2', 7000))
+if mode == 'go-probe-loss':
+    # Simulate Go net.Dialer.SetKeepAlivePeriod() after connect(): idle+intvl >= TIMEOUT_MS.
+    # If TCP_USER_TIMEOUT were left nonzero on SmartGateAgent, losing one probe at t=2s would
+    # kill the healthy connection with ETIMEDOUT at t=4s even after the path recovers at t=2.5s.
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 2)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 9)
 s.sendall(b'x'); assert s.recv(1) == b'x'
 open(f'{work}/established', 'w').close()
 while not os.path.exists(f'{work}/blackholed'):
     time.sleep(0.05)
 s.settimeout(limit)
 start = time.monotonic()
+if mode == 'go-probe-loss':
+    # Wait past idle+intvl (4.0s) after the harness has restored the link at ~2.5s.
+    time.sleep(4.5)
+    try:
+        s.sendall(b'z')
+        assert s.recv(1) == b'z'
+        print(f'ok {time.monotonic() - start:.1f}')
+    except OSError as e:
+        name = errno.errorcode.get(e.errno, 'timeout') if e.errno else 'timeout'
+        print(f'{name} {time.monotonic() - start:.1f}')
+    sys.exit(0)
 if mode == 'write':
     s.sendall(b'y' * 1024)
 try:
@@ -181,20 +219,35 @@ in_unit() {  # in_unit <attach:yes|no> <cmd...>
     systemd-run --quiet --wait --pipe --collect "${props[@]}" "$@"
 }
 
-# --- 1/2. which connects get the options -----------------------------------------------------------
-out=$(in_unit yes python3 "$WORK/probe.py" \
-    192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2 \
-    127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1)
+# --- 1/2/3. which connects get the options --------------------------------------------------------
 wan_want="$TIMEOUT_MS 1 $KEEPIDLE_S $KEEPINTVL_S $KEEPCNT"
-for t in 192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2; do
-    got=$(awk -v t="$t" '$1 == t { print $2, $3, $4, $5, $6 }' <<<"$out")
-    [ "$got" = "$wan_want" ] || fail "connect to $t: got '${got:-missing}', want '$wan_want'"
+for comm in iOA SmartGateAgen; do
+    out=$(in_unit yes python3 "$WORK/probe.py" --comm "$comm" \
+        192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2 \
+        127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1)
+    for t in 192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2; do
+        got=$(awk -v t="$t" '$1 == t { print $2, $3, $4, $5, $6 }' <<<"$out")
+        [ "$got" = "$wan_want" ] || fail "$comm connect to $t: got '${got:-missing}', want '$wan_want'"
+    done
+    for t in 127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1; do
+        got=$(awk -v t="$t" '$1 == t { print $2, $3 }' <<<"$out")
+        [ "$got" = "0 0" ] || fail "$comm loopback connect to $t: got '${got:-missing}', want '0 0'"
+    done
 done
-for t in 127.0.0.1 127.0.0.2 ::1 ::ffff:127.0.0.1; do
-    got=$(awk -v t="$t" '$1 == t { print $2, $3 }' <<<"$out")
-    [ "$got" = "0 0" ] || fail "loopback connect to $t: got '${got:-missing}', want '0 0'"
+ok 'non-loopback IPv4/IPv6/v4-mapped connects (iOA and near-miss comm) get timeout+keepalive; loopback does not'
+
+for comm in SmartGateAgent SmartGateAgent.; do
+    out=$(in_unit yes python3 "$WORK/probe.py" --comm "$comm" \
+        192.0.2.2 preka:192.0.2.2 2001:db8::2 ::ffff:192.0.2.2)
+    for t in 192.0.2.2 2001:db8::2 ::ffff:192.0.2.2; do
+        got=$(awk -v t="$t" '$1 == t { print $2, $3 }' <<<"$out")
+        [ "$got" = "0 0" ] || fail "$comm connect to $t: got '${got:-missing}', want '0 0'"
+    done
+    got=$(awk '$1 == "preka:192.0.2.2" { print $2, $3, $4, $5, $6 }' <<<"$out")
+    [ "$got" = "0 1 120 60 5" ] ||
+        fail "$comm preka connect: got '${got:-missing}', want '0 1 120 60 5'"
 done
-ok 'non-loopback IPv4/IPv6/v4-mapped connects get timeout+keepalive (overriding pre-connect 120s); loopback does not'
+ok 'SmartGateAgent (exact and truncated SmartGateAgent.*) is skipped with timeout/keepalive untouched'
 
 out=$(in_unit no python3 "$WORK/probe.py" 192.0.2.2)
 got=$(awk '$1 == "192.0.2.2" { print $2, $3 }' <<<"$out")
@@ -209,7 +262,7 @@ got=$(awk '$1 == "192.0.2.2" { print $2, $3 }' <<<"$out")
 [ "$got" = "0 0" ] || fail "missing pin produced: $out"
 ok 'a missing pin is skipped and the unit still runs'
 
-# --- 3/4. silent peer: data in flight and idle keepalive ------------------------------------------
+# --- 3/4/5. silent peer: data in flight, idle keepalive, and SmartGateAgent survival --------------
 blackhole() { ip netns exec "$NS_S" nft -f - <<'EOF'
 table inet ioa_uto_test {
     chain inbound {
@@ -220,42 +273,62 @@ EOF
 }
 unblackhole() { ip netns exec "$NS_S" nft delete table inet ioa_uto_test 2>/dev/null || true; }
 
-run_stall() {  # run_stall <attach> <mode:write|idle> <limit-seconds>
+run_stall() {  # run_stall <attach> <mode:write|idle|go-probe-loss> <limit-seconds> [comm]
     rm -f "$WORK/established" "$WORK/blackholed"
-    in_unit "$1" python3 "$WORK/stall.py" "$WORK" "$2" "$3" >"$WORK/stall.out" 2>&1 &
+    in_unit "$1" python3 "$WORK/stall.py" "$WORK" "$2" "$3" "${4:-}" >"$WORK/stall.out" 2>&1 &
     local pid=$!
     for _ in $(seq 100); do [ -e "$WORK/established" ] && break; sleep 0.05; done
     [ -e "$WORK/established" ] || fail "stall client never established ($(cat "$WORK/stall.out"))"
     blackhole
     touch "$WORK/blackholed"
+    if [ "$2" = go-probe-loss ]; then
+        # Drop the first keepalive probe at t=2.0s, then heal the link before t=4.0s.
+        sleep 2.5
+        unblackhole
+    fi
     wait "$pid" || true
     unblackhole
     cat "$WORK/stall.out"
 }
 
-read -r verdict secs < <(run_stall yes write 15)
+read -r verdict secs < <(run_stall yes write 15 iOA)
 [ "$verdict" = ETIMEDOUT ] || fail "stalled write connection ended with '$verdict $secs', want ETIMEDOUT"
 awk -v s="$secs" -v t=$TIMEOUT_MS 'BEGIN { exit !(s * 1000 >= t * 0.9 && s * 1000 <= t + 3000) }' ||
     fail "stalled write connection aborted after ${secs}s, want about $((TIMEOUT_MS / 1000))s"
-ok "stalled connection with data in flight aborts with ETIMEDOUT after ${secs}s"
+ok "stalled iOA connection with data in flight aborts with ETIMEDOUT after ${secs}s"
 
-read -r verdict secs < <(run_stall no write 8)
+read -r verdict secs < <(run_stall no write 8 iOA)
 [ "$verdict" = alive ] ||
     fail "write negative control ended with '$verdict $secs'; the stall check proves nothing"
 ok "negative control (write): without the program the stall is still pending after ${secs}s"
 
-read -r verdict secs < <(run_stall yes idle 15)
+read -r verdict secs < <(run_stall yes idle 15 iOA)
 [ "$verdict" = ETIMEDOUT ] || fail "idle dead connection ended with '$verdict $secs', want ETIMEDOUT"
 awk -v s="$secs" -v t=$TIMEOUT_MS 'BEGIN { exit !(s * 1000 >= t * 0.8 && s * 1000 <= t + 3000) }' ||
     fail "idle dead connection aborted after ${secs}s, want about $((TIMEOUT_MS / 1000))s"
-ok "idle dead connection (no data sent) aborts with ETIMEDOUT via keepalive after ${secs}s"
+ok "idle dead iOA connection (no data sent) aborts with ETIMEDOUT via keepalive after ${secs}s"
 
-read -r verdict secs < <(run_stall no idle 6)
+read -r verdict secs < <(run_stall no idle 6 iOA)
 [ "$verdict" = alive ] ||
     fail "idle negative control ended with '$verdict $secs'; the idle keepalive check proves nothing"
 ok "negative control (idle): without the program the dead socket stays alive after ${secs}s"
 
-# --- 6. mutation checks ---------------------------------------------------------------------------
+read -r verdict secs < <(run_stall yes write 6 SmartGateAgent)
+[ "$verdict" = alive ] ||
+    fail "SmartGateAgent stalled connection ended with '$verdict $secs', want alive (not bounded by BPF)"
+ok "SmartGateAgent connection stays alive past BPF timeout (${secs}s) even with BPFProgram= attached"
+
+read -r verdict secs < <(run_stall yes go-probe-loss 10 iOA)
+[ "$verdict" = ETIMEDOUT ] ||
+    fail "go-probe-loss control (iOA) ended with '$verdict $secs', want ETIMEDOUT"
+ok "negative control (go-probe-loss): non-excluded comm with Go keepalive dies with ETIMEDOUT after one lost probe (${secs}s)"
+
+read -r verdict secs < <(run_stall yes go-probe-loss 10 SmartGateAgent)
+[ "$verdict" = ok ] ||
+    fail "SmartGateAgent single keepalive probe loss ended with '$verdict $secs', want ok"
+ok "SmartGateAgent survives a single lost Go keepalive probe past idle+intvl (${secs}s)"
+
+# --- 7. mutation checks ---------------------------------------------------------------------------
 # Each mutant must be rejected by the assertions above, or they prove less than they claim. Runs only
 # for the real source, never recursively for a mutant.
 [ "$SRC" = "$(realpath "$ROOT/network/ioa-sockops.bpf.c")" ] || exit 0
@@ -267,6 +340,9 @@ mutate() {  # mutate <name> <sed-expression>
     fi
 }
 mutate no-loopback 's/ \&\& !is_loopback(skops)/ \&\& (is_loopback(skops) || 1)/'
+mutate no-smartgate-skip 's/ \&\& !is_smartgate_agent()/ \&\& (is_smartgate_agent() || 1)/'
+mutate short-smartgate-prefix 's/for (int i = 0; i < 14; i++)/for (int i = 0; i < 13; i++)/'
+mutate exact-smartgate-only 's/for (int i = 0; i < 14; i++)/for (int i = 0; i < 15; i++)/'
 mutate wrong-op 's/BPF_SOCK_OPS_TCP_CONNECT_CB/BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB/'
 mutate only-127001 's/(bpf_ntohl(skops->remote_ip4) >> 24) == 127/skops->remote_ip4 == bpf_htonl(0x7f000001)/'
 mutate v6-loopback 's|return 1;  // ::1|return 0;  // ::1|'

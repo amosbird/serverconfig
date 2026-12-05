@@ -330,11 +330,11 @@ if [[ -n $GUI ]]; then
     sudo install -Dm644 "$DIR/systemd/ngnclient.service.d/gui-bounce.conf" \
         /etc/systemd/system/ngnclient.service.d/gui-bounce.conf
     # A connection killed by a suspend or a network change otherwise keeps iOA's TGT renewal stuck
-    # for 10-15 minutes while the GUI shows logged in. The sock_ops program bounds iOA's WAN
-    # connections with TCP_USER_TIMEOUT=20s and short keepalive (10s/3s*3); the loader pins it and
-    # the drop-in attaches it. It only applies to connections opened after ngnclient next starts;
-    # never restart it to get there, because a restart forces a TGT re-validation that can log the
-    # session out.
+    # for 10-15 minutes while the GUI shows logged in. The sock_ops program bounds iOA.bin's WAN
+    # connections with TCP_USER_TIMEOUT=20s and short keepalive (10s/3s*3), skipping loopback and
+    # SmartGateAgent; the loader pins it and the drop-in attaches it. It only applies to connections
+    # opened after ngnclient next starts; never restart it to get there, because a restart forces a
+    # TGT re-validation that can log the session out.
     clang -O2 -target bpf -Wall -Werror -c "$DIR/network/ioa-sockops.bpf.c" \
         -o /tmp/ioa-sockops.bpf.o
     sudo install -Dm644 /tmp/ioa-sockops.bpf.o /usr/local/lib/ioa/ioa-sockops.bpf.o

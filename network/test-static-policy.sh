@@ -246,6 +246,15 @@ if [ ! -x network/ioa-reap-idle ] ||
     echo 'FAIL ioa-reap-idle script, unit, or restore.sh wiring is incomplete' >&2
     fail=1
 fi
+# SmartGateAgent calls Go net.Dialer.SetKeepAlivePeriod(15s) after connect() without touching
+# TCP_USER_TIMEOUT; leaving a 20s/30s TCP_USER_TIMEOUT on its sockets makes Linux's
+# tcp_keepalive_timer() kill healthy idle proxy tunnels on a single lost keepalive probe.
+if ! grep -Fq 'is_smartgate_agent()' network/ioa-sockops.bpf.c ||
+   ! grep -Fq '"SmartGateAgent"' network/ioa-sockops.bpf.c ||
+   ! grep -Fq '&& !is_smartgate_agent()' network/ioa-sockops.bpf.c; then
+    echo 'FAIL ioa-sockops.bpf.c does not exclude SmartGateAgent from TCP_USER_TIMEOUT' >&2
+    fail=1
+fi
 # SmartDNS keeps persistent DoT connections (8.8.8.8:853, 1.1.1.1:853). Switching Tailscale exit
 # nodes leaves tailscale0 up with the same local IP while NAT egress changes, blackholing those
 # sockets for minutes under tcp_retries2=15. The sock_ops program bounds them with a short
