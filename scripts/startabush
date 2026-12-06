@@ -142,7 +142,7 @@ if [[ $local_mode == true ]]; then
     fi
 fi
 
-export RUST_LOG="${RUST_LOG:-abush_tui=info,abush_bus=info,abush_copilot=info,abush_store=warn}"
+export RUST_LOG="${RUST_LOG:-abush=info,abush_tui=info,abush_bus=info,abush_copilot=info,abush_store=warn}"
 
 # TEMP perf diagnostic: log slow frames (>2ms) + slow keystroke/
 # inbound handling to ABUSH_LOG, plus a baseline line every 120

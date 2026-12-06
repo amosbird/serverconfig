@@ -19,6 +19,7 @@ class StartAbushTest(unittest.TestCase):
         self.marker = self.temporary / "relay-args"
         self.abush_args = self.temporary / "abush-args"
         self.abush_environment = self.temporary / "abush-environment"
+        self.abush_rust_log = self.temporary / "abush-rust-log"
         self.abush_selected = self.temporary / "abush-selected"
         self._script(home / "scripts/abush-browser-local.py", f'''case "${{1:-}}" in
 --wait-ready)
@@ -69,7 +70,8 @@ printf started > {self.marker}
             version_branch
             + f"printf '%s\\n' {label} > {self.abush_selected}\n"
             + f"printf '%s\\n' \"$@\" > {self.abush_args}\n"
-            + f"printf '%s\\n' \"$ABUSH_LOG\" > {self.abush_environment}\n",
+            + f"printf '%s\\n' \"$ABUSH_LOG\" > {self.abush_environment}\n"
+            + f"printf '%s\\n' \"$RUST_LOG\" > {self.abush_rust_log}\n",
         )
 
     def run_startabush(self, *args, check=True, environment=None):
@@ -328,6 +330,22 @@ exit 1
             result.stdout.decode().strip(),
             "abush 0.3.1 (2c59fe2e, release-dist/O3, proto 33)",
         )
+
+    def test_default_rust_log_includes_abush_client_and_tui(self):
+        env = {k: v for k, v in os.environ.items() if k != "RUST_LOG"}
+        env["HOME"] = str(self.home)
+        env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        subprocess.run(
+            [str(SCRIPT)],
+            check=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        rust_log = self.abush_rust_log.read_text().strip().split(",")
+        self.assertIn("abush=info", rust_log)
+        self.assertIn("abush_tui=info", rust_log)
 
 
 if __name__ == "__main__":

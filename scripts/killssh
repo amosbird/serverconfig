@@ -1,14 +1,83 @@
 #!/usr/bin/env bash
 
-pkill -9 -f "dtach -a /tmp/emacs.dtach"
-pkill -9 -f "dtach -a /tmp/htop.dtach"
+pkill -9 -u "$(id -u)" -f "dtach -a /tmp/emacs.dtach" 2>/dev/null || :
+pkill -9 -u "$(id -u)" -f "dtach -a /tmp/htop.dtach" 2>/dev/null || :
 
-# Kill each sshd session that owns a remote tstart process.
-pgrep -u "$(id -u)" -f "$HOME/scripts/tstart.sh " | while read -r pid; do
-    while parent_pid=$(ps -o ppid= -p "$pid") && [ -n "$parent_pid" ]; do
+uid=$(id -u)
+declare -A ancestors=()
+cur=$$
+while [[ -n $cur && $cur != 0 && $cur != 1 ]]; do
+    ancestors[$cur]=1
+    parent_pid=$(ps -o ppid= -p "$cur" 2>/dev/null || true)
+    parent_pid=${parent_pid//[[:space:]]/}
+    [[ -n $parent_pid && $parent_pid != "$cur" ]] || break
+    cur=$parent_pid
+done
+
+pid_alive() {
+    local pid=$1 stat
+    kill -0 "$pid" 2>/dev/null || return 1
+    stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+    [[ -n $stat && $stat != Z* ]]
+}
+
+# Kill each sshd session that owns a remote tstart process and wait for exit so
+# prelogin does not race socket cleanup or the next session's port forwards.
+declare -A targets=()
+while read -r pid; do
+    [[ -n $pid ]] || continue
+    while parent_pid=$(ps -o ppid= -p "$pid" 2>/dev/null) && [[ -n $parent_pid ]]; do
         parent_pid=${parent_pid//[[:space:]]/}
-        [ "$(ps -o uid= -p "$parent_pid" | tr -d '[:space:]')" = "$(id -u)" ] || break
+        [[ -n $parent_pid && $parent_pid != "$pid" ]] || break
+        [[ -z ${ancestors[$parent_pid]:-} ]] || break
+        parent_uid=$(ps -o uid= -p "$parent_pid" 2>/dev/null | tr -d '[:space:]')
+        [[ $parent_uid == "$uid" ]] || break
         pid=$parent_pid
     done
-    kill "$pid"
+    [[ -z ${ancestors[$pid]:-} ]] || continue
+    targets[$pid]=1
+done < <(pgrep -u "$uid" -f "$HOME/scripts/tstart.sh " || true)
+
+if (( ${#targets[@]} == 0 )); then
+    exit 0
+fi
+
+for pid in "${!targets[@]}"; do
+    kill "$pid" 2>/dev/null || :
 done
+
+wait_for_targets() {
+    local max_steps=$1
+    local step remaining pid
+    for ((step = 0; step < max_steps; step++)); do
+        remaining=0
+        for pid in "${!targets[@]}"; do
+            if pid_alive "$pid"; then
+                remaining=1
+                break
+            fi
+        done
+        (( remaining == 0 )) && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+term_steps=${KILLSSH_TERM_WAIT_STEPS:-40}
+kill_steps=${KILLSSH_KILL_WAIT_STEPS:-20}
+if ! wait_for_targets "$term_steps"; then
+    for pid in "${!targets[@]}"; do
+        if pid_alive "$pid"; then
+            kill -9 "$pid" 2>/dev/null || :
+        fi
+    done
+    wait_for_targets "$kill_steps" || :
+fi
+
+# Give the killed remote sshd's TCP FIN a brief head start over prelogin's exit
+# so a client's previous local ssh -M finishes releasing forwarded ports before
+# the next ssh -o ExitOnForwardFailure=yes binds them.
+post_wait=${KILLSSH_POST_KILL_WAIT:-0.3}
+if [[ $post_wait != 0 && $post_wait != 0.0 ]]; then
+    sleep "$post_wait"
+fi

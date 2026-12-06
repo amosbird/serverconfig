@@ -4,6 +4,11 @@
 $HOME/scripts/killssh &> /dev/null || :
 
 # make sure remote should not have gpg-agent
-pkill gpg-agent || :
+if pkill -u "$(id -u)" -x gpg-agent 2>/dev/null; then
+    for ((i = 0; i < 20; i++)); do
+        pgrep -u "$(id -u)" -x gpg-agent >/dev/null 2>&1 || break
+        sleep 0.05
+    done
+fi
 
 gpgconf --list-dir agent-socket
