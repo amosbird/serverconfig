@@ -399,6 +399,10 @@ if [[ -n $GUI ]]; then
     sudo systemctl enable --now bluetooth.service
     sudo systemctl enable systemd-networkd.service iwd.service
     sudo systemctl enable network-reconfigure.path network-dhcp-refresh.path
+    # Optional local private overlay (not tracked in this repo)
+    if [ -x "$HOME/git/remote-access-bridge/install.sh" ]; then
+        "$HOME/git/remote-access-bridge/install.sh"
+    fi
 fi
 
 echo 'Restored!'

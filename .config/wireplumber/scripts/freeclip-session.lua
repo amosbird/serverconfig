@@ -156,9 +156,10 @@ local function pick_local (media_class)
   return best
 end
 
--- Returns true once the node's own route has been inspected (and unmuted if
--- needed), false while that is not yet possible -- the device params are not
--- cached during the first moments after startup.
+-- Returns true once the node's own route has been inspected (and unmuted /
+-- normalized to unity output volume if needed), false while that is not yet
+-- possible -- the device params are not cached during the first moments after
+-- startup.
 local function unmute_route (node)
   local device_id = node.properties ["device.id"]
   local card_device = tonumber (node.properties ["card.profile.device"] or "")
@@ -167,21 +168,44 @@ local function unmute_route (node)
     Constraint { "bound-id", "=", device_id, type = "gobject" }
   }
   if not device then return false end
+  local is_sink = node.properties ["media.class"] == "Audio/Sink"
   for p in device:iterate_params ("Route") do
     local route = cutils.parseParam (p, "Route")
     if route and route.device == card_device and route.props then
       local route_props = route.props.properties or {}
-      if route_props.mute then
-        log:info ("clearing stale mute on route " .. tostring (route.name))
+      local needs_unmute = route_props.mute == true
+      local needs_volume = false
+      local unity_volumes = nil
+      if is_sink and type (route_props.channelVolumes) == "table"
+          and #route_props.channelVolumes > 0 then
+        for _, v in ipairs (route_props.channelVolumes) do
+          if type (v) == "number" and v < 0.999 then
+            needs_volume = true
+            break
+          end
+        end
+        if needs_volume then
+          unity_volumes = { "Spa:Float" }
+          for i = 1, #route_props.channelVolumes do
+            unity_volumes [i + 1] = 1.0
+          end
+        end
+      end
+      if needs_unmute or needs_volume then
+        log:info ("normalizing hidden route " .. tostring (route.name)
+            .. " mute=" .. tostring (needs_unmute)
+            .. " volume=" .. tostring (needs_volume))
+        local pod_props = {
+          "Spa:Pod:Object:Param:Props", "Route",
+        }
+        if needs_unmute then pod_props.mute = false end
+        if needs_volume then pod_props.channelVolumes = Pod.Array (unity_volumes) end
         device:set_param ("Route", Pod.Object {
           "Spa:Pod:Object:Param:Route", "Route",
           index = route.index,
           device = route.device,
-          props = Pod.Object {
-            "Spa:Pod:Object:Param:Props", "Route",
-            mute = false,
-          },
-          -- Persist it: the stale value otherwise comes back on every start.
+          props = Pod.Object (pod_props),
+          -- Persist it: stale mute/attenuation otherwise comes back on every start.
           save = true,
         })
       end
@@ -192,11 +216,11 @@ local function unmute_route (node)
 end
 
 -- Applications only ever see the stable endpoint, so it is the only thing the
--- desktop's volume/mute keys touch. That makes a mute left behind on the
--- physical device both invisible and unreachable: the graph stays fully
--- linked and every stream keeps "playing" while the card silently drops the
--- audio. Physical devices are an implementation detail of the endpoint, so
--- assert them unmuted whenever we aim a backend at one.
+-- desktop's volume/mute keys touch. That makes a mute or sub-100% volume left
+-- behind on the physical device both invisible and unreachable: the graph stays
+-- fully linked while the card silently drops or caps the audio. Physical output
+-- devices are an implementation detail of the endpoint, so assert them unmuted
+-- and at unity gain whenever we aim a backend at one.
 local function ensure_unmuted (node, attempt)
   if node.properties ["card.profile.device"] then
     if unmute_route (node) then return end
