@@ -349,4 +349,145 @@ cases.push(["membership arriving during placement reads preserves its newer pend
     assert.deepEqual(f.tabStrip(1), [1, personal.id, work.tab_id]);
     assert.equal(f.tabs.get(personal.id).groupId, -1);
 }]);
+cases.push(["disconnected remote presentation group remains a boundary for ordinary and personal tabs", async () => {
+    const f = fixture({globalAutomation: true}); seedTab(f, 3); seedTab(f, 4, 80);
+    seedGroup(f, 80, {title: "Abush · 9.134.215.72"});
+    seedTab(f, 5, 90); seedGroup(f, 90, {title: "Abush · local"});
+    await f.ready();
+    await f.emitRemote({...REMOTE, remote_key: "r_remote01", connection_id: "c_remote01",
+        principal_id: "remote-principal", workspace_id: "remote-workspace",
+        display_name: "9.134.215.72", connection_display_name: "9.134.215.72",
+        owner_display: {...REMOTE.owner_display, daemon_instance_id: "remote-instance"}});
+    await f.emitRemote({remote_key: "r_remote01", connection_id: "c_remote01",
+        display_name: "9.134.215.72", connected: false});
+    const ordinaryId = await open(f, "disconnected-remote-ordinary");
+    assert.deepEqual(f.tabStrip(1), [1, 3, ordinaryId, 4, 5]);
+    const personal = await f.api.tabs.create({windowId: 1, active: true, url: "https://rofi.test/after-disconnect"});
+    await f.executor.presentationTail;
+    assert.deepEqual(f.tabStrip(1), [1, 3, ordinaryId, personal.id, 4, 5]);
+}]);
+cases.push(["persisted presentation titles keep restored Abush groups right across browser restart before reconnect", async () => {
+    const f = fixture({globalAutomation: true}); seedTab(f, 3);
+    await f.ready(); await f.materialize();
+    const oldWork = clone(f.executor.recordFor("remote"));
+    const lease = request("cold-launch-before-reconnect");
+    const restored = await f.restartBrowser({
+        beforeBootstrap: async state => { state.boot.ordinary_launch_leases = [lease]; },
+    });
+    const windowId = restored.windowIds.get(1);
+    const restoredTab1 = restored.tabIds.get(1);
+    const restoredTab3 = restored.tabIds.get(3);
+    const restoredWork = restored.tabIds.get(oldWork.tab_id);
+    const opened = [...f.tabs.values()].find(tab => tab.url === lease.url);
+    assert.ok(opened, "cold-launch ordinary lease should open");
+    assert.deepEqual(f.tabStrip(windowId), [restoredTab1, restoredTab3, opened.id, restoredWork]);
+    const second = await open(f, "before-reconnect-second");
+    assert.deepEqual(f.tabStrip(windowId), [restoredTab1, restoredTab3, opened.id, second, restoredWork]);
+}]);
+cases.push(["active owned work group stays a boundary even when its title does not match displayTitle", async () => {
+    const f = fixture({globalAutomation: true}); seedTab(f, 3);
+    await f.ready(); await f.materialize();
+    const work = f.executor.recordFor("remote");
+    await f.api.tabGroups.update(work.group_id, {title: ""});
+    const id = await open(f, "untitled-owned-work-group");
+    assert.deepEqual(f.tabStrip(1), [1, 3, id, work.tab_id]);
+}]);
+cases.push(["ordinary open inside a multi-tab work group is not raced by concurrent personal isolation", async () => {
+    const f = fixture({globalAutomation: true}); await f.ready(); await f.materialize();
+    const work = f.executor.recordFor("remote");
+    seedTab(f, 3, work.group_id);
+    await f.api.tabs.update(work.tab_id, {active: true});
+    const originalCreate = f.api.tabs.create;
+    f.hooks["tabs.create"] = async args => {
+        if (!/^https:\/\/qq\.com/.test(args.url)) return undefined;
+        const tab = {id: 50, windowId: 1, url: args.url, active: false, pinned: false, groupId: work.group_id};
+        f.tabs.set(tab.id, tab);
+        const order = f.tabStrip(1);
+        order.splice(order.indexOf(tab.id), 1);
+        order.splice(order.indexOf(work.tab_id) + 1, 0, tab.id);
+        await Promise.all(f.api.tabs.onCreated.emit({...clone(tab), index: order.indexOf(tab.id)}));
+        return {...clone(tab), index: order.indexOf(tab.id)};
+    };
+    const queryEntered = deferred(); const queryRelease = deferred(); let held = false;
+    f.hooks["tabs.query.after"] = async (_result, query) => {
+        if (held || query.groupId !== work.group_id) return;
+        held = true; queryEntered.resolve(); await queryRelease.promise;
+    };
+    const pending = open(f, "no-isolation-race");
+    await queryEntered.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.calls.some(call => call.name === "tabs.ungroup"), false,
+        "personal isolation must not race ahead of ordinary preparation ungroup");
+    queryRelease.resolve();
+    const id = await pending;
+    assert.equal(id, 50);
+    assert.deepEqual(f.tabStrip(1), [1, 50, work.tab_id, 3]);
+    assert.equal(f.tabs.get(50).groupId, -1);
+    assert.equal(f.tabs.get(50).active, true);
+    void originalCreate;
+}]);
+for (const [label, initialUrl, updates] of [
+    ["trailing slash canonicalization and about:blank placeholder", "https://rofi.test", [
+        tab => { tab.pendingUrl = "https://rofi.test/"; tab.url = "about:blank"; return {url: "about:blank"}; },
+        tab => { tab.pendingUrl = "https://rofi.test/"; return {pendingUrl: "https://rofi.test/"}; },
+        tab => { delete tab.pendingUrl; tab.url = "https://rofi.test/"; return {url: "https://rofi.test/"}; },
+    ]],
+    ["HSTS http-to-https upgrade", "http://rofi.test/docs?a=1#h", [
+        tab => { tab.pendingUrl = "https://rofi.test/docs?a=1#h"; return {pendingUrl: tab.pendingUrl}; },
+    ]],
+    ["about:blank transitioning once to target destination", "about:blank", [
+        tab => { tab.pendingUrl = "https://target.test/open"; return {pendingUrl: tab.pendingUrl}; },
+    ]],
+]) {
+    cases.push([`direct personal placement tolerates ${label}`, async () => {
+        const f = fixture({globalAutomation: true}); seedTab(f, 3, 80); seedGroup(f, 80); await f.ready();
+        const entered = deferred(); const release = deferred(); let held = false;
+        f.hooks["tabGroups.query.after"] = async () => {
+            if (held) return; held = true; entered.resolve(); await release.promise;
+        };
+        const personal = await f.api.tabs.create({windowId: 1, active: true, url: initialUrl});
+        try {
+            await entered.promise;
+            const tab = f.tabs.get(personal.id);
+            for (const step of updates) {
+                const change = step(tab);
+                await Promise.all(f.api.tabs.onUpdated.emit(tab.id, change, clone(tab)));
+            }
+        } finally { release.resolve(); }
+        await f.executor.presentationTail;
+        assert.deepEqual(f.tabStrip(1), [1, personal.id, 3]);
+    }]);
+}
+cases.push(["direct personal tab with empty onCreated URL is placed once destination arrives", async () => {
+    const f = fixture({globalAutomation: true}); seedTab(f, 3, 80); seedGroup(f, 80); await f.ready();
+    const personal = await f.api.tabs.create({windowId: 1, active: true, url: ""});
+    await f.executor.presentationTail;
+    assert.deepEqual(f.tabStrip(1), [1, 3, personal.id], "empty placeholder is not moved prematurely");
+    const tab = f.tabs.get(personal.id);
+    tab.pendingUrl = "https://target.test/window-open";
+    await Promise.all(f.api.tabs.onUpdated.emit(tab.id, {pendingUrl: tab.pendingUrl}, clone(tab)));
+    await f.executor.presentationTail;
+    assert.deepEqual(f.tabStrip(1), [1, personal.id, 3]);
+}]);
+cases.push(["about:blank placeholder locks its first real URL and still retires on a later navigation", async () => {
+    const f = fixture({globalAutomation: true}); seedTab(f, 3, 80); seedGroup(f, 80); await f.ready();
+    const entered = deferred(); const release = deferred(); let held = false;
+    f.hooks["tabGroups.query.after"] = async () => {
+        if (held) return; held = true; entered.resolve(); await release.promise;
+    };
+    const personal = await f.api.tabs.create({windowId: 1, active: true, url: "about:blank"});
+    try {
+        await entered.promise;
+        const tab = f.tabs.get(personal.id);
+        tab.pendingUrl = "https://target.test/first";
+        await Promise.all(f.api.tabs.onUpdated.emit(tab.id, {pendingUrl: tab.pendingUrl}, clone(tab)));
+        tab.pendingUrl = "https://human.test/second";
+        await Promise.all(f.api.tabs.onUpdated.emit(tab.id, {pendingUrl: tab.pendingUrl}, clone(tab)));
+        tab.pendingUrl = "https://target.test/first";
+        await Promise.all(f.api.tabs.onUpdated.emit(tab.id, {pendingUrl: tab.pendingUrl}, clone(tab)));
+    } finally { release.resolve(); }
+    await f.executor.presentationTail;
+    assert.deepEqual(f.tabStrip(1), [1, 3, personal.id]);
+    assert.equal(f.calls.some(call => call.name === "tabs.move"), false);
+}]);
 runCases(cases).catch(error => { console.error(error); process.exitCode = 1; });

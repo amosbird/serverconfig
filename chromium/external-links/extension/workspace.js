@@ -8,6 +8,7 @@ const INHERITANCE_KEY = "abushBrowserInheritanceV9";
 const MAX_STORED_ORDINARY = 64;
 const MAX_STORED_EFFECT_RECEIPTS = 64;
 const MAX_STORED_CREATIONS = 64;
+const MAX_STORED_PRESENTATION_TITLES = 64;
 const API_TIMEOUT_MS = 2000;
 // tabs.create clamps this signed API index to the current end, even after concurrent inserts.
 const RIGHT_EDGE_TAB_INDEX = 0x7fffffff;
@@ -41,6 +42,22 @@ function validPageRef(value) {
 }
 function displayTitle(display) {
     return display ? `Abush · ${display}` : "Abush";
+}
+function samePersonalUrl(initialUrl, candidateUrl) {
+    if (initialUrl === candidateUrl) return true;
+    if (!text(initialUrl) || !text(candidateUrl)) return false;
+    try {
+        const initial = new URL(initialUrl);
+        const current = new URL(candidateUrl);
+        if (initial.href === current.href) return true;
+        return initial.protocol === "http:" && current.protocol === "https:" &&
+            !initial.port && !current.port && !initial.username && !initial.password &&
+            !current.username && !current.password && initial.hostname === current.hostname &&
+            initial.pathname === current.pathname && initial.search === current.search &&
+            initial.hash === current.hash;
+    } catch (_) {
+        return false;
+    }
 }
 function expectedUngroupMove(tab, members) {
     const indices = members.map(member => member.index);
@@ -378,9 +395,12 @@ class WorkspaceExecutor {
         this.sourceGroupsHydrated = false;
         this.inheritanceTail = Promise.resolve();
         this.workCreatesInFlight = 0;
+        this.ordinaryCreating = 0;
+        this.ordinaryPreparingTabs = new Set();
         this.presentationTail = Promise.resolve();
         this.presentationRevision = 0;
         this.presentationDefaults = new Map();
+        this.presentationTitles = new Set();
         this.activeTabs = new Map();
         this.activationGenerations = new Map();
         this.removedActiveTabs = new Set();
@@ -489,6 +509,7 @@ class WorkspaceExecutor {
             this.personalCandidates.clear();
             this.personalPlacements.clear();
             this.workCreations.clear();
+            this.ordinaryPreparingTabs.clear();
             this.sourceGroupEvents.clear();
             this.sourceGroupEventsOverflow = false;
             this.sourceGroupsHydrated = false;
@@ -545,6 +566,7 @@ class WorkspaceExecutor {
             this.creations = wal.creations || {};
             this.ordinary = wal.ordinary || {};
             this.ordinaryCancellations = {...(wal.ordinary_cancellations || {}), ...this.ordinaryCancellations};
+            for (const title of wal.presentation_titles || []) this.rememberPresentationTitle(title);
             for (const entry of Object.values(this.creations)) {
                 if (!["completed", "abandoned", "not_applied"].includes(entry.phase)) entry.phase = "unknown";
             }
@@ -718,12 +740,28 @@ class WorkspaceExecutor {
         this.localTail = write;
         return this.api(() => write, "persist completion receipt");
     }
+    rememberPresentationTitle(title) {
+        if (!text(title)) return;
+        this.presentationTitles.delete(title);
+        this.presentationTitles.add(title);
+        while (this.presentationTitles.size > MAX_STORED_PRESENTATION_TITLES) {
+            this.presentationTitles.delete(this.presentationTitles.values().next().value);
+        }
+    }
+    remoteDisplayTitle(remote) {
+        return displayTitle(remote.display_name || remote.connection_display_name);
+    }
+    isInternalWorkOrStagingUrl(url) {
+        return text(url) && (url.startsWith("about:blank#abush-work-") ||
+            url.startsWith(this.chrome.runtime.getURL("ordinary-staging.html")));
+    }
     persistWal() {
         this.compactJournal();
         const write = this.localTail.catch(() => {}).then(() =>
             this.chrome.storage.local.set({[WAL_KEY]: clone({version: 10,
                 effects: this.serializedEffects(), creations: this.creations, ordinary: this.ordinary,
-                cancellations: this.cancellations, ordinary_cancellations: this.ordinaryCancellations})}));
+                cancellations: this.cancellations, ordinary_cancellations: this.ordinaryCancellations,
+                ...(this.presentationTitles.size ? {presentation_titles: [...this.presentationTitles]} : {})})}));
         this.localTail = write;
         return this.api(() => write, "persist effect journal");
     }
@@ -991,6 +1029,7 @@ class WorkspaceExecutor {
                     const canonical = this.aliases.get(peer.remote_key) || peer.remote_key;
                     this.aliases.set(key, canonical);
                     this.remotes.set(key, clone(remote));
+                    this.rememberPresentationTitle(this.remoteDisplayTitle(remote));
                     if (this.restored) await this.reconcile(canonical);
                     return true;
                 }
@@ -1012,6 +1051,10 @@ class WorkspaceExecutor {
         if (!remote.connected || previous && !sameRef(previous, remote)) this.bumpControl(key);
         const acceptedRemote = clone(remote);
         this.remotes.set(key, acceptedRemote);
+        if (acceptedRemote.connected || text(acceptedRemote.display_name) ||
+                text(acceptedRemote.connection_display_name)) {
+            this.rememberPresentationTitle(this.remoteDisplayTitle(acceptedRemote));
+        }
         if (!this.revisions.has(key)) this.nextRevision(key);
         if (!this.restored && !this.manualControls) return true;
         if (record && record.phase !== "disabled") {
@@ -1534,6 +1577,7 @@ class WorkspaceExecutor {
         }
     }
     groupWorkTab(record, staging, title, check) {
+        this.rememberPresentationTitle(title);
         const task = this.presentationTail.catch(() => {}).then(async () => {
             check();
             const groups = await this.chrome.tabGroups.query({windowId: record.window_id, title});
@@ -1654,6 +1698,11 @@ class WorkspaceExecutor {
         for (const [tabId, placement] of this.personalPlacements) {
             if (placement.window_id === info.windowId && tabId !== info.tabId) placement.retired = true;
         }
+        for (const candidate of this.personalCandidates.values()) {
+            if (candidate.window_id === info.windowId && candidate.tab_id !== info.tabId) {
+                delete candidate.awaiting_placement;
+            }
+        }
         this.activeTabs.set(info.windowId, {tab_id: info.tabId, previous_tab_id: previous?.tab_id,
             previous_unseeded: !previous && (!this.activeBoot || this.activeBoot !== this.browserBootId)});
         return this.persistInheritance();
@@ -1697,7 +1746,8 @@ class WorkspaceExecutor {
         const snapshot = {browser_boot_id: this.browserBootId,
             active_tabs: [...this.activeTabs].map(([window_id, active]) => ({window_id,
                 tab_id: active.tab_id, inheritance_source: this.inheritanceSourceForId(active.tab_id, window_id)})),
-            candidates: [...this.personalCandidates.values()].map(({timer, ...value}) => value),
+            candidates: [...this.personalCandidates.values()]
+                .map(({timer, awaiting_placement, ...value}) => value),
             creations: [...this.workCreations.values()].map(clone)};
         const write = this.inheritanceTail.catch(() => {}).then(() =>
             this.chrome.storage.session.set({[INHERITANCE_KEY]: snapshot}));
@@ -1808,18 +1858,22 @@ class WorkspaceExecutor {
         this.persistInheritance();
         const isolation = this.isolateNewPersonalTab(tab.id);
         const url = tab.pendingUrl || tab.url;
-        if (this.restored && this.inheritanceBoot === this.browserBootId && tab.active === true &&
-                !tab.pinned && text(url) && !url.startsWith("about:blank#abush-work-") &&
-                !url.startsWith(this.chrome.runtime.getURL("ordinary-staging.html")) &&
-                (tab.groupId === -1 || source?.group_id === tab.groupId)) {
-            this.positionNewPersonalTab(tab, isolation).catch(error => this.reportAdvisoryError(error));
+        const canPlace = this.restored && this.inheritanceBoot === this.browserBootId &&
+            tab.active === true && !tab.pinned &&
+            (tab.groupId === -1 || this.inheritedWorkGroups(candidate).has(tab.groupId));
+        if (canPlace) {
+            if (!text(url)) candidate.awaiting_placement = true;
+            else if (!this.isInternalWorkOrStagingUrl(url)) {
+                this.positionNewPersonalTab(tab, isolation).catch(error => this.reportAdvisoryError(error));
+            }
         }
         return isolation;
     }
     positionNewPersonalTab(created, isolation) {
+        const initialUrl = created.pendingUrl || created.url;
         const placement = {browser_boot_id: this.browserBootId, window_id: created.windowId,
-            url: created.pendingUrl || created.url, deadline: Date.now() + API_TIMEOUT_MS,
-            isolation, retired: false, expectedMove: null};
+            url: initialUrl, placeholder: initialUrl === "about:blank",
+            deadline: Date.now() + API_TIMEOUT_MS, isolation, retired: false, expectedMove: null};
         this.personalPlacements.set(created.id, placement);
         const current = () => this.personalPlacements.get(created.id) === placement &&
             this.browserBootId === placement.browser_boot_id && !placement.retired &&
@@ -1842,14 +1896,20 @@ class WorkspaceExecutor {
                 if (tab?.groupId >= 0) {
                     const candidate = this.personalCandidates.get(created.id);
                     if (candidate?.initial_group !== -1 || candidate.generation !== 1 ||
-                            candidate.inheritance_source?.group_id !== tab.groupId) return;
+                            !this.inheritedWorkGroups(candidate).has(tab.groupId)) return;
                     await bounded(() => changed, "wait for initial personal inheritance",
                         Math.max(1, placement.deadline - Date.now()));
                     continue;
                 }
+                const observedUrl = tab?.pendingUrl || tab?.url;
+                if (placement.placeholder && text(observedUrl) && observedUrl !== "about:blank" &&
+                        !this.isInternalWorkOrStagingUrl(observedUrl)) {
+                    placement.url = observedUrl;
+                    placement.placeholder = false;
+                }
                 if (!tab || tab.windowId !== placement.window_id || tab.groupId !== -1 ||
                         tab.pinned || !tab.active || tab.index <= index ||
-                        (tab.pendingUrl || tab.url) !== placement.url) return;
+                        !samePersonalUrl(placement.url, observedUrl)) return;
                 placement.expectedMove = {windowId: tab.windowId, fromIndex: tab.index, toIndex: index};
                 await this.chrome.tabs.move(created.id, {index});
                 return;
@@ -1864,6 +1924,7 @@ class WorkspaceExecutor {
     }
     personalTabMoved(tabId, info) {
         this.presentationRevision++;
+        delete this.personalCandidates.get(tabId)?.awaiting_placement;
         const placement = this.personalPlacements.get(tabId);
         if (!placement) return;
         if (placement.expectedMove && sameRef(placement.expectedMove, info)) placement.expectedMove = null;
@@ -1884,14 +1945,32 @@ class WorkspaceExecutor {
         const placement = this.personalPlacements.get(tabId);
         const initial = this.personalCandidates.get(tabId);
         const initialMembership = initial?.initial_group === -1 && initial.generation === 1 &&
-            change.groupId === initial.inheritance_source?.group_id;
+            this.inheritedWorkGroups(initial).has(change.groupId);
         if (change.groupId !== undefined || change.pinned !== undefined || change.windowId !== undefined) {
             this.presentationRevision++;
         }
-        if (placement && (change.groupId !== undefined && change.groupId !== -1 && !initialMembership ||
-                change.pinned === true || change.windowId !== undefined ||
-                change.url && change.url !== placement.url ||
-                change.pendingUrl && change.pendingUrl !== placement.url)) placement.retired = true;
+        if (placement) {
+            const checkUrl = value => {
+                if (!text(value) || samePersonalUrl(placement.url, value)) return true;
+                if (value === "about:blank" && tab?.pendingUrl &&
+                        samePersonalUrl(placement.url, tab.pendingUrl)) return true;
+                if (placement.placeholder && value !== "about:blank" &&
+                        !this.isInternalWorkOrStagingUrl(value)) {
+                    placement.url = value;
+                    placement.placeholder = false;
+                    return true;
+                }
+                return false;
+            };
+            if (change.groupId !== undefined && change.groupId !== -1 && !initialMembership ||
+                    change.pinned === true || change.windowId !== undefined ||
+                    change.url && !checkUrl(change.url) ||
+                    change.pendingUrl && !checkUrl(change.pendingUrl)) placement.retired = true;
+        }
+        if (initial?.awaiting_placement && (change.pinned === true || change.windowId !== undefined ||
+                change.groupId !== undefined && change.groupId !== -1 && !initialMembership)) {
+            delete initial.awaiting_placement;
+        }
         if (change.groupId !== undefined) {
             for (const candidate of this.personalCandidates.values()) {
                 const context = candidate.creation_context;
@@ -1949,6 +2028,18 @@ class WorkspaceExecutor {
             this.persistInheritance();
         }
         const isolation = this.isolateNewPersonalTab(tabId);
+        if (candidate.awaiting_placement) {
+            const nextUrl = tab?.pendingUrl || tab?.url || change.pendingUrl || change.url;
+            if (text(nextUrl)) {
+                delete candidate.awaiting_placement;
+                if (this.restored && this.inheritanceBoot === this.browserBootId &&
+                        tab?.active === true && !tab.pinned && !this.isInternalWorkOrStagingUrl(nextUrl) &&
+                        (tab.groupId === -1 || this.inheritedWorkGroups(candidate).has(tab.groupId))) {
+                    this.positionNewPersonalTab({...tab, pendingUrl: tab.pendingUrl, url: tab.url || nextUrl},
+                        isolation).catch(error => this.reportAdvisoryError(error));
+                }
+            }
+        }
         if (placement) {
             placement.isolation = isolation;
             placement.wake?.();
@@ -1958,11 +2049,12 @@ class WorkspaceExecutor {
     async isolateNewPersonalTab(tabId) {
         const candidate = this.personalCandidates.get(tabId);
         let generation = candidate?.generation;
-        const exempt = () => this.pendingCreations.has(tabId) ||
+        const exempt = () => this.pendingCreations.has(tabId) || this.ordinaryPreparingTabs.has(tabId) ||
             [...this.records.values(), ...this.workCreations.values()].some(value => value.tab_id === tabId);
         if (!candidate || candidate.browser_boot_id !== this.browserBootId ||
                 this.inheritanceBoot !== this.browserBootId || exempt()) return;
         const tab = await this.api(() => this.chrome.tabs.get(tabId), "inspect new personal tab");
+        if (this.ordinaryCreating > 0 && !tab.active) return;
         if (candidate.stage === "expired" && this.personalCandidates.get(tabId) === candidate &&
                 generation === candidate.generation && candidate.browser_boot_id === this.browserBootId && !exempt()) {
             if (candidate.window_id !== tab.windowId) return this.forgetPersonalCandidate(tabId);
@@ -2726,12 +2818,17 @@ class WorkspaceExecutor {
         for (let attempt = 0; attempt < 3; attempt++) {
             check();
             const revision = this.presentationRevision;
-            const titles = new Set([...this.remotes.values()].filter(remote => remote.connected)
-                .map(remote => displayTitle(remote.display_name || remote.connection_display_name)));
+            const titles = new Set(this.presentationTitles);
+            for (const remote of this.remotes.values()) {
+                if (remote.connected || text(remote.display_name) || text(remote.connection_display_name)) {
+                    titles.add(this.remoteDisplayTitle(remote));
+                }
+            }
+            const ownedGroups = this.workGroups();
             const groups = await api(() => this.chrome.tabGroups.query({windowId}), "read ordinary presentation boundaries");
             check();
-            const displayGroups = new Set(groups.filter(group => group.windowId === windowId && titles.has(group.title))
-                .map(group => group.id));
+            const displayGroups = new Set(groups.filter(group => group.windowId === windowId &&
+                (titles.has(group.title) || ownedGroups.has(group.id))).map(group => group.id));
             const tabs = await api(() => this.chrome.tabs.query({windowId}), "read ordinary insertion indices");
             check();
             if (revision !== this.presentationRevision) continue;
@@ -2782,52 +2879,70 @@ class WorkspaceExecutor {
             await this.persistWal();
             check();
             const preparation = this.presentationTail.catch(() => {}).then(async () => {
-                check();
-                const placement = window ? await this.ordinaryPlacement(window.id, api, check) : null;
-                check();
-                if (placement && placement.revision !== this.presentationRevision) {
-                    throw new Error("Ordinary presentation changed before creation");
-                }
-                const index = placement?.index;
-                observation = this.observeOrdinaryTab(url, !file);
-                let tab;
-                if (window) {
-                    op.dispatched = true;
-                    tab = await this.chrome.tabs.create({windowId: window.id, url, active: false, index});
-                } else {
-                    op.dispatched = true;
-                    const created = await this.chrome.windows.create({url, type: "normal", focused: true});
-                    tab = created.tabs?.[0];
-                }
-                if (!Number.isSafeInteger(tab?.id) || !Number.isSafeInteger(tab.windowId) ||
-                        window && tab.windowId !== window.id || this.ownsTab(tab.id)) {
-                    throw new Error("No exact ordinary tab");
-                }
-                observation.bind(tab);
-                check();
-                const created = await this.chrome.tabs.get(tab.id);
-                observation.validate(created);
-                check();
-                const members = created.groupId >= 0 ? await this.chrome.tabs.query({windowId: tab.windowId,
-                    groupId: created.groupId}) : [];
-                check();
-                await observation.move(() => this.chrome.tabs.ungroup([tab.id]), expectedUngroupMove(created, members));
-                observation.isolate();
-                check();
-                const {index: indexAfterIsolation, tab: isolated, revision} =
-                    await this.ordinaryPlacement(tab.windowId, api, check, tab.id);
-                check();
-                if (revision !== this.presentationRevision) throw new Error("Ordinary isolation placement changed");
-                if (!isolated || isolated.id !== tab.id || isolated.windowId !== tab.windowId ||
-                        isolated.groupId !== -1 || this.ownsTab(tab.id)) {
-                    throw new Error("Ordinary tab must be isolated before activation");
-                }
-                if (indexAfterIsolation !== RIGHT_EDGE_TAB_INDEX && isolated.index > indexAfterIsolation) {
-                    await observation.move(() => this.chrome.tabs.move(tab.id, {index: indexAfterIsolation}),
-                        {windowId: tab.windowId, fromIndex: isolated.index, toIndex: indexAfterIsolation});
+                let createdTabId = null;
+                try {
                     check();
+                    const placement = window ? await this.ordinaryPlacement(window.id, api, check) : null;
+                    check();
+                    if (placement && placement.revision !== this.presentationRevision) {
+                        throw new Error("Ordinary presentation changed before creation");
+                    }
+                    const index = placement?.index;
+                    observation = this.observeOrdinaryTab(url, !file);
+                    let tab;
+                    this.ordinaryCreating++;
+                    try {
+                        if (window) {
+                            op.dispatched = true;
+                            tab = await this.chrome.tabs.create({windowId: window.id, url, active: false, index});
+                        } else {
+                            op.dispatched = true;
+                            const created = await this.chrome.windows.create({url, type: "normal", focused: true});
+                            tab = created.tabs?.[0];
+                        }
+                        if (Number.isSafeInteger(tab?.id)) {
+                            createdTabId = tab.id;
+                            this.ordinaryPreparingTabs.add(tab.id);
+                        }
+                    } finally {
+                        this.ordinaryCreating--;
+                        if (this.ordinaryCreating === 0) this.drainPersonalCandidates();
+                    }
+                    if (!Number.isSafeInteger(tab?.id) || !Number.isSafeInteger(tab.windowId) ||
+                            window && tab.windowId !== window.id || this.ownsTab(tab.id)) {
+                        throw new Error("No exact ordinary tab");
+                    }
+                    observation.bind(tab);
+                    check();
+                    const created = await this.chrome.tabs.get(tab.id);
+                    observation.validate(created);
+                    check();
+                    const members = created.groupId >= 0 ? await this.chrome.tabs.query({windowId: tab.windowId,
+                        groupId: created.groupId}) : [];
+                    check();
+                    await observation.move(() => this.chrome.tabs.ungroup([tab.id]), expectedUngroupMove(created, members));
+                    observation.isolate();
+                    check();
+                    const {index: indexAfterIsolation, tab: isolated, revision} =
+                        await this.ordinaryPlacement(tab.windowId, api, check, tab.id);
+                    check();
+                    if (revision !== this.presentationRevision) throw new Error("Ordinary isolation placement changed");
+                    if (!isolated || isolated.id !== tab.id || isolated.windowId !== tab.windowId ||
+                            isolated.groupId !== -1 || this.ownsTab(tab.id)) {
+                        throw new Error("Ordinary tab must be isolated before activation");
+                    }
+                    if (indexAfterIsolation !== RIGHT_EDGE_TAB_INDEX && isolated.index > indexAfterIsolation) {
+                        await observation.move(() => this.chrome.tabs.move(tab.id, {index: indexAfterIsolation}),
+                            {windowId: tab.windowId, fromIndex: isolated.index, toIndex: indexAfterIsolation});
+                        check();
+                    }
+                    return isolated;
+                } finally {
+                    if (createdTabId !== null) {
+                        this.ordinaryPreparingTabs.delete(createdTabId);
+                        this.drainPersonalCandidates();
+                    }
                 }
-                return isolated;
             });
             this.presentationTail = preparation;
             let preparedTab;
