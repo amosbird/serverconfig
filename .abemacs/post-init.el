@@ -3814,6 +3814,143 @@ Falls back to call-process if magit is not yet loaded."
   (global-set-key (kbd "<mouse-6>") (lambda () (interactive) (scroll-left 1)))
   (global-set-key (kbd "<mouse-7>") (lambda () (interactive) (scroll-right 1))))
 
+;;;; Terminal OSC 8 hyperlinks — emit cross-line URL hints for Kitty (Ctrl+Alt+u)
+(defconst amos/tty-hyperlink-url-regexp
+  (concat
+   "\\<"
+   "\\(?:https?\\|ftps?\\|file\\|ssh\\|sftp\\|git\\|gemini\\|gopher\\|ircs?\\|kitty\\|tg\\|news\\)://"
+   "[^[:space:]\"'<>`\\\\{}|^]+"
+   "\\|\\<mailto:[^[:space:]\"'<>`\\\\{}|^]+")
+  "Regexp matching plain-text URLs for TTY OSC 8 hyperlink tagging.")
+
+(defun amos/tty-hyperlink--trim-end (beg end)
+  "Return trimmed end position for a URL spanning BEG..END."
+  (save-excursion
+    (let ((e end))
+      ;; If preceded by an opening delimiter, truncate at its matching closer.
+      (when (> beg (point-min))
+        (let* ((prev (char-before beg))
+               (closer (pcase prev
+                         (?\( ?\))
+                         (?\[ ?\])
+                         (?< ?>)
+                         (?\" ?\")
+                         (?' ?'))))
+          (when closer
+            (goto-char beg)
+            (when (search-forward (char-to-string closer) e t)
+              (setq e (1- (point)))))))
+      ;; Strip trailing punctuation and unbalanced closing brackets.
+      (while (> e beg)
+        (let ((ch (char-before e)))
+          (cond
+           ((memq ch '(?. ?, ?? ?! ?\; ?:))
+            (setq e (1- e)))
+           ((memq ch '(?\) ?\]))
+            (let* ((open (if (eq ch ?\)) ?\( ?\[))
+                   (text (buffer-substring-no-properties beg e))
+                   (opens (cl-count open text))
+                   (closes (cl-count ch text)))
+              (if (> closes opens)
+                  (setq e (1- e))
+                (setq beg e)))) ; break
+           (t (setq beg e))))) ; break
+      e)))
+
+(defun amos/tty-hyperlink--valid-url-p (url)
+  "Return non-nil if URL is a valid OSC 8 hyperlink target."
+  (and (stringp url)
+       (>= (length url) 8)
+       (<= (length url) 2048)
+       (string-match-p
+        "\\`\\(?:https?\\|ftps?\\|file\\|ssh\\|sftp\\|git\\|gemini\\|gopher\\|ircs?\\|kitty\\|tg\\|news\\)://\\|\\`mailto:"
+        url)
+       (not (string-match-p "[\x00-\x1f\x7f]" url))))
+
+(defun amos/tty-hyperlink-fontify (beg end)
+  "Tag URLs and semantic links in BEG..END with `tty-hyperlink' properties."
+  (when (and (bound-and-true-p tty-hyperlinks-enabled)
+             (not (derived-mode-p 'so-long-mode)))
+    (with-silent-modifications
+      (save-excursion
+        (save-match-data
+          (goto-char beg)
+          (setq beg (line-beginning-position))
+          (goto-char end)
+          (setq end (line-end-position))
+          (remove-text-properties beg end '(tty-hyperlink nil))
+          ;; 1. Propagate shr/eww `shr-url' text properties.
+          (let ((pos beg))
+            (while (< pos end)
+              (let ((next (next-single-property-change pos 'shr-url nil end))
+                    (url (get-text-property pos 'shr-url)))
+                (when (amos/tty-hyperlink--valid-url-p url)
+                  (put-text-property pos next 'tty-hyperlink url))
+                (setq pos next))))
+          ;; 2. Org bracket links: [[url][desc]] -> tag the visible link span.
+          (when (derived-mode-p 'org-mode)
+            (goto-char beg)
+            (while (re-search-forward
+                    "\\[\\[\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]+\\)\\]\\)?\\]"
+                    end t)
+              (let ((url (match-string-no-properties 1))
+                    (lbeg (match-beginning 0))
+                    (lend (match-end 0)))
+                (when (amos/tty-hyperlink--valid-url-p url)
+                  (put-text-property lbeg lend 'tty-hyperlink url)))))
+          ;; 3. Markdown inline links: [label](url) -> tag the visible label.
+          (when (derived-mode-p 'markdown-mode 'gfm-mode)
+            (goto-char beg)
+            (while (re-search-forward
+                    "\\(?:^\\|[^!]\\)\\(\\[\\([^]\n]+\\)\\]\\)(\\([^)\n[:space:]]+\\))"
+                    end t)
+              (let ((url (match-string-no-properties 3))
+                    (lbeg (match-beginning 1))
+                    (lend (match-end 1)))
+                (when (amos/tty-hyperlink--valid-url-p url)
+                  (put-text-property lbeg lend 'tty-hyperlink url)))))
+          ;; 4. Plain-text URLs across any buffer (works across visual wrap,
+          ;;    line-number gutters, and vertical window splits).
+          (goto-char beg)
+          (while (re-search-forward amos/tty-hyperlink-url-regexp end t)
+            (let* ((ubeg (match-beginning 0))
+                   (uend (amos/tty-hyperlink--trim-end ubeg (match-end 0))))
+              (when (and (> uend ubeg)
+                         (not (get-text-property ubeg 'tty-hyperlink)))
+                (let ((url (buffer-substring-no-properties ubeg uend)))
+                  (when (amos/tty-hyperlink--valid-url-p url)
+                    (put-text-property ubeg uend 'tty-hyperlink url)))))))))))
+
+(define-minor-mode amos/tty-hyperlink-mode
+  "Lazily tag visible URLs with `tty-hyperlink' for TTY OSC 8 emission."
+  :lighter nil
+  (if amos/tty-hyperlink-mode
+      (progn
+        (jit-lock-register #'amos/tty-hyperlink-fontify)
+        (jit-lock-refontify))
+    (jit-lock-unregister #'amos/tty-hyperlink-fontify)
+    (with-silent-modifications
+      (remove-text-properties (point-min) (point-max) '(tty-hyperlink nil)))))
+
+(defun amos/tty-hyperlink--maybe-enable ()
+  "Enable `amos/tty-hyperlink-mode' in normal buffers."
+  (unless (or (minibufferp)
+              (derived-mode-p 'so-long-mode)
+              (string-prefix-p " " (buffer-name)))
+    (amos/tty-hyperlink-mode 1)))
+
+(define-globalized-minor-mode amos/global-tty-hyperlink-mode
+  amos/tty-hyperlink-mode
+  amos/tty-hyperlink--maybe-enable)
+
+(when (fboundp 'tty-set-hyperlinks-enabled)
+  (unless (display-graphic-p)
+    (amos/global-tty-hyperlink-mode 1))
+  (add-hook 'after-make-frame-functions
+            (lambda (frame)
+              (unless (display-graphic-p frame)
+                (amos/global-tty-hyperlink-mode 1)))))
+
 ;;;; Server — emacsclient support
 ;; Usage: emacsclient -s <server-name> <file>
 
