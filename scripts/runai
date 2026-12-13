@@ -56,5 +56,4 @@ exec /usr/bin/google-chrome-stable \
     --disable-smooth-scrolling \
     --remote-debugging-port=9223 \
     --class=chatgpt \
-    --kiosk \
     "${urls[@]}"

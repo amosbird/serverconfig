@@ -7,7 +7,7 @@ import sys
 import xcffib.xproto
 from libqtile import hook
 from libqtile.backend.x11 import core as x11_core
-from libqtile.backend.x11.window import Window, _Window
+from libqtile.backend.x11.window import IconicState, NormalState, Window, _Window
 from libqtile.group import _Group
 from libqtile.layout.floating import Floating
 from libqtile.core.manager import Qtile
@@ -18,6 +18,57 @@ from . import bindings, runtime, scratchpads
 
 
 __source_code__ = sys._getframe().f_code
+
+# Chromium/Ozone only throttles background rendering on _NET_WM_STATE_HIDDEN,
+# while FreeRDP suppresses remote frame updates on UnmapNotify + IconicState.
+# Keep main browser profiles out so background browser automation stays intact.
+HIDDEN_STATE_CLASSES = frozenset({"chatgpt", "webchat", "xfreerdp"})
+
+
+def manages_hidden_state(win):
+    get_wm_class = getattr(win, "get_wm_class", None)
+    if not callable(get_wm_class):
+        return False
+    try:
+        classes = get_wm_class() or ()
+    except Exception:
+        return False
+    return any(cls in HIDDEN_STATE_CLASSES for cls in classes)
+
+
+def sync_hidden_state(win, hidden):
+    if not manages_hidden_state(win):
+        return
+    xwin = getattr(win, "window", None)
+    core = getattr(getattr(win, "qtile", None), "core", None)
+    conn = getattr(core, "conn", None)
+    if xwin is None or conn is None:
+        return
+    try:
+        atom = conn.atoms["_NET_WM_STATE_HIDDEN"]
+        state = list(xwin.get_property("_NET_WM_STATE", "ATOM", unpack=int) or ())
+        if hidden:
+            if atom not in state:
+                state.append(atom)
+                xwin.set_property("_NET_WM_STATE", state)
+            win.state = IconicState
+        else:
+            if atom in state:
+                state = [value for value in state if value != atom]
+                xwin.set_property("_NET_WM_STATE", state)
+            win.state = NormalState
+    except Exception:
+        pass
+
+
+def new_hide(self):
+    sync_hidden_state(self, True)
+    return self._amos_hide()
+
+
+def new_unhide(self):
+    sync_hidden_state(self, False)
+    return self._amos_unhide()
 
 
 class ConditionalBorderColor(str):
@@ -333,6 +384,12 @@ def install(manager):
         if not hasattr(_Window, "_place"):
             _Window._place = _Window.place
         _Window.place = new_place
+        if not hasattr(_Window, "_amos_hide"):
+            _Window._amos_hide = _Window.hide
+        _Window.hide = new_hide
+        if not hasattr(_Window, "_amos_unhide"):
+            _Window._amos_unhide = _Window.unhide
+        _Window.unhide = new_unhide
         if not hasattr(Qtile, "_process_screens_unpatched"):
             Qtile._process_screens_unpatched = Qtile._process_screens
         Qtile._process_screens = process_screens

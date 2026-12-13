@@ -122,6 +122,75 @@ class QtileConfigTest(unittest.TestCase):
             "prepare_ordinary_window", "activate_ordinary_window"})
         self.assertFalse(hasattr(model, "core"))
 
+    def test_hidden_state_sync_targets_throttled_classes_only(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            patches = fixture.module("patches")
+            from libqtile.backend.x11.window import IconicState, NormalState, _Window
+
+            atoms = {"_NET_WM_STATE_HIDDEN": 99, "_NET_WM_STATE_FULLSCREEN": 42}
+            x11_manager = type("Mgr", (), {"core": type("Core", (), {
+                "name": "x11",
+                "conn": type("Conn", (), {"atoms": atoms})(),
+            })()})()
+            patches.install(x11_manager)
+            first_hide, first_unhide = _Window.hide, _Window.unhide
+            patches.install(x11_manager)
+            self.assertIs(_Window.hide, first_hide)
+            self.assertIs(_Window.unhide, first_unhide)
+
+            def make_win(classes, initial_atoms):
+                events = []
+
+                class FakeXWin:
+                    def __init__(self):
+                        self.atoms = list(initial_atoms)
+
+                    def get_property(self, name, prop_type, unpack=int):
+                        return list(self.atoms) if name == "_NET_WM_STATE" else []
+
+                    def set_property(self, name, value):
+                        events.append(("set_property", name, list(value)))
+                        if name == "_NET_WM_STATE":
+                            self.atoms = list(value)
+
+                class DummyWin:
+                    def __init__(self):
+                        self.qtile = x11_manager
+                        self.window = FakeXWin()
+                        self.state = NormalState
+
+                    def get_wm_class(self):
+                        return classes
+
+                    def _amos_hide(self):
+                        events.append(("hide", self.state, list(self.window.atoms)))
+
+                    def _amos_unhide(self):
+                        events.append(("unhide", self.state, list(self.window.atoms)))
+
+                return DummyWin(), events
+
+            for wm_class in ("chatgpt", "webchat", "xfreerdp"):
+                win, events = make_win(("google-chrome", wm_class), [42])
+                patches.new_hide(win)
+                self.assertEqual(win.state, IconicState)
+                self.assertEqual(win.window.atoms, [42, 99])
+                self.assertEqual(events[-1], ("hide", IconicState, [42, 99]))
+                patches.new_unhide(win)
+                self.assertEqual(win.state, NormalState)
+                self.assertEqual(win.window.atoms, [42])
+                self.assertEqual(events[-1], ("unhide", NormalState, [42]))
+
+            # Main browser profile and ordinary windows must not get _NET_WM_STATE_HIDDEN.
+            ordinary, events = make_win(("google-chrome", "Google-chrome"), [42])
+            patches.new_hide(ordinary)
+            self.assertEqual(ordinary.state, NormalState)
+            self.assertEqual(ordinary.window.atoms, [42])
+            self.assertEqual(events, [("hide", NormalState, [42])])
+            patches.new_unhide(ordinary)
+            self.assertEqual(events[-1], ("unhide", NormalState, [42]))
+
 
 if __name__ == "__main__":
     unittest.main()

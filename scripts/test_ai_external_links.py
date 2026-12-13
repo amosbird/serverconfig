@@ -366,7 +366,8 @@ const {{assert, fixture}} = require({json.dumps(str(ROOT / 'scripts/browser_tab_
         self.assertNotIn("--disable-extensions-except", launcher)
         self.assertNotIn("--load-extension", launcher)
         self.assertIn("exec /usr/bin/google-chrome-stable", launcher)
-        self.assertIn("--kiosk", launcher)
+        # Non-kiosk allows Chromium X11 to honor _NET_WM_STATE_HIDDEN when tucked away.
+        self.assertNotIn("--kiosk", launcher)
         self.assertNotIn("--start-fullscreen", launcher)
         self.assertIn("--remote-debugging-port=9223", launcher)
         self.assertIn("profile=/home/amos/.config/chrome-chatgpt", launcher)
