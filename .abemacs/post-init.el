@@ -3815,13 +3815,37 @@ Falls back to call-process if magit is not yet loaded."
   (global-set-key (kbd "<mouse-7>") (lambda () (interactive) (scroll-right 1))))
 
 ;;;; Terminal OSC 8 hyperlinks — emit cross-line URL hints for Kitty (Ctrl+Alt+u)
+;; Avoid `[:space:]' and `\<' because both consult the buffer's syntax table
+;; (in prog-mode buffers `\n' has comment-ender syntax `>', so `[^[:space:]]'
+;; would swallow newlines, and CJK characters have word syntax so `\<' fails
+;; after Chinese text).
 (defconst amos/tty-hyperlink-url-regexp
   (concat
-   "\\<"
    "\\(?:https?\\|ftps?\\|file\\|ssh\\|sftp\\|git\\|gemini\\|gopher\\|ircs?\\|kitty\\|tg\\|news\\)://"
-   "[^[:space:]\"'<>`\\\\{}|^]+"
-   "\\|\\<mailto:[^[:space:]\"'<>`\\\\{}|^]+")
+   "[]!#$%&()*+,./0-9:;=?@A-Z[_a-z~-]+"
+   "\\|mailto:[]!#$%&()*+,./0-9:;=?@A-Z[_a-z~-]+")
   "Regexp matching plain-text URLs for TTY OSC 8 hyperlink tagging.")
+
+(defun amos/tty-hyperlink--scheme-boundary-p (pos)
+  "Return non-nil if POS is a valid start boundary for a URL scheme."
+  (or (<= pos (point-min))
+      (let ((c (char-before pos)))
+        (not (and c
+                  (or (and (>= c ?a) (<= c ?z))
+                      (and (>= c ?A) (<= c ?Z))
+                      (and (>= c ?0) (<= c ?9))
+                      (= c ?_) (= c ?+) (= c ?-)))))))
+
+(defun amos/tty-hyperlink--count-char (ch str)
+  "Count occurrences of character CH in string STR."
+  (let ((n 0)
+        (i 0)
+        (len (length str)))
+    (while (< i len)
+      (when (= (aref str i) ch)
+        (setq n (1+ n)))
+      (setq i (1+ i)))
+    n))
 
 (defun amos/tty-hyperlink--trim-end (beg end)
   "Return trimmed end position for a URL spanning BEG..END."
@@ -3849,8 +3873,8 @@ Falls back to call-process if magit is not yet loaded."
            ((memq ch '(?\) ?\]))
             (let* ((open (if (eq ch ?\)) ?\( ?\[))
                    (text (buffer-substring-no-properties beg e))
-                   (opens (cl-count open text))
-                   (closes (cl-count ch text)))
+                   (opens (amos/tty-hyperlink--count-char open text))
+                   (closes (amos/tty-hyperlink--count-char ch text)))
               (if (> closes opens)
                   (setq e (1- e))
                 (setq beg e)))) ; break
@@ -3862,9 +3886,10 @@ Falls back to call-process if magit is not yet loaded."
   (and (stringp url)
        (>= (length url) 8)
        (<= (length url) 2048)
-       (string-match-p
-        "\\`\\(?:https?\\|ftps?\\|file\\|ssh\\|sftp\\|git\\|gemini\\|gopher\\|ircs?\\|kitty\\|tg\\|news\\)://\\|\\`mailto:"
-        url)
+       (let ((case-fold-search t))
+         (string-match-p
+          "\\`\\(?:https?\\|ftps?\\|file\\|ssh\\|sftp\\|git\\|gemini\\|gopher\\|ircs?\\|kitty\\|tg\\|news\\)://\\|\\`mailto:"
+          url))
        (not (string-match-p "[\x00-\x1f\x7f]" url))))
 
 (defun amos/tty-hyperlink-fontify (beg end)
@@ -3874,52 +3899,55 @@ Falls back to call-process if magit is not yet loaded."
     (with-silent-modifications
       (save-excursion
         (save-match-data
-          (goto-char beg)
-          (setq beg (line-beginning-position))
-          (goto-char end)
-          (setq end (line-end-position))
-          (remove-text-properties beg end '(tty-hyperlink nil))
-          ;; 1. Propagate shr/eww `shr-url' text properties.
-          (let ((pos beg))
-            (while (< pos end)
-              (let ((next (next-single-property-change pos 'shr-url nil end))
-                    (url (get-text-property pos 'shr-url)))
-                (when (amos/tty-hyperlink--valid-url-p url)
-                  (put-text-property pos next 'tty-hyperlink url))
-                (setq pos next))))
-          ;; 2. Org bracket links: [[url][desc]] -> tag the visible link span.
-          (when (derived-mode-p 'org-mode)
+          (let ((case-fold-search t))
             (goto-char beg)
-            (while (re-search-forward
-                    "\\[\\[\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]+\\)\\]\\)?\\]"
-                    end t)
-              (let ((url (match-string-no-properties 1))
-                    (lbeg (match-beginning 0))
-                    (lend (match-end 0)))
-                (when (amos/tty-hyperlink--valid-url-p url)
-                  (put-text-property lbeg lend 'tty-hyperlink url)))))
-          ;; 3. Markdown inline links: [label](url) -> tag the visible label.
-          (when (derived-mode-p 'markdown-mode 'gfm-mode)
-            (goto-char beg)
-            (while (re-search-forward
-                    "\\(?:^\\|[^!]\\)\\(\\[\\([^]\n]+\\)\\]\\)(\\([^)\n[:space:]]+\\))"
-                    end t)
-              (let ((url (match-string-no-properties 3))
-                    (lbeg (match-beginning 1))
-                    (lend (match-end 1)))
-                (when (amos/tty-hyperlink--valid-url-p url)
-                  (put-text-property lbeg lend 'tty-hyperlink url)))))
-          ;; 4. Plain-text URLs across any buffer (works across visual wrap,
-          ;;    line-number gutters, and vertical window splits).
-          (goto-char beg)
-          (while (re-search-forward amos/tty-hyperlink-url-regexp end t)
-            (let* ((ubeg (match-beginning 0))
-                   (uend (amos/tty-hyperlink--trim-end ubeg (match-end 0))))
-              (when (and (> uend ubeg)
-                         (not (get-text-property ubeg 'tty-hyperlink)))
-                (let ((url (buffer-substring-no-properties ubeg uend)))
+            (setq beg (line-beginning-position))
+            (goto-char end)
+            (setq end (line-end-position))
+            (remove-text-properties beg end '(tty-hyperlink nil))
+            ;; 1. Propagate shr/eww `shr-url' text properties.
+            (let ((pos beg))
+              (while (< pos end)
+                (let ((next (next-single-property-change pos 'shr-url nil end))
+                      (url (get-text-property pos 'shr-url)))
                   (when (amos/tty-hyperlink--valid-url-p url)
-                    (put-text-property ubeg uend 'tty-hyperlink url)))))))))))
+                    (put-text-property pos next 'tty-hyperlink url))
+                  (setq pos next))))
+            ;; 2. Org bracket links: [[url][desc]] -> tag the visible link span.
+            (when (derived-mode-p 'org-mode)
+              (goto-char beg)
+              (while (re-search-forward
+                      "\\[\\[\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]+\\)\\]\\)?\\]"
+                      end t)
+                (let ((url (match-string-no-properties 1))
+                      (lbeg (match-beginning 0))
+                      (lend (match-end 0)))
+                  (when (amos/tty-hyperlink--valid-url-p url)
+                    (put-text-property lbeg lend 'tty-hyperlink url)))))
+            ;; 3. Markdown inline links: [label](url) -> tag the whole link span
+            ;;    so both hidden-URL and visible-URL modes produce one hint.
+            (when (derived-mode-p 'markdown-mode 'gfm-mode)
+              (goto-char beg)
+              (while (re-search-forward
+                      "\\(?:^\\|[^!]\\)\\(\\[\\([^]\n]+\\)\\](\\([^)\n \t\r\f\v]+\\))\\)"
+                      end t)
+                (let ((url (match-string-no-properties 3))
+                      (lbeg (match-beginning 1))
+                      (lend (match-end 1)))
+                  (when (amos/tty-hyperlink--valid-url-p url)
+                    (put-text-property lbeg lend 'tty-hyperlink url)))))
+            ;; 4. Plain-text URLs across any buffer (works across visual wrap,
+            ;;    line-number gutters, and vertical window splits).
+            (goto-char beg)
+            (while (re-search-forward amos/tty-hyperlink-url-regexp end t)
+              (let* ((ubeg (match-beginning 0))
+                     (uend (amos/tty-hyperlink--trim-end ubeg (match-end 0))))
+                (when (and (> uend ubeg)
+                           (amos/tty-hyperlink--scheme-boundary-p ubeg)
+                           (not (get-text-property ubeg 'tty-hyperlink)))
+                  (let ((url (buffer-substring-no-properties ubeg uend)))
+                    (when (amos/tty-hyperlink--valid-url-p url)
+                      (put-text-property ubeg uend 'tty-hyperlink url))))))))))))
 
 (define-minor-mode amos/tty-hyperlink-mode
   "Lazily tag visible URLs with `tty-hyperlink' for TTY OSC 8 emission."
@@ -3934,14 +3962,30 @@ Falls back to call-process if magit is not yet loaded."
 
 (defun amos/tty-hyperlink--maybe-enable ()
   "Enable `amos/tty-hyperlink-mode' in normal buffers."
-  (unless (or (minibufferp)
+  (unless (or (bound-and-true-p amos/tty-hyperlink-mode)
+              (minibufferp)
               (derived-mode-p 'so-long-mode)
               (string-prefix-p " " (buffer-name)))
     (amos/tty-hyperlink-mode 1)))
 
+(defun amos/tty-hyperlink--on-window-buffer-change (frame-or-window)
+  "Ensure newly displayed buffers (including `fundamental-mode') enable hyperlinks."
+  (when (bound-and-true-p amos/global-tty-hyperlink-mode)
+    (cond
+     ((windowp frame-or-window)
+      (with-current-buffer (window-buffer frame-or-window)
+        (amos/tty-hyperlink--maybe-enable)))
+     ((framep frame-or-window)
+      (dolist (win (window-list frame-or-window 'no-minibuf))
+        (with-current-buffer (window-buffer win)
+          (amos/tty-hyperlink--maybe-enable)))))))
+
 (define-globalized-minor-mode amos/global-tty-hyperlink-mode
   amos/tty-hyperlink-mode
-  amos/tty-hyperlink--maybe-enable)
+  amos/tty-hyperlink--maybe-enable
+  (if amos/global-tty-hyperlink-mode
+      (add-hook 'window-buffer-change-functions #'amos/tty-hyperlink--on-window-buffer-change)
+    (remove-hook 'window-buffer-change-functions #'amos/tty-hyperlink--on-window-buffer-change)))
 
 (when (fboundp 'tty-set-hyperlinks-enabled)
   (unless (display-graphic-p)
