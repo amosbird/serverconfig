@@ -97,6 +97,74 @@ class Fcitx5IndicatorTest(unittest.TestCase):
             (ROOT / "restore.sh").read_text(),
         )
 
+    def test_steady_state_poll_caches_group_and_schema(self):
+        indicator = module.Fcitx5Indicator.__new__(module.Fcitx5Indicator)
+        indicator.owner = True
+        indicator.state = module.State()
+        indicator.group_name = ""
+        indicator.group_layout = ""
+        indicator.group_dirty = True
+        indicator.rime_schema = ""
+        indicator.schema_dirty = True
+        calls = []
+
+        responses = {
+            (module.CONTROLLER, "State"): (module.STATE_ACTIVE,),
+            (module.CONTROLLER, "CurrentInputMethodInfo"): ("rime", "rime", "Rime"),
+            (module.CONTROLLER, "CurrentInputMethodGroup"): ("Default",),
+            (module.CONTROLLER, "InputMethodGroupInfo"): ("us", []),
+            (module.RIME, "IsAsciiMode"): (False,),
+            (module.RIME, "GetCurrentSchema"): ("double_pinyin",),
+        }
+
+        def fake_call(path, _iface, method, _args=None, _sig=None):
+            calls.append(method)
+            return responses[(path, method)]
+
+        indicator.call = fake_call
+
+        first = indicator.load()
+        indicator.state = first
+        self.assertEqual(first.group, "Default")
+        self.assertEqual(first.layout, "us")
+        self.assertEqual(first.schema, "double_pinyin")
+        self.assertEqual(
+            calls,
+            [
+                "State",
+                "CurrentInputMethodInfo",
+                "CurrentInputMethodGroup",
+                "InputMethodGroupInfo",
+                "IsAsciiMode",
+                "GetCurrentSchema",
+            ],
+        )
+
+        # Steady-state active Rime poll only checks State, CurrentInputMethodInfo, IsAsciiMode.
+        calls.clear()
+        second = indicator.load()
+        indicator.state = second
+        self.assertEqual(second.key(), first.key())
+        self.assertEqual(calls, ["State", "CurrentInputMethodInfo", "IsAsciiMode"])
+
+        # Inactive poll skips Rime calls completely.
+        responses[(module.CONTROLLER, "State")] = (module.STATE_INACTIVE,)
+        calls.clear()
+        third = indicator.load()
+        indicator.state = third
+        self.assertEqual(calls, ["State", "CurrentInputMethodInfo"])
+        self.assertEqual(third.group, "Default")
+        self.assertEqual(third.schema, "double_pinyin")
+
+        # InputMethodGroupsChanged marks caches dirty so the next poll refreshes them.
+        indicator.group_dirty = True
+        indicator.schema_dirty = True
+        calls.clear()
+        indicator.load()
+        self.assertIn("CurrentInputMethodGroup", calls)
+        self.assertIn("InputMethodGroupInfo", calls)
+        self.assertIn("GetCurrentSchema", calls)
+
 
 if __name__ == "__main__":
     unittest.main()

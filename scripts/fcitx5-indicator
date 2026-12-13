@@ -143,6 +143,11 @@ class Fcitx5Indicator:
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.state = State()
         self.owner = False
+        self.group_name = ""
+        self.group_layout = ""
+        self.group_dirty = True
+        self.rime_schema = ""
+        self.schema_dirty = True
         self.icon = None
         self.tip = traytooltip.Tooltip()
         # The icons are the Tail's to make, once the row has settled.
@@ -155,6 +160,15 @@ class Fcitx5Indicator:
             FCITX,
             Gio.DBusSignalFlags.NONE,
             self.on_name_owner_changed,
+        )
+        self.bus.signal_subscribe(
+            FCITX,
+            CONTROLLER_IFACE,
+            "InputMethodGroupsChanged",
+            CONTROLLER,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_groups_changed,
         )
         self.refresh_owner()
         GLib.timeout_add(POLL_MS, self.tick)
@@ -200,6 +214,13 @@ class Fcitx5Indicator:
 
     def on_name_owner_changed(self, _bus, _sender, _path, _iface, _signal, parameters):
         self.owner = bool(parameters.unpack()[2])
+        self.group_dirty = True
+        self.schema_dirty = True
+        GLib.idle_add(self.refresh)
+
+    def on_groups_changed(self, *_args):
+        self.group_dirty = True
+        self.schema_dirty = True
         GLib.idle_add(self.refresh)
 
     def call(self, path, interface, method, arguments=None, signature=None):
@@ -227,34 +248,52 @@ class Fcitx5Indicator:
     def rime(self, method, arguments=None, signature=None):
         return self.call(RIME, RIME_IFACE, method, arguments, signature)
 
+    def load_group(self):
+        group = self.controller("CurrentInputMethodGroup")
+        self.group_name = group[0] if group else ""
+        layout = ""
+        if self.group_name:
+            details = self.controller("InputMethodGroupInfo", (self.group_name,), "(s)")
+            layout = details[0] if details else ""
+        self.group_layout = layout
+        self.group_dirty = False
+
     def load(self):
         if not self.owner:
+            self.group_dirty = True
+            self.schema_dirty = True
             return State()
         state = self.controller("State")
         info = self.controller("CurrentInputMethodInfo")
         if state is None or info is None:
             # The name is owned but the call failed: fcitx5 is on its way out.
+            self.group_dirty = True
+            self.schema_dirty = True
             return State()
-        group = self.controller("CurrentInputMethodGroup")
-        layout = ""
-        if group:
-            details = self.controller("InputMethodGroupInfo", (group[0],), "(s)")
-            layout = details[0] if details else ""
+        if self.group_dirty:
+            self.load_group()
         im = info[0]
         ascii_mode = False
         schema = ""
         if im == "rime":
-            mode = self.rime("IsAsciiMode")
-            ascii_mode = bool(mode[0]) if mode else False
-            current = self.rime("GetCurrentSchema")
-            schema = current[0] if current else ""
+            if state[0] == STATE_ACTIVE:
+                mode = self.rime("IsAsciiMode")
+                ascii_mode = bool(mode[0]) if mode else False
+            if self.schema_dirty or self.state.im != "rime":
+                current = self.rime("GetCurrentSchema")
+                self.rime_schema = current[0] if current else ""
+                self.schema_dirty = False
+            schema = self.rime_schema
+        else:
+            self.rime_schema = ""
+            self.schema_dirty = True
         return State(
             running=True,
             state=state[0],
             im=im,
             name=info[2] or info[1],
-            group=group[0] if group else "",
-            layout=layout,
+            group=self.group_name,
+            layout=self.group_layout,
             ascii_mode=ascii_mode,
             schema=schema,
         )
@@ -352,6 +391,7 @@ class Fcitx5Indicator:
 
     def set_schema(self, schema):
         self.rime("SetSchema", (schema,), "(s)")
+        self.schema_dirty = True
         GLib.timeout_add(50, self.tick_once)
 
     def group_input_methods(self):
@@ -362,6 +402,9 @@ class Fcitx5Indicator:
         return [im for im, _layout in details[1]] if details else []
 
     def build_menu(self):
+        self.group_dirty = True
+        self.schema_dirty = True
+        self.refresh()
         menu = Gtk.Menu()
         for line in tooltip_lines(self.state):
             item = Gtk.MenuItem(label=line)

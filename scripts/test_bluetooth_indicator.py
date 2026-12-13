@@ -196,6 +196,112 @@ class BluetoothIndicatorTest(unittest.TestCase):
         # A fresh machine must come up with the HFP intent seeded.
         self.assertIn("desired-mode=hfp", restore)
 
+    def test_bluez_scan_noise_is_ignored_while_real_changes_propagate(self):
+        connected = {"/org/bluez/hci0/dev_C0_DA_5E_EC_FB_7F"}
+        stranger = "/org/bluez/hci0/dev_33_7C_F4_C3_00_20"
+        headset = "/org/bluez/hci0/dev_C0_DA_5E_EC_FB_7F"
+
+        # BLE scan chatter (RSSI, ManufacturerData, unconnected add/remove) is ignored.
+        self.assertIsNone(
+            module.classify_bluez_signal(
+                stranger,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                ("org.bluez.Device1", {"RSSI": -82, "ManufacturerData": {76: [1]}}, []),
+                connected,
+            )
+        )
+        self.assertIsNone(
+            module.classify_bluez_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesAdded",
+                (stranger, {"org.bluez.Device1": {"Connected": False}}),
+                connected,
+            )
+        )
+        self.assertIsNone(
+            module.classify_bluez_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                (stranger, ["org.bluez.Device1"]),
+                connected,
+            )
+        )
+        self.assertIsNone(
+            module.classify_bluez_signal(
+                "/org/bluez/hci0",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                ("org.bluez.Adapter1", {"Discovering": True}, []),
+                connected,
+            )
+        )
+
+        # Adapter power, device connect/disconnect, and connected device removal recycle graph.
+        self.assertEqual(
+            module.classify_bluez_signal(
+                "/org/bluez/hci0",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                ("org.bluez.Adapter1", {"Powered": False}, []),
+                connected,
+            ),
+            "graph",
+        )
+        self.assertEqual(
+            module.classify_bluez_signal(
+                headset,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                ("org.bluez.Device1", {"Connected": False}, []),
+                connected,
+            ),
+            "graph",
+        )
+        self.assertEqual(
+            module.classify_bluez_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                (headset, ["org.bluez.Device1"]),
+                connected,
+            ),
+            "graph",
+        )
+
+        # Battery updates on a connected headset refresh without killing pw-metadata.
+        self.assertEqual(
+            module.classify_bluez_signal(
+                headset,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                ("org.bluez.Battery1", {"Percentage": 80}, []),
+                connected,
+            ),
+            "refresh",
+        )
+
+    def test_set_icon_state_skips_redraw_when_unchanged(self):
+        indicator = module.BluetoothIndicator.__new__(module.BluetoothIndicator)
+        indicator.icon_state = "hfp"
+        draws = []
+
+        class FakeIcon:
+            def get_size(self):
+                return 96
+
+            def set_from_pixbuf(self, pixbuf):
+                draws.append(pixbuf)
+
+        indicator.icon = FakeIcon()
+        indicator.status_icon = lambda state, size: (state, size)
+        indicator.set_icon_state("hfp")
+        self.assertEqual(draws, [])
+        indicator.set_icon_state("a2dp")
+        self.assertEqual(draws, [("a2dp", 96)])
+
 
 if __name__ == "__main__":
     unittest.main()

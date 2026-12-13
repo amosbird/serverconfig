@@ -73,10 +73,76 @@ def profile_details(name, description):
     return label, style["title"], style["purpose"]
 
 
+BLUEZ_GRAPH_PROPS = {
+    "org.bluez.Adapter1": frozenset({"Powered"}),
+    "org.bluez.Device1": frozenset({"Connected"}),
+}
+BLUEZ_DETAIL_PROPS = {
+    "org.bluez.Device1": frozenset({"Alias", "Name"}),
+    "org.bluez.Battery1": frozenset({"Percentage"}),
+}
+
+
+def classify_bluez_signal(object_path, interface_name, signal_name, payload, connected_paths):
+    """Classify a BlueZ D-Bus signal as 'graph', 'refresh', or None (ignore).
+
+    Scanning emits continuous RSSI/ManufacturerData/InterfacesRemoved churn for
+    unconnected nearby BLE devices; ignoring those prevents refresh storms and
+    PipeWire metadata watcher respawns.
+    """
+    if (
+        interface_name == "org.freedesktop.DBus.Properties"
+        and signal_name == "PropertiesChanged"
+    ):
+        if not isinstance(payload, (tuple, list)) or len(payload) < 2:
+            return None
+        iface = payload[0]
+        changed = payload[1] if isinstance(payload[1], dict) else {}
+        invalidated = (
+            payload[2]
+            if len(payload) > 2 and isinstance(payload[2], (list, tuple))
+            else ()
+        )
+        keys = set(changed) | set(invalidated)
+        if keys & BLUEZ_GRAPH_PROPS.get(iface, frozenset()):
+            return "graph"
+        if object_path in connected_paths and (
+            keys & BLUEZ_DETAIL_PROPS.get(iface, frozenset())
+        ):
+            return "refresh"
+        return None
+    if interface_name == "org.freedesktop.DBus.ObjectManager":
+        if signal_name == "InterfacesAdded":
+            if not isinstance(payload, (tuple, list)) or len(payload) < 2:
+                return None
+            added_path, interfaces = payload[0], payload[1]
+            if not isinstance(interfaces, dict):
+                return None
+            if "org.bluez.Adapter1" in interfaces:
+                return "graph"
+            device = interfaces.get("org.bluez.Device1")
+            if isinstance(device, dict) and device.get("Connected", False):
+                return "graph"
+            if added_path in connected_paths and "org.bluez.Battery1" in interfaces:
+                return "refresh"
+            return None
+        if signal_name == "InterfacesRemoved":
+            if not isinstance(payload, (tuple, list)) or len(payload) < 2:
+                return None
+            removed_path, interfaces = payload[0], payload[1]
+            if not isinstance(interfaces, (list, tuple)):
+                return None
+            if "org.bluez.Adapter1" in interfaces or removed_path in connected_paths:
+                return "graph"
+            return None
+    return None
+
+
 class BluetoothIndicator:
     def __init__(self):
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.devices = {}
+        self.connected_paths = set()
         self.cards = {}
         self.session = {}
         self.session_retry_pending = False
@@ -190,6 +256,7 @@ class BluetoothIndicator:
 
     def load_devices(self):
         self.devices = {}
+        self.connected_paths = set()
         self.adapter_powered = False
         for path, interfaces in self.bluez_objects().items():
             adapter = interfaces.get("org.bluez.Adapter1")
@@ -198,9 +265,12 @@ class BluetoothIndicator:
             device = interfaces.get("org.bluez.Device1")
             if not device:
                 continue
+            connected = device.get("Connected", False)
+            if connected:
+                self.connected_paths.add(path)
             self.devices[device.get("Address", "")] = {
                 "name": device.get("Alias") or device.get("Name") or "Bluetooth device",
-                "connected": device.get("Connected", False),
+                "connected": connected,
                 "battery": interfaces.get("org.bluez.Battery1", {}).get("Percentage"),
             }
 
@@ -381,6 +451,8 @@ class BluetoothIndicator:
             icon.set_visible(False)
 
     def set_icon_state(self, state):
+        if state == self.icon_state and self.icon is not None:
+            return
         self.icon_state = state
         if self.icon is None:
             # Out of the row for a sort; dock() draws from self.icon_state.
@@ -407,40 +479,50 @@ class BluetoothIndicator:
             if device["connected"]
         ]
         if not self.adapter_powered:
-            self.set_icon_state("OFF")
+            target_state = "OFF"
             tooltip = "Bluetooth is off"
         elif connected:
             lines = ["Bluetooth audio"]
-            icon_state = "LINK"
+            target_state = "LINK"
             for address, device in connected:
                 profile, mode, purpose = self.profile(address)
                 lines.append(f"\n{device['name']}")
                 if profile:
                     lines.append(f"Profile  {profile}")
                     lines.append(purpose)
-                    icon_state = mode.lower()
+                    target_state = mode.lower()
                 else:
                     lines.append("Connected")
                 if device["battery"] is not None:
                     lines.append(f"Battery  {device['battery']}%")
-            self.set_icon_state(icon_state)
             tooltip = "\n".join(lines)
         else:
-            self.set_icon_state("IDLE")
+            target_state = "IDLE"
             tooltip = "Bluetooth is on\nNo devices connected"
         # A muted default sink overrides the profile display: the icon must
         # never claim a healthy HFP route while all audio is silenced.
         if self.adapter_powered and self.output_muted:
             self.set_icon_state("MUTED")
             tooltip += "\nOutput muted — Ctrl-F1 / volume mute to unmute"
+        else:
+            self.set_icon_state(target_state)
         self.tooltip = tooltip
         self.tip.set(tooltip)
         self.last_refresh_at = time.monotonic()
         return False
 
-    def on_bluez_changed(self, *_args):
-        self.kick_metadata_watcher()
-        self.request_refresh()
+    def on_bluez_changed(
+        self, _bus, _sender, object_path, interface_name, signal_name, parameters
+    ):
+        payload = parameters.unpack() if parameters is not None else ()
+        action = classify_bluez_signal(
+            object_path, interface_name, signal_name, payload, self.connected_paths
+        )
+        if action == "graph":
+            self.kick_metadata_watcher()
+            self.request_refresh()
+        elif action == "refresh":
+            self.request_refresh()
 
     @staticmethod
     def drain_events(stream):
