@@ -31,6 +31,7 @@ SLOTS = {
     "fcitx5-indicator": 1,
     "network-indicator": 1,
     "bluetooth-indicator": 1,
+    "gpu-indicator": 1,
     "battery-indicator": 1,
     "clock-indicator": 2,
 }

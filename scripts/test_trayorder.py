@@ -13,7 +13,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import trayorder
 
 OTHERS = ["iOALinux", "Telegram", "flameshot", "copyq"]
-TAIL = ["fcitx5-indicator", "network-indicator", "bluetooth-indicator", "battery-indicator"]
+TAIL = [
+    "fcitx5-indicator",
+    "network-indicator",
+    "bluetooth-indicator",
+    "gpu-indicator",
+    "battery-indicator",
+]
 TAIL += ["clock-indicator", "clock-indicator"]
 
 
@@ -104,6 +110,7 @@ class TrayOrderTest(unittest.TestCase):
                 "fcitx5-indicator",
                 "network-indicator",
                 "bluetooth-indicator",
+                "gpu-indicator",
                 "battery-indicator",
                 "clock-indicator",
             ),
@@ -154,6 +161,7 @@ class TrayOrderTest(unittest.TestCase):
                 "copyq",
                 "clock-indicator",
                 "battery-indicator",
+                "gpu-indicator",
                 "network-indicator",
                 "clock-indicator",
                 "bluetooth-indicator",

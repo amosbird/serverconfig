@@ -14,6 +14,7 @@ INDICATORS = (
     "fcitx5-indicator",
     "network-indicator",
     "bluetooth-indicator",
+    "gpu-indicator",
     "battery-indicator",
     "clock-indicator",
 )

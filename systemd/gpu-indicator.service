@@ -1,0 +1,8 @@
+[Unit]
+Description=GPU layout tray indicator
+
+[Service]
+ExecStart=/home/amos/scripts/gpu-indicator
+Environment=PATH=/home/amos/scripts:/usr/local/bin:/usr/bin DISPLAY=:0 XAUTHORITY=/home/amos/.Xauthority GDK_SCALE=2 PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2

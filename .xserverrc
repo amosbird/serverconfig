@@ -1,3 +1,15 @@
 #!/bin/sh
 
-exec /usr/bin/X -nolisten tcp -ardelay 200 -arinterval 30 -dpi 192 "$@"
+layout=""
+if [ -x "$HOME/scripts/gpulayout" ]; then
+    layout=$("$HOME/scripts/gpulayout" select-start 2>/dev/null)
+fi
+
+case "$layout" in
+    intel|nvidia)
+        exec /usr/bin/X -layout "$layout" -nolisten tcp -ardelay 200 -arinterval 30 -dpi 192 "$@"
+        ;;
+    *)
+        exec /usr/bin/X -nolisten tcp -ardelay 200 -arinterval 30 -dpi 192 "$@"
+        ;;
+esac

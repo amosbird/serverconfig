@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""GPU ServerLayout tray indicator for stalonetray.
+
+Shows the active Xorg primary GPU layout (Intel vs NVIDIA) and dGPU RTD3 state
+at the right end of stalonetray alongside the other repo indicators, with a
+zero-wake read path and one-click / Super+Delete switching via scripts/gpulayout.
+"""
+
+import faulthandler
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+faulthandler.enable()
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+import trayorder
+import traytooltip
+
+ICON_SIZE = 96
+DESIGN_SIZE = 96
+
+# WM_CLASS instance of our own tray icon, which is the script name.
+INSTANCE = "gpu-indicator"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+INTEL_COLOR = (0.10, 0.45, 0.85)
+NVIDIA_COLOR = (0.29, 0.58, 0.14)
+FAULT_COLOR = (0.78, 0.22, 0.22)
+UNKNOWN_COLOR = (0.30, 0.32, 0.36)
+
+
+def _load_sibling(name):
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    path = SCRIPT_DIR / name
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def layout_visual(layout, faulted):
+    """Return (rgb_color, short_label) for the tray card."""
+    if faulted:
+        return (FAULT_COLOR, "ERR")
+    if layout == "nvidia":
+        return (NVIDIA_COLOR, "NV")
+    if layout == "intel":
+        return (INTEL_COLOR, "INT")
+    return (UNKNOWN_COLOR, "--")
+
+
+def read_dgpu_pm(pci_root=Path("/sys/bus/pci/devices"), displayctl_mod=None):
+    """Zero-wake read of (runtime_status, control) for the first NVIDIA GPU."""
+    dctl = displayctl_mod or _load_sibling("displayctl")
+    devices = dctl.find_nvidia_gpu_pci_devices(pci_root)
+    if not devices:
+        return (None, None)
+    dev = devices[0]
+    try:
+        rstat = (dev / "power" / "runtime_status").read_text(encoding="utf-8").strip()
+    except OSError:
+        rstat = None
+    try:
+        ctrl = (dev / "power" / "control").read_text(encoding="utf-8").strip()
+    except OSError:
+        ctrl = None
+    return (rstat, ctrl)
+
+
+def format_tooltip(layout, rstat, ctrl, health):
+    if layout == "nvidia":
+        header = "GPU Layout  NVIDIA Primary"
+        switch_hint = "Super+Delete  switch to Intel Primary"
+    elif layout == "intel":
+        header = "GPU Layout  Intel Primary (Reverse PRIME)"
+        switch_hint = "Super+Delete  switch to NVIDIA Primary"
+    else:
+        header = "GPU Layout  unknown"
+        switch_hint = "Super+Delete  toggle GPU layout"
+
+    lines = [header]
+    if rstat or ctrl:
+        pm_bits = []
+        if rstat:
+            pm_bits.append("suspended (D3cold)" if rstat == "suspended" else rstat)
+        if ctrl:
+            pm_bits.append(f"control={ctrl}")
+        lines.append("dGPU  " + "  ·  ".join(pm_bits))
+
+    if health is not None:
+        if health.status == "faulted":
+            lines.append(f"Health  FAULTED ({health.reason}) — reboot required")
+        elif health.status == "unknown":
+            lines.append(f"Health  unknown ({health.reason})")
+        else:
+            lines.append("Health  ok")
+
+    lines.append(switch_hint)
+    return "\n".join(lines)
+
+
+class GpuIndicator:
+    def __init__(self):
+        self.gpulayout = _load_sibling("gpulayout")
+        self.displayctl = _load_sibling("displayctl")
+        self.layout = "unknown"
+        self.rstat = None
+        self.ctrl = None
+        self.health = self.displayctl.NvidiaHealth(status="ok")
+        self.icon = None
+        self.tip = traytooltip.Tooltip()
+        # The icons are the Tail's to make, once the row has settled.
+        self.tail = trayorder.Tail(INSTANCE, self.dock, self.undock)
+        GLib.timeout_add_seconds(15, self.tick)
+        self.refresh()
+
+    def load(self):
+        self.layout = self.gpulayout.detect_current_layout()
+        self.rstat, self.ctrl = read_dgpu_pm(displayctl_mod=self.displayctl)
+        self.health = self.displayctl.check_nvidia_gpu_health()
+
+    @staticmethod
+    def rounded_rectangle(context, x, y, width, height, radius):
+        context.new_sub_path()
+        context.arc(x + width - radius, y + radius, radius, -1.5708, 0)
+        context.arc(x + width - radius, y + height - radius, radius, 0, 1.5708)
+        context.arc(x + radius, y + height - radius, radius, 1.5708, 3.1416)
+        context.arc(x + radius, y + radius, radius, 3.1416, 4.7124)
+        context.close_path()
+
+    @classmethod
+    def draw_chip(cls, context, dgpu_active):
+        # Compact GPU chip glyph in the upper half of the 96x96 card.
+        left, top, width, height = 31, 12, 34, 28
+        context.set_source_rgba(1, 1, 1, 0.92)
+        context.set_line_width(3.5)
+        cls.rounded_rectangle(context, left, top, width, height, 5)
+        context.stroke()
+
+        # Side pins (3 on left, 3 on right).
+        context.set_line_width(3)
+        for dy in (7, 14, 21):
+            context.move_to(left - 7, top + dy)
+            context.line_to(left - 1, top + dy)
+            context.move_to(left + width + 1, top + dy)
+            context.line_to(left + width + 7, top + dy)
+        context.stroke()
+
+        # Inner die: solid when dGPU is active (D0), outline only when suspended (D3cold).
+        cls.rounded_rectangle(context, left + 8, top + 7, width - 16, height - 14, 2)
+        if dgpu_active:
+            context.fill()
+        else:
+            context.set_line_width(2.5)
+            context.stroke()
+
+    def status_icon(self, layout, rstat, faulted, size):
+        color, label = layout_visual(layout, faulted)
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        context = cairo.Context(surface)
+        context.scale(size / DESIGN_SIZE, size / DESIGN_SIZE)
+
+        self.rounded_rectangle(context, 0, 0, DESIGN_SIZE, DESIGN_SIZE, 18)
+        context.set_source_rgb(*color)
+        context.fill()
+
+        dgpu_active = (layout == "nvidia") or (rstat == "active")
+        self.draw_chip(context, dgpu_active)
+
+        context.set_source_rgb(1, 1, 1)
+        context.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        context.set_font_size(34 if len(label) < 3 else 28)
+        extents = context.text_extents(label)
+        context.move_to(48 - extents.width / 2 - extents.x_bearing, 80)
+        context.show_text(label)
+        return Gdk.pixbuf_get_from_surface(surface, 0, 0, size, size)
+
+    def dock(self):
+        self.undock()
+        self.icon = Gtk.StatusIcon.new_from_pixbuf(
+            self.status_icon(self.layout, self.rstat, not self.health.healthy, ICON_SIZE)
+        )
+        self.icon.set_title("GPU Layout")
+        self.tip.attach([self.icon])
+        self.tip.set(self.tooltip())
+        self.icon.connect("size-changed", self.on_icon_size_changed)
+        self.icon.connect("popup-menu", self.show_menu)
+        self.icon.connect("activate", self.activate)
+        self.icon.set_visible(True)
+
+    def undock(self):
+        self.tip.detach()
+        if self.icon is not None:
+            icon, self.icon = self.icon, None
+            icon.set_visible(False)
+
+    def draw_icon(self):
+        if self.icon is None:
+            return
+        size = self.icon.get_size() or ICON_SIZE
+        self.icon.set_from_pixbuf(
+            self.status_icon(self.layout, self.rstat, not self.health.healthy, size)
+        )
+
+    def on_icon_size_changed(self, icon, size):
+        if icon is not self.icon:
+            return False
+        # GtkStatusIcon otherwise keeps its 48 px natural allocation centered
+        # when stalonetray expands the XEmbed socket to 96 px on HiDPI.
+        icon.set_from_pixbuf(
+            self.status_icon(self.layout, self.rstat, not self.health.healthy, size)
+        )
+        return True
+
+    def tooltip(self):
+        return format_tooltip(self.layout, self.rstat, self.ctrl, self.health)
+
+    def refresh(self):
+        self.load()
+        self.draw_icon()
+        self.tip.set(self.tooltip())
+        return False
+
+    def tick(self):
+        self.refresh()
+        return True
+
+    def trigger_toggle(self, *_args):
+        cmd = [str(SCRIPT_DIR / "gpulayout"), "toggle"]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def activate(self, icon):
+        self.show_menu(icon, 1, Gtk.get_current_event_time())
+
+    def show_menu(self, icon, button=0, activate_time=0):
+        menu = Gtk.Menu()
+        for line in self.tooltip().split("\n"):
+            item = Gtk.MenuItem(label=line)
+            item.set_sensitive(False)
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        target_label = (
+            "Switch to Intel Primary (restarts X)"
+            if self.layout == "nvidia"
+            else "Switch to NVIDIA Primary (restarts X)"
+        )
+        toggle_item = Gtk.MenuItem(label=target_label)
+        toggle_item.connect("activate", self.trigger_toggle)
+        menu.append(toggle_item)
+        refresh_item = Gtk.MenuItem(label="Refresh")
+        refresh_item.connect("activate", lambda *_: self.refresh())
+        menu.append(refresh_item)
+        menu.show_all()
+        menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time)
+
+
+def main():
+    if Gdk.Display.get_default() is None:
+        print("gpu-indicator: no X11 display available, exiting for retry", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    print(f"gpu-indicator started (pid {os.getpid()})", flush=True)
+    GpuIndicator()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Dual-ServerLayout (intel / nvidia) Xorg session switcher and startup selector.
+
+Works with xorg/10-nvidia-prime.conf (which defines both ServerLayout "intel"
+and ServerLayout "nvidia" without ConnectedMonitor), .xserverrc, and .bash_profile:
+  - `gpulayout current`: zero-wake detection of active Xorg ServerLayout.
+  - `gpulayout select-start`: called by .xserverrc to pick `-layout intel|nvidia`.
+  - `gpulayout toggle` / `gpulayout switch <intel|nvidia>`: validates safety
+    (GPU health + attached external display for nvidia), writes pending layout
+    + restart marker, and gracefully shuts down Qtile so .bash_profile relaunches
+    startx in ~2-3s without rebooting the OS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Sequence
+
+VALID_LAYOUTS = ("intel", "nvidia")
+NEXT_LAYOUT_TTL_SEC = 20.0
+SCRIPT_DIR = Path(__file__).resolve().parent
+XORG_CONF_DIR = Path("/etc/X11/xorg.conf.d")
+
+
+def _load_displayctl():
+    mod = sys.modules.get("displayctl")
+    if mod is not None:
+        return mod
+    path = SCRIPT_DIR / "displayctl"
+    loader = importlib.machinery.SourceFileLoader("displayctl", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+displayctl = _load_displayctl()
+
+
+def installed_xorg_layouts(xorg_conf_dir: Path = XORG_CONF_DIR) -> set[str]:
+    """Return ServerLayout Identifier names defined in /etc/X11/xorg.conf.d/*.conf."""
+    if not xorg_conf_dir.is_dir():
+        return set()
+    layouts: set[str] = set()
+    for conf in sorted(xorg_conf_dir.glob("*.conf")):
+        try:
+            text = conf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        in_layout = False
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            low = line.lower()
+            if low.startswith("section ") and '"serverlayout"' in low:
+                in_layout = True
+                continue
+            if low == "endsection":
+                in_layout = False
+                continue
+            if in_layout and low.startswith("identifier "):
+                parts = line.split('"')
+                if len(parts) >= 2 and parts[1]:
+                    layouts.add(parts[1])
+    return layouts
+def next_layout_path(state_dir: Path | None = None) -> Path:
+    base = state_dir or displayctl.runtime_dir()
+    return base / "next-layout.json"
+
+
+def restart_marker_path(state_dir: Path | None = None) -> Path:
+    base = state_dir or displayctl.runtime_dir()
+    return base / "restart-x"
+
+
+def run_cmd(
+    argv: Sequence[str],
+    *,
+    timeout: float = 5.0,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def detect_layout_from_providers(text: str) -> str:
+    """Return 'nvidia', 'intel', or 'unknown' from xrandr --listproviders output."""
+    providers = displayctl.parse_providers(text)
+    primary = next((p for p in providers if p.index == 0), None)
+    if primary is None:
+        return "unknown"
+    if primary.name.lower().startswith("nvidia"):
+        return "nvidia"
+    return "intel"
+
+
+def detect_current_layout(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> str:
+    """Zero-wake detection of the currently running Xorg ServerLayout."""
+    try:
+        res = runner(["xrandr", "--current", "--listproviders"], timeout=3.0, check=False)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if res.returncode != 0:
+        return "unknown"
+    return detect_layout_from_providers(res.stdout)
+
+
+def has_nvidia_drm_external(drm_root: Path = Path("/sys/class/drm")) -> bool:
+    """Return True if any NVIDIA DRM external connector reports connected."""
+    if not drm_root.is_dir():
+        return False
+    saw_nvidia_card = False
+    nvidia_connected = False
+    generic_connected = False
+
+    for entry in sorted(drm_root.iterdir()):
+        name = entry.name
+        if not displayctl.DRM_CONNECTOR_RE.match(name):
+            continue
+        if displayctl.DRM_INTERNAL_RE.match(name):
+            continue
+        status_path = entry / "status"
+        if not status_path.is_file():
+            continue
+        try:
+            status = status_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+
+        # Identify whether this connector belongs to an NVIDIA DRM card.
+        card_name = name.split("-", 1)[0]
+        vendor_path = drm_root / card_name / "device" / "vendor"
+        vendor = None
+        if vendor_path.is_file():
+            try:
+                vendor = vendor_path.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                vendor = None
+
+        if vendor == displayctl.NVIDIA_PCI_VENDOR:
+            saw_nvidia_card = True
+            if status == "connected":
+                nvidia_connected = True
+        elif vendor is None and status == "connected":
+            generic_connected = True
+
+    if saw_nvidia_card:
+        return nvidia_connected
+    return generic_connected
+
+
+def has_live_external_display(
+    *,
+    drm_root: Path = Path("/sys/class/drm"),
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> bool:
+    """Return True if a real external display is attached (DRM sysfs or RandR EDID)."""
+    if has_nvidia_drm_external(drm_root):
+        return True
+    try:
+        outputs = displayctl._query_outputs(
+            hardware_probe=False,
+            allow_props=True,
+            runner=runner,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    drm_ext = displayctl.read_drm_external_connected(drm_root)
+    _internal, externals, _ghosts = displayctl.classify_outputs(outputs, drm_ext)
+    return bool(externals)
+
+
+def _write_next_layout(
+    layout: str,
+    *,
+    state_dir: Path | None = None,
+    now: float | None = None,
+    force: bool = False,
+    verified: bool = False,
+) -> None:
+    target = next_layout_path(state_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    payload = {
+        "layout": layout,
+        "ts": time.time() if now is None else now,
+        "force": force,
+        "verified": verified,
+    }
+    tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
+def _consume_next_layout(
+    *,
+    state_dir: Path | None = None,
+    now: float | None = None,
+) -> tuple[str, bool, bool] | None:
+    target = next_layout_path(state_dir)
+    if not target.is_file():
+        return None
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    finally:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        data = json.loads(raw)
+        layout = str(data.get("layout", ""))
+        ts = float(data.get("ts", 0.0))
+        force = bool(data.get("force", False))
+        verified = bool(data.get("verified", False))
+    except (ValueError, TypeError):
+        return None
+    if layout not in VALID_LAYOUTS:
+        return None
+    current_time = time.time() if now is None else now
+    if current_time - ts > NEXT_LAYOUT_TTL_SEC or ts - current_time > NEXT_LAYOUT_TTL_SEC:
+        return None
+    return (layout, force, verified)
+
+
+def select_start_layout(
+    *,
+    drm_root: Path = Path("/sys/class/drm"),
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    xorg_conf_dir: Path = XORG_CONF_DIR,
+    nvidia_module_dir: Path | None = None,
+    state_dir: Path | None = None,
+    now: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> str:
+    """Choose the Xorg ServerLayout ('intel', 'nvidia', or '' for default) for .xserverrc."""
+    available = installed_xorg_layouts(xorg_conf_dir)
+    pending = _consume_next_layout(state_dir=state_dir, now=now)
+    health = displayctl.check_nvidia_gpu_health(
+        pci_root=pci_root,
+        nvidia_module_dir=nvidia_module_dir,
+        runner=runner,
+    )
+
+    chosen = "intel"
+    if pending is not None:
+        requested, force, verified = pending
+        if requested == "intel":
+            chosen = "intel"
+        elif health.healthy and (
+            force or verified or has_nvidia_drm_external(drm_root)
+        ):
+            chosen = "nvidia"
+        else:
+            chosen = "intel"
+    elif health.healthy and has_nvidia_drm_external(drm_root):
+        chosen = "nvidia"
+
+    if chosen in available:
+        return chosen
+    if "intel" in available:
+        return "intel"
+    # Backwards-compatible fallback when /etc/X11/xorg.conf.d still only defines "layout".
+    return ""
+
+
+def notify(
+    title: str,
+    body: str,
+    *,
+    urgency: str = "normal",
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> None:
+    notifier = which("notify-send")
+    if not notifier:
+        return
+    try:
+        runner(
+            [notifier, "--app-name=gpulayout", f"--urgency={urgency}", title, body],
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def request_switch(
+    target: str,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    drm_root: Path = Path("/sys/class/drm"),
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    xorg_conf_dir: Path = XORG_CONF_DIR,
+    nvidia_module_dir: Path | None = None,
+    state_dir: Path | None = None,
+    now: float | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> int:
+    if target not in VALID_LAYOUTS:
+        print(f"gpulayout: unsupported layout: {target}", file=sys.stderr)
+        return 2
+
+    if state_dir is None:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not xdg or not os.path.isdir(xdg):
+            msg = "XDG_RUNTIME_DIR is unavailable; refusing Xorg restart without .bash_profile supervisor"
+            print(f"gpulayout: {msg}", file=sys.stderr)
+            return 1
+
+    available = installed_xorg_layouts(xorg_conf_dir)
+    if target not in available:
+        msg = (
+            f"ServerLayout '{target}' is not installed in {xorg_conf_dir}; "
+            "run GUI=1 bash restore.sh first"
+        )
+        print(f"gpulayout: {msg}", file=sys.stderr)
+        if not dry_run:
+            notify("GPU layout unavailable", msg, urgency="critical", which=which, runner=runner)
+        return 1
+
+    def _do_switch() -> int:
+        current = detect_current_layout(runner=runner)
+        if current == target and not force:
+            msg = f"Already using {target} layout"
+            print(f"gpulayout: {msg}", file=sys.stderr)
+            if not dry_run:
+                notify("GPU layout", msg, which=which, runner=runner)
+            return 0
+
+        verified = False
+        if target == "nvidia":
+            health = displayctl.check_nvidia_gpu_health(
+                pci_root=pci_root,
+                nvidia_module_dir=nvidia_module_dir,
+                runner=runner,
+            )
+            if not health.healthy:
+                msg = f"NVIDIA GPU faulted ({health.reason}); reboot required"
+                print(f"gpulayout: {msg}", file=sys.stderr)
+                if not dry_run:
+                    notify(
+                        "GPU layout blocked",
+                        msg,
+                        urgency="critical",
+                        which=which,
+                        runner=runner,
+                    )
+                return 2
+
+            if has_live_external_display(drm_root=drm_root, runner=runner):
+                verified = True
+            elif not force:
+                msg = "No external display connected; staying on intel layout (pass --force to override)"
+                print(f"gpulayout: {msg}", file=sys.stderr)
+                if not dry_run:
+                    notify("GPU layout", msg, which=which, runner=runner)
+                return 1
+
+        if dry_run:
+            print(f"would switch Xorg layout: {current} -> {target}")
+            return 0
+
+        _write_next_layout(
+            target,
+            state_dir=state_dir,
+            now=now,
+            force=force,
+            verified=verified,
+        )
+        marker = restart_marker_path(state_dir)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(target + "\n", encoding="utf-8")
+
+        notify(
+            "GPU layout",
+            f"Switching Xorg to {target} layout...",
+            which=which,
+            runner=runner,
+        )
+
+        qtile_bin = which("qtile") or "qtile"
+        shutdown_err: str | None = None
+        try:
+            res = runner(
+                [qtile_bin, "cmd-obj", "-o", "cmd", "-f", "shutdown"],
+                timeout=5.0,
+                check=False,
+            )
+            if res.returncode != 0:
+                shutdown_err = f"({res.returncode}): {(res.stderr or '').strip()}"
+        except Exception as exc:  # noqa: BLE001
+            shutdown_err = str(exc)
+
+        if shutdown_err is not None:
+            try:
+                marker.unlink(missing_ok=True)
+                next_layout_path(state_dir).unlink(missing_ok=True)
+            except OSError:
+                pass
+            msg = f"Failed to stop Qtile for Xorg restart {shutdown_err}"
+            print(f"gpulayout: {msg}", file=sys.stderr)
+            notify("GPU layout error", msg, urgency="critical", which=which, runner=runner)
+            return 1
+        return 0
+
+    return displayctl._with_lock(_do_switch)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Xorg Intel/NVIDIA ServerLayout manager.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("current", help="Print active Xorg ServerLayout (intel/nvidia/unknown).")
+    sub.add_parser("select-start", help="Pick ServerLayout for .xserverrc startup.")
+    toggle_p = sub.add_parser("toggle", help="Toggle between intel and nvidia ServerLayout.")
+    toggle_p.add_argument("--force", action="store_true", default=False)
+    toggle_p.add_argument("--dry-run", action="store_true", default=False)
+    switch_p = sub.add_parser("switch", help="Switch Xorg ServerLayout to intel or nvidia.")
+    switch_p.add_argument("target", choices=VALID_LAYOUTS)
+    switch_p.add_argument("--force", action="store_true", default=False)
+    switch_p.add_argument("--dry-run", action="store_true", default=False)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "current":
+        print(detect_current_layout())
+        return 0
+    if args.command == "select-start":
+        print(select_start_layout())
+        return 0
+    if args.command == "toggle":
+        current = detect_current_layout()
+        target = "intel" if current == "nvidia" else "nvidia"
+        return request_switch(target, force=args.force, dry_run=args.dry_run)
+    if args.command == "switch":
+        return request_switch(args.target, force=args.force, dry_run=args.dry_run)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -308,6 +308,8 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/bluetooth-indicator.service"
     install -Dm644 "$DIR/systemd/network-indicator.service" \
         "$HOME/.config/systemd/user/network-indicator.service"
+    install -Dm644 "$DIR/systemd/gpu-indicator.service" \
+        "$HOME/.config/systemd/user/gpu-indicator.service"
     install -Dm644 "$DIR/systemd/battery-indicator.service" \
         "$HOME/.config/systemd/user/battery-indicator.service"
     install -Dm644 "$DIR/systemd/fcitx5-indicator.service" \
