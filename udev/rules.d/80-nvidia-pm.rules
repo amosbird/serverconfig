@@ -2,11 +2,14 @@
 # device add / driver bind so fine-grained RTD3 can suspend the idle Turing dGPU
 # to D3cold without TLP rewriting power/control on AC/battery transitions (see
 # RUNTIME_PM_DENYLIST in tlp/tlp.conf).
+# Grant wheel group write access to the GPU's power/control so displayctl can
+# hold the GPU in D0 (on) while an external display is physically attached but
+# disabled (laptop mode), avoiding 12s D3cold<->PME thrashing and Turing Xid 79.
 ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:01.0", ATTR{class}=="0x060400", TEST=="power/control", ATTR{power/control}="auto"
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto"
-ACTION=="bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
-ACTION=="bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto", RUN+="/usr/bin/chgrp wheel /sys$devpath/power/control", RUN+="/usr/bin/chmod 0664 /sys$devpath/power/control"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto", RUN+="/usr/bin/chgrp wheel /sys$devpath/power/control", RUN+="/usr/bin/chmod 0664 /sys$devpath/power/control"
+ACTION=="bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto", RUN+="/usr/bin/chgrp wheel /sys$devpath/power/control", RUN+="/usr/bin/chmod 0664 /sys$devpath/power/control"
+ACTION=="bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto", RUN+="/usr/bin/chgrp wheel /sys$devpath/power/control", RUN+="/usr/bin/chmod 0664 /sys$devpath/power/control"
 ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="on"
 ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="on"
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", TEST=="power/control", ATTR{power/control}="auto"

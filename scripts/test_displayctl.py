@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).parents[1]
 DISPLAYCTL = ROOT / "scripts/displayctl"
@@ -65,6 +66,52 @@ HDMI-1-0 disconnected 1920x1080+3840+0 (normal left inverted right x axis y axis
 DP-1-0 disconnected (normal left inverted right x axis y axis)
 """
 
+XRANDR_NVIDIA_DP_NO_MM_QUERY = """\
+Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384
+eDP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 344mm x 194mm
+   3840x2160     60.00*+  59.98
+DP-1-0 connected (normal left inverted right x axis y axis)
+   3840x2160     60.00 +  59.94    50.00
+   1920x1080     60.00
+DP-1-1 disconnected (normal left inverted right x axis y axis)
+HDMI-1-0 disconnected (normal left inverted right x axis y axis)
+"""
+
+SAMPLE_EDID_256 = (
+    "\t\t00ffffffffffff00410c49091a050000\n"
+    "\t\t241f0104c53c22783a67a5a5554da227\n"
+    "\t\t0e5054bfef00d1c0b300950081808140\n"
+    "\t\t81c0010101014dd000a0f0703e803020\n"
+    "\t\t350055502100001a000000fd00174b1e\n"
+    "\t\t8c3c000a202020202020000000fc0050\n"
+    "\t\t484c2032373842310a202020000000ff\n"
+    "\t\t00554b38323133363030313330360134\n"
+)
+
+XRANDR_NVIDIA_DP_WITH_EDID_PROPS = (
+    "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+    "eDP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 344mm x 194mm\n"
+    "\tEDID: \n"
+    + SAMPLE_EDID_256
+    + "\tnon-desktop: 0 \n"
+    "   3840x2160     60.00*+  59.98\n"
+    "DP-1-0 connected (normal left inverted right x axis y axis)\n"
+    "\tEDID: \n"
+    + SAMPLE_EDID_256
+    + "\tPRIME Synchronization: 1 \n"
+    "\t\tsupported: 0, 1\n"
+    "\tCTM: \t1.000000 0.000000 0.000000\n"
+    "\t\t0.000000 1.000000 0.000000\n"
+    "\tnon-desktop: 0 \n"
+    "\t\tsupported: 0, 1\n"
+    "   3840x2160     60.00 +  59.94    50.00\n"
+    "   1920x1080     60.00\n"
+    "DP-1-1 disconnected (normal left inverted right x axis y axis)\n"
+    "\tnon-desktop: 0 \n"
+    "HDMI-1-0 disconnected (normal left inverted right x axis y axis)\n"
+    "\tnon-desktop: 0 \n"
+)
+
 
 def _make_drm_tree(base: pathlib.Path, connectors: dict[str, str]) -> pathlib.Path:
     for name, status in connectors.items():
@@ -74,7 +121,53 @@ def _make_drm_tree(base: pathlib.Path, connectors: dict[str, str]) -> pathlib.Pa
     return base
 
 
+def _make_pci_tree(
+    base: pathlib.Path,
+    *,
+    nvidia_control: str = "auto",
+    nvidia_status: str = "active",
+) -> pathlib.Path:
+    intel = base / "0000:00:02.0"
+    (intel / "power").mkdir(parents=True, exist_ok=True)
+    (intel / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (intel / "class").write_text("0x030000\n", encoding="utf-8")
+    (intel / "power" / "control").write_text("auto\n", encoding="utf-8")
+
+    nv_gpu = base / "0000:01:00.0"
+    (nv_gpu / "power").mkdir(parents=True, exist_ok=True)
+    (nv_gpu / "vendor").write_text("0x10de\n", encoding="utf-8")
+    (nv_gpu / "class").write_text("0x030000\n", encoding="utf-8")
+    (nv_gpu / "power" / "control").write_text(nvidia_control + "\n", encoding="utf-8")
+    (nv_gpu / "power" / "runtime_status").write_text(nvidia_status + "\n", encoding="utf-8")
+
+    nv_audio = base / "0000:01:00.1"
+    (nv_audio / "power").mkdir(parents=True, exist_ok=True)
+    (nv_audio / "vendor").write_text("0x10de\n", encoding="utf-8")
+    (nv_audio / "class").write_text("0x040300\n", encoding="utf-8")
+    (nv_audio / "power" / "control").write_text("auto\n", encoding="utf-8")
+    return base
+
+
 class DisplayCtlTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._pci_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._pci_tmp.cleanup)
+        self.empty_pci_root = pathlib.Path(self._pci_tmp.name)
+
+        real_find = module.find_nvidia_gpu_pci_devices
+        live_pci = pathlib.Path("/sys/bus/pci/devices")
+
+        def guarded_find(pci_root: pathlib.Path = live_pci):
+            if pci_root == live_pci:
+                raise AssertionError(
+                    "offline test attempted to touch live /sys/bus/pci/devices; pass pci_root="
+                )
+            return real_find(pci_root)
+
+        patcher = mock.patch.object(module, "find_nvidia_gpu_pci_devices", side_effect=guarded_find)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_provider_binding_detects_unbound_reverse_prime(self):
         unbound = module.parse_providers(PROVIDERS_REVERSE_PRIME_UNBOUND)
         self.assertEqual(
@@ -212,6 +305,7 @@ class DisplayCtlTest(unittest.TestCase):
                 "auto",
                 skip_hooks=True,
                 drm_root=drm_1ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -229,6 +323,7 @@ class DisplayCtlTest(unittest.TestCase):
                 "external",
                 skip_hooks=True,
                 drm_root=drm_1ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -247,6 +342,7 @@ class DisplayCtlTest(unittest.TestCase):
                 "auto",
                 skip_hooks=True,
                 drm_root=drm_1ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -259,6 +355,7 @@ class DisplayCtlTest(unittest.TestCase):
                 "auto",
                 skip_hooks=True,
                 drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -272,6 +369,7 @@ class DisplayCtlTest(unittest.TestCase):
                 "auto",
                 skip_hooks=True,
                 drm_root=drm_1ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -337,6 +435,7 @@ class DisplayCtlTest(unittest.TestCase):
             plan, changed = module.execute_action(
                 "laptop",
                 drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -384,6 +483,7 @@ class DisplayCtlTest(unittest.TestCase):
                 force_hooks=False,
                 probe=False,
                 drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=fake_runner,
             )
@@ -410,6 +510,7 @@ class DisplayCtlTest(unittest.TestCase):
                 force_hooks=True,
                 probe=True,
                 drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
                 state_path=state_path,
                 runner=resume_runner,
             )
@@ -482,8 +583,12 @@ class DisplayCtlTest(unittest.TestCase):
             line for line in prime_conf.splitlines() if not line.lstrip().startswith("#")
         )
         self.assertNotIn("ConnectedMonitor", active_lines)
+        self.assertIn('Identifier "intel"', active_lines)
+        self.assertIn('Identifier "nvidia"', active_lines)
         self.assertIn('Screen 0 "intel"', active_lines)
         self.assertIn('Inactive "nvidia"', active_lines)
+        self.assertIn('Screen 0 "nvidia"', active_lines)
+        self.assertIn('Inactive "intel"', active_lines)
         self.assertIn('Option "AllowNVIDIAGPUScreens"', active_lines)
         self.assertIn('Option "HardDPMS" "true"', active_lines)
 
@@ -502,6 +607,8 @@ class DisplayCtlTest(unittest.TestCase):
         self.assertIn('ATTR{power/control}="auto"', pm_rules)
         self.assertIn('ACTION=="unbind"', pm_rules)
         self.assertIn('ATTR{power/control}="on"', pm_rules)
+        self.assertIn("chgrp wheel /sys$devpath/power/control", pm_rules)
+        self.assertIn("chmod 0664 /sys$devpath/power/control", pm_rules)
 
         tlp_conf = (ROOT / "tlp/tlp.conf").read_text(encoding="utf-8")
         tlp_active = "\n".join(
@@ -533,10 +640,954 @@ class DisplayCtlTest(unittest.TestCase):
             ("scripts/Xsetup", "displayctl init"),
             ("scripts/movehome", "displayctl laptop"),
             ("scripts/moveend", "displayctl external"),
-            ("scripts/moveinsert", "displayctl extend"),
+            ("scripts/moveinsert", "displayctl duplicate"),
         ]:
             body = (ROOT / script_name).read_text(encoding="utf-8")
             self.assertIn(subcmd, body)
+
+    def test_nvidia_ddx_external_with_edid_works_even_when_drm_sysfs_reports_disconnected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm_0ext",
+                {
+                    "card1-eDP-1": "connected",
+                    "card0-DP-1": "disconnected",
+                    "card0-DP-2": "disconnected",
+                    "card0-HDMI-A-1": "disconnected",
+                },
+            )
+            commands: list[list[str]] = []
+            current_providers = [PROVIDERS_ALREADY_BOUND]
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, current_providers[0], "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "external",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "external")
+            self.assertEqual(plan.ghosts, ())
+            self.assertEqual([t.name for t in plan.enabled], ["DP-1-0"])
+            self.assertEqual(plan.enabled[0].mode.name, "3840x2160")
+            self.assertEqual(plan.disabled, ("eDP-1",))
+            self.assertIn(["xrandr", "--current", "--props"], commands)
+            # Cached props already have EDID and modes; no redundant hardware probe needed.
+            self.assertNotIn(["xrandr", "--query"], commands)
+
+    def test_auto_hotplug_binds_provider_when_nvidia_drm_sysfs_is_disconnected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm_0ext",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            commands: list[list[str]] = []
+            current_providers = [PROVIDERS_REVERSE_PRIME_UNBOUND]
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, current_providers[0], "")
+                if "--setprovideroutputsource" in argv:
+                    current_providers[0] = PROVIDERS_ALREADY_BOUND
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv in (["xrandr", "--current", "--query"], ["xrandr", "--query"]):
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "extend")
+            self.assertIn(
+                ["xrandr", "--current", "--setprovideroutputsource", "NVIDIA-G0", "modesetting"],
+                commands,
+            )
+            # Newly bound provider triggers a hardware probe even with drm_ext_count == 0.
+            self.assertIn(["xrandr", "--query"], commands)
+
+    def test_edid_external_kept_while_synthetic_ghost_filtered_simultaneously(self):
+        props_mixed = (
+            XRANDR_NVIDIA_DP_WITH_EDID_PROPS
+            + "DP-0 connected 1024x768+0+0 (normal) 0mm x 0mm\n"
+            "\tnon-desktop: 0 \n"
+            "   1024x768      60.00*+\n"
+        )
+        outputs = module.parse_xrandr_query(props_mixed)
+        by_name = {o.name: o for o in outputs}
+        self.assertTrue(by_name["DP-1-0"].has_edid)
+        self.assertFalse(by_name["DP-0"].has_edid)
+
+        plan = module.build_layout_plan("external", outputs, (True, 0))
+        self.assertEqual(plan.effective_mode, "external")
+        self.assertEqual([t.name for t in plan.enabled], ["DP-1-0"])
+        self.assertEqual(plan.ghosts, ("DP-0",))
+        self.assertEqual(plan.disabled, ("DP-0", "eDP-1"))
+
+    def test_non_desktop_vr_headset_is_ignored_and_not_turned_off(self):
+        props_vr = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "\tnon-desktop: 0 \n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-0 connected (normal)\n"
+            "\tEDID: \n"
+            + SAMPLE_EDID_256
+            + "\tnon-desktop: 1 \n"
+            "   2880x1600     90.00 +\n"
+        )
+        outputs = module.parse_xrandr_query(props_vr)
+        by_name = {o.name: o for o in outputs}
+        self.assertTrue(by_name["DP-1-0"].non_desktop)
+
+        plan = module.build_layout_plan("external", outputs, (True, 0))
+        self.assertEqual(plan.effective_mode, "laptop")
+        self.assertEqual([t.name for t in plan.enabled], ["eDP-1"])
+        self.assertEqual(plan.disabled, ())
+        self.assertEqual(plan.ghosts, ())
+
+    def test_manual_external_probes_hardware_when_cache_has_no_externals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm_0ext",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            cached_only_laptop = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+                "DP-1-0 disconnected (normal)\n"
+            )
+            commands: list[list[str]] = []
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, cached_only_laptop, "")
+                if argv == ["xrandr", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "external",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "external")
+            self.assertIn(["xrandr", "--query"], commands)
+
+    def test_resume_probes_when_external_was_active_and_recovers_after_unplug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm_0ext",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            stale_connected_cache = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00 +\n"
+                "DP-1-0 connected primary 3840x2160+0+0 (normal) 600mm x 340mm\n"
+                "   3840x2160     60.00*+\n"
+            )
+            after_probe_unplugged = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00 +\n"
+                "DP-1-0 disconnected primary 3840x2160+0+0 (normal) 0mm x 0mm\n"
+            )
+            commands: list[list[str]] = []
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, stale_connected_cache, "")
+                if argv == ["xrandr", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, after_probe_unplugged, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                probe=True,
+                drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "laptop")
+            self.assertEqual(plan.disabled, ("DP-1-0",))
+            self.assertIn(["xrandr", "--query"], commands)
+
+    def test_failed_two_step_fallback_restores_previous_active_screen(self):
+        outputs = module.parse_xrandr_query(XRANDR_NVIDIA_DP_WITH_EDID_PROPS)
+        plan = module.build_layout_plan("external", outputs, (True, 0))
+        calls: list[list[str]] = []
+
+        def failing_runner(argv, *, timeout=10.0, check=True):
+            argv = list(argv)
+            calls.append(argv)
+            # Initial transaction and retry fail; only_off and recovery succeed.
+            if "--output" in argv and "DP-1-0" in argv and "--mode" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "Configure crtc 1 failed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with self.assertRaises(RuntimeError):
+            module.apply_layout_plan(plan, outputs, runner=failing_runner)
+
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[1], ["xrandr", "--output", "eDP-1", "--off"])
+        # Recovery re-enables eDP-1 so the user is never left with all displays off.
+        self.assertEqual(
+            calls[3],
+            [
+                "xrandr",
+                "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+    def test_watch_scheduler_preserves_higher_priority_reason_and_hooks(self):
+        sched = module.WatchScheduler()
+        # Resume scheduled at t=10 with 2.0s delay -> deadline 12.0.
+        sched.schedule("reconcile", "resume", 2.0, 10.0, force_hooks=True, probe=True)
+        # Spurious RandR event at t=10.2 must NOT downgrade resume to randr or clear hooks/probe.
+        sched.schedule("reconcile", "randr", 0.6, 10.2, force_hooks=False, probe=False)
+        self.assertIsNone(sched.pop_due(11.9))
+        task = sched.pop_due(12.0)
+        self.assertIsNotNone(task)
+        self.assertEqual(task.kind, "reconcile")
+        self.assertEqual(task.reason, "resume")
+        self.assertTrue(task.force_hooks)
+        self.assertTrue(task.probe)
+
+        # VT-active redshift followed by RandR upgrades to reconcile while keeping force_hooks.
+        sched.schedule("redshift", "vt-active", 0.5, 20.0, force_hooks=True, probe=False)
+        sched.schedule("reconcile", "randr", 0.6, 20.1, force_hooks=False, probe=False)
+        task2 = sched.pop_due(20.75)
+        self.assertIsNotNone(task2)
+        self.assertEqual(task2.kind, "reconcile")
+        self.assertEqual(task2.reason, "randr")
+        self.assertTrue(task2.force_hooks)
+        self.assertFalse(task2.probe)
+
+        # Reconcile followed by VT-active keeps reconcile and enables force_hooks.
+        sched.schedule("reconcile", "randr", 0.6, 30.0, force_hooks=False, probe=False)
+        sched.schedule("redshift", "vt-active", 0.5, 30.1, force_hooks=True, probe=False)
+        task3 = sched.pop_due(30.65)
+        self.assertIsNotNone(task3)
+        self.assertEqual(task3.kind, "reconcile")
+        self.assertEqual(task3.reason, "randr")
+        self.assertTrue(task3.force_hooks)
+
+        # Continuous event stream cannot indefinitely postpone execution past max_defer_sec.
+        bounded = module.WatchScheduler(max_defer_sec=2.0)
+        bounded.schedule("reconcile", "resume", 1.0, 100.0, force_hooks=True, probe=True)
+        for step in range(1, 10):
+            bounded.schedule(
+                "reconcile", "randr", 0.6, 100.0 + step * 0.3, force_hooks=False, probe=False
+            )
+        self.assertIsNone(bounded.pop_due(101.9))
+        due = bounded.pop_due(102.0)
+        self.assertIsNotNone(due)
+        self.assertEqual(due.reason, "resume")
+        self.assertTrue(due.force_hooks)
+        self.assertTrue(due.probe)
+
+    def test_edid_validation_rejects_malformed_zero_and_bad_checksum(self):
+        valid_hex = SAMPLE_EDID_256.replace("\t", "").replace("\n", "")
+        self.assertTrue(module._is_valid_edid_hex([valid_hex]))
+        # Flip last byte to break base-block checksum.
+        bad_checksum = valid_hex[:-2] + "35"
+        self.assertFalse(module._is_valid_edid_hex([bad_checksum]))
+        # Wrong 8-byte header even with valid checksum.
+        bad_header = "11" + valid_hex[2:-2] + "23"
+        self.assertFalse(module._is_valid_edid_hex([bad_header]))
+        # All zeros and truncated data must be rejected.
+        self.assertFalse(module._is_valid_edid_hex(["00" * 128]))
+        self.assertFalse(module._is_valid_edid_hex([valid_hex[:128]]))
+
+    def test_fallback_recovers_on_retry_timeout_and_reports_recovery_failure(self):
+        outputs = module.parse_xrandr_query(XRANDR_NVIDIA_DP_WITH_EDID_PROPS)
+        plan = module.build_layout_plan("external", outputs, (True, 0))
+        calls: list[list[str]] = []
+
+        def timeout_runner(argv, *, timeout=10.0, check=True):
+            argv = list(argv)
+            calls.append(argv)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "Configure crtc failed")
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if len(calls) == 3:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return subprocess.CompletedProcess(argv, 1, "", "recovery failed stderr")
+
+        with self.assertRaises(module.LayoutApplyError) as ctx:
+            module.apply_layout_plan(plan, outputs, runner=timeout_runner)
+
+        self.assertTrue(ctx.exception.mutated)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[1], ["xrandr", "--output", "eDP-1", "--off"])
+        self.assertIn("eDP-1", calls[3])
+        self.assertIn("recovery failed", str(ctx.exception))
+
+    def test_resume_does_not_probe_dgpu_for_inactive_ghost_only(self):
+        ghost_inactive = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-0 connected (normal) 0mm x 0mm\n"
+            "   1024x768      60.00 +\n"
+        )
+        outputs = module.parse_xrandr_query(ghost_inactive)
+        self.assertFalse(
+            module._needs_hardware_probe("auto", outputs, (True, 0), probe=True)
+        )
+
+    def test_non_desktop_headset_and_zero_enabled_never_produce_off_only_plan(self):
+        # RandR-only VR headset alongside an active unverified desktop monitor (1 DRM slot).
+        props_with_drm_slot = (
+            "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384\n"
+            "DP-1-0 connected (normal) 100mm x 60mm\n"
+            "\tEDID: \n"
+            + SAMPLE_EDID_256
+            + "\tnon-desktop: 1 \n"
+            "   2880x1600     90.00 +\n"
+            "DP-2 connected primary 1920x1080+0+0 (normal) 0mm x 0mm\n"
+            "\tnon-desktop: 0 \n"
+            "   1920x1080     60.00*+\n"
+        )
+        outputs = module.parse_xrandr_query(props_with_drm_slot)
+        plan = module.build_layout_plan("external", outputs, (True, 1))
+        self.assertEqual([t.name for t in plan.enabled], ["DP-2"])
+        self.assertEqual(plan.disabled, ())
+
+        # Even if DRM reports 0 and no internal panel exists, never emit an off-only plan.
+        plan_zero = module.build_layout_plan("external", outputs, (True, 0))
+        self.assertEqual(plan_zero.enabled, ())
+        self.assertEqual(plan_zero.disabled, ())
+
+    def test_ensure_providers_binds_hidden_reverse_prime_on_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm_0ext",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            before_bind = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+            )
+            commands: list[list[str]] = []
+            bound_state = [False]
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    out = PROVIDERS_ALREADY_BOUND if bound_state[0] else PROVIDERS_REVERSE_PRIME_UNBOUND
+                    return subprocess.CompletedProcess(argv, 0, out, "")
+                if "--setprovideroutputsource" in argv:
+                    bound_state[0] = True
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    out = XRANDR_NVIDIA_DP_NO_MM_QUERY if bound_state[0] else before_bind
+                    return subprocess.CompletedProcess(argv, 0, out, "")
+                if argv == ["xrandr", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                ensure_providers=True,
+                drm_root=drm_0ext,
+                pci_root=self.empty_pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "extend")
+            self.assertIn(
+                ["xrandr", "--current", "--setprovideroutputsource", "NVIDIA-G0", "modesetting"],
+                commands,
+            )
+            self.assertIn(["xrandr", "--query"], commands)
+
+    def test_nvidia_journal_health_parser_detects_xid79_and_driver_reload_reset(self):
+        ok_log = "Dec 14 10:21:02 host kernel: NVRM: loading NVIDIA UNIX x86_64 Kernel Module 580.196.07\n"
+        self.assertTrue(module.parse_nvidia_journal_health(ok_log).healthy)
+
+        xid79_log = (
+            ok_log
+            + "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, pid=1042, "
+            "name=nvidia-modeset/, GPU has fallen off the bus.\n"
+            + "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 154, "
+            "GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)\n"
+        )
+        faulted = module.parse_nvidia_journal_health(xid79_log)
+        self.assertFalse(faulted.healthy)
+        self.assertIn("Xid 79", faulted.reason)
+
+        modeset_hang_log = (
+            ok_log
+            + "Dec 14 10:16:04 host kernel: nvidia-modeset: ERROR: GPU:0: "
+            "Error while waiting for GPU progress: 0x0000c57d:0 2:0:4048:4040\n"
+        )
+        self.assertFalse(module.parse_nvidia_journal_health(modeset_hang_log).healthy)
+
+        # A subsequent NVRM module load clears prior fault state.
+        reloaded_log = xid79_log + ok_log
+        self.assertTrue(module.parse_nvidia_journal_health(reloaded_log).healthy)
+
+    def test_gpu_fault_circuit_breaker_blocks_nvidia_modeset_and_rescues_internal_panel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            pci_root = _make_pci_tree(root / "pci", nvidia_control="auto")
+            xid79_stdout = (
+                "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, "
+                "GPU has fallen off the bus.\n"
+            )
+            commands: list[list[str]] = []
+
+            def fault_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, xid79_stdout, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # Manual 'external' raises GpuFaultError and never runs props, hardware probe, or modeset.
+            with self.assertRaises(module.GpuFaultError):
+                module.execute_action(
+                    "external",
+                    skip_hooks=True,
+                    drm_root=drm_0ext,
+                    pci_root=pci_root,
+                    state_path=state_path,
+                    runner=fault_runner,
+                )
+            self.assertNotIn(["xrandr", "--query"], commands)
+            self.assertNotIn(["xrandr", "--current", "--props"], commands)
+            self.assertFalse(any("--setprovideroutputsource" in c for c in commands))
+            self.assertFalse(any("--output" in c and "DP-1-0" in c for c in commands))
+
+            # If user was on external-only (eDP-1 off) when GPU faulted, 'laptop' rescues eDP-1
+            # using --current (no XRRGetScreenResources probe) and never touches DP-1-0.
+            external_only_cache = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00 +\n"
+                "DP-1-0 connected primary 3840x2160+0+0 (normal) 597mm x 336mm\n"
+                "   3840x2160     60.00*+\n"
+            )
+            rescue_cmds: list[list[str]] = []
+
+            def rescue_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                rescue_cmds.append(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, xid79_stdout, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, external_only_cache, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan, changed = module.execute_action(
+                "laptop",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=rescue_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "laptop")
+            self.assertEqual(plan.disabled, ())
+            self.assertIn(
+                [
+                    "xrandr",
+                    "--current",
+                    "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                    "--pos", "0x0", "--rotate", "normal",
+                ],
+                rescue_cmds,
+            )
+            self.assertNotIn(["xrandr", "--current", "--props"], rescue_cmds)
+            self.assertFalse(any("--output" in c and "DP-1-0" in c for c in rescue_cmds))
+            # Never touch power/control on a faulted GPU.
+            self.assertEqual(
+                (pci_root / "0000:01:00.0" / "power" / "control").read_text(encoding="utf-8").strip(),
+                "auto",
+            )
+
+            # status --probe also refuses hardware probe and --props when GPU is faulted.
+            status_cmds: list[list[str]] = []
+
+            def status_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                status_cmds.append(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, xid79_stdout, "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, external_only_cache, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            rc = module.cmd_status(
+                probe=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=status_runner,
+            )
+            self.assertEqual(rc, 0)
+            self.assertNotIn(["xrandr", "--query"], status_cmds)
+            self.assertNotIn(["xrandr", "--listproviders"], status_cmds)
+            self.assertNotIn(["xrandr", "--current", "--props"], status_cmds)
+
+    def test_rtd3_hold_prevents_pme_thrashing_when_external_connected_but_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            pci_root = _make_pci_tree(root / "pci", nvidia_control="auto")
+            ctrl_file = pci_root / "0000:01:00.0" / "power" / "control"
+            audio_ctrl = pci_root / "0000:01:00.1" / "power" / "control"
+            observed_ctrl_at_xrandr: list[str] = []
+
+            extended_active = (
+                "Screen 0: minimum 320 x 200, current 3840 x 4320, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+2160 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+                "DP-1-0 connected 3840x2160+0+0 (normal) 597mm x 336mm\n"
+                "   3840x2160     60.00*+\n"
+            )
+            unplugged_laptop = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+                "DP-1-0 disconnected (normal)\n"
+            )
+            current_query = [extended_active]
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, current_query[0], "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[0] == "xrandr" and "--output" in argv:
+                    observed_ctrl_at_xrandr.append(ctrl_file.read_text(encoding="utf-8").strip())
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # 1. Switching to 'laptop' while DP-1-0 stays connected pins GPU power/control='on'
+            #    BEFORE turning DP-1-0 off to prevent D3cold<->PME thrashing.
+            plan, changed = module.execute_action(
+                "laptop",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(plan.effective_mode, "laptop")
+            self.assertEqual(observed_ctrl_at_xrandr, ["on"])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+            self.assertEqual(audio_ctrl.read_text(encoding="utf-8").strip(), "auto")
+
+            # 2. Switching back to 'external' releases power/control='auto' (CRTC keeps GPU in D0).
+            current_query[0] = XRANDR_NVIDIA_DP_NO_MM_QUERY
+            def ext_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                return fake_runner(argv, timeout=timeout, check=check)
+
+            plan, changed = module.execute_action(
+                "external",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=ext_runner,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+
+            # 3. Pin 'on' again, then unplug DP-1-0 -> auto-reconcile releases back to 'auto'.
+            ctrl_file.write_text("on\n", encoding="utf-8")
+            current_query[0] = unplugged_laptop
+            plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertFalse(changed)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+
+    def test_rtd3_hold_rolls_back_to_auto_when_modeset_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            pci_root = _make_pci_tree(root / "pci", nvidia_control="auto")
+            ctrl_file = pci_root / "0000:01:00.0" / "power" / "control"
+            extended_active = (
+                "Screen 0: minimum 320 x 200, current 3840 x 4320, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+2160 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+                "DP-1-0 connected 3840x2160+0+0 (normal) 597mm x 336mm\n"
+                "   3840x2160     60.00*+\n"
+            )
+
+            def failing_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, extended_active, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[0] == "xrandr" and "--output" in argv:
+                    return subprocess.CompletedProcess(argv, 1, "", "Configure crtc failed")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with self.assertRaises(module.LayoutApplyError):
+                module.execute_action(
+                    "laptop",
+                    skip_hooks=True,
+                    drm_root=drm_0ext,
+                    pci_root=pci_root,
+                    state_path=state_path,
+                    runner=failing_runner,
+                )
+            # Failed transition must release the RTD3 hold back to auto.
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+
+    def test_gpu_health_unknown_and_vanished_pci_with_loaded_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            pci_root = _make_pci_tree(root / "pci")
+            fake_mod = root / "sys_module_nvidia"
+            fake_mod.mkdir()
+
+            # Unreadable journal reports unknown, not ok.
+            unreadable = module.check_nvidia_gpu_health(
+                pci_root=pci_root,
+                nvidia_module_dir=fake_mod,
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 1, "", "No journal files were opened due to insufficient permissions."
+                ),
+                which=lambda name: "/usr/bin/journalctl" if name == "journalctl" else None,
+            )
+            self.assertEqual(unreadable.status, "unknown")
+            self.assertTrue(unreadable.healthy)
+
+            # Even if PCI device vanished from sysfs, loaded nvidia module still checks journalctl.
+            xid79 = "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n"
+            vanished = module.check_nvidia_gpu_health(
+                pci_root=self.empty_pci_root,
+                nvidia_module_dir=fake_mod,
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, xid79, ""),
+                which=lambda name: "/usr/bin/journalctl" if name == "journalctl" else None,
+            )
+            self.assertEqual(vanished.status, "faulted")
+            self.assertFalse(vanished.healthy)
+
+    def test_gpu_health_rechecks_after_hardware_probe_before_modeset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            pci_root = _make_pci_tree(root / "pci")
+            cached_only_laptop = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00*+\n"
+                "DP-1-0 disconnected (normal)\n"
+            )
+            probed = [False]
+            commands: list[list[str]] = []
+
+            def probe_fault_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv[0] == "journalctl":
+                    if probed[0]:
+                        return subprocess.CompletedProcess(
+                            argv,
+                            0,
+                            "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n",
+                            "",
+                        )
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_ALREADY_BOUND, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, cached_only_laptop, "")
+                if argv == ["xrandr", "--query"]:
+                    probed[0] = True
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with self.assertRaises(module.GpuFaultError):
+                module.execute_action(
+                    "external",
+                    skip_hooks=True,
+                    drm_root=drm_0ext,
+                    pci_root=pci_root,
+                    state_path=state_path,
+                    runner=probe_fault_runner,
+                )
+            self.assertIn(["xrandr", "--query"], commands)
+            # Xid 79 during probe was caught before --props and before modeset.
+            self.assertNotIn(["xrandr", "--current", "--props"], commands)
+            self.assertFalse(any("--output" in c and "DP-1-0" in c for c in commands))
+
+            # Even if a probe faults the GPU and returns only eDP-1 (internal-only plan),
+            # the post-probe health refresh still catches it and uses --current for eDP-1.
+            e_off = (
+                "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+                "eDP-1 connected (normal) 344mm x 194mm\n"
+                "   3840x2160     60.00 +\n"
+            )
+            probed2 = [False]
+            cmds2: list[list[str]] = []
+
+            def probe_internal_only_fault(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                cmds2.append(argv)
+                if argv[0] == "journalctl":
+                    if probed2[0]:
+                        return subprocess.CompletedProcess(
+                            argv,
+                            0,
+                            "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n",
+                            "",
+                        )
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, PROVIDERS_REVERSE_PRIME_UNBOUND, "")
+                if "--setprovideroutputsource" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, e_off, "")
+                if argv == ["xrandr", "--query"]:
+                    probed2[0] = True
+                    return subprocess.CompletedProcess(argv, 0, e_off, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            plan2, changed2 = module.execute_action(
+                "init",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=probe_internal_only_fault,
+            )
+            self.assertTrue(changed2)
+            self.assertEqual(plan2.effective_mode, "laptop")
+            self.assertIn(
+                [
+                    "xrandr",
+                    "--current",
+                    "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                    "--pos", "0x0", "--rotate", "normal",
+                ],
+                cmds2,
+            )
+
+    def test_duplicate_same_resolution_mirrors_at_origin_without_scaling(self):
+        outputs = module.parse_xrandr_query(XRANDR_NVIDIA_DP_WITH_EDID_PROPS)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 1))
+        self.assertEqual(plan.effective_mode, "duplicate")
+        self.assertEqual(len(plan.enabled), 2)
+        self.assertEqual(plan.enabled[0].name, "eDP-1")
+        self.assertEqual((plan.enabled[0].x, plan.enabled[0].y), (0, 0))
+        self.assertTrue(plan.enabled[0].primary)
+        self.assertIsNone(plan.enabled[0].scale_from)
+
+        self.assertEqual(plan.enabled[1].name, "DP-1-0")
+        self.assertEqual((plan.enabled[1].x, plan.enabled[1].y), (0, 0))
+        self.assertFalse(plan.enabled[1].primary)
+        self.assertIsNone(plan.enabled[1].scale_from)
+
+        self.assertEqual(
+            module.build_xrandr_args(plan),
+            [
+                "xrandr",
+                "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                "--pos", "0x0", "--rotate", "normal",
+                "--output", "DP-1-0", "--mode", "3840x2160",
+                "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+    def test_duplicate_mismatched_resolution_uses_scale_from_and_resets_scale_on_exit(self):
+        outputs = module.parse_xrandr_query(XRANDR_REVERSE_PRIME_HDMI_1080P)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 1))
+        self.assertEqual(plan.effective_mode, "duplicate")
+        by_name = {t.name: t for t in plan.enabled}
+        self.assertEqual((by_name["eDP-1"].x, by_name["eDP-1"].y), (0, 0))
+        self.assertIsNone(by_name["eDP-1"].scale_from)
+        self.assertEqual((by_name["HDMI-1-0"].x, by_name["HDMI-1-0"].y), (0, 0))
+        self.assertEqual(by_name["HDMI-1-0"].mode.name, "1920x1080")
+        self.assertEqual(by_name["HDMI-1-0"].scale_from, (3840, 2160))
+        self.assertEqual(
+            module.build_xrandr_args(plan),
+            [
+                "xrandr",
+                "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                "--pos", "0x0", "--rotate", "normal",
+                "--output", "HDMI-1-0", "--mode", "1920x1080",
+                "--scale-from", "3840x2160",
+                "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+        # Once scaled to 3840x2160+0+0, layout_matches_current sees duplicate as already applied.
+        mirrored_now = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "HDMI-1-0 connected 3840x2160+0+0 (normal) 527mm x 296mm\n"
+            "   1920x1080     60.00*+\n"
+        )
+        cur_outputs = module.parse_xrandr_query(mirrored_now)
+        self.assertTrue(module.layout_matches_current(plan, cur_outputs))
+
+        # Switching away from scaled duplicate to native 'external' resets CRTC scale to 1x1.
+        ext_plan = module.build_layout_plan("external", cur_outputs, (True, 1))
+        self.assertFalse(module.layout_matches_current(ext_plan, cur_outputs))
+        calls: list[list[str]] = []
+
+        def fake_runner(argv, *, timeout=10.0, check=True):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        changed = module.apply_layout_plan(ext_plan, cur_outputs, runner=fake_runner)
+        self.assertTrue(changed)
+        self.assertEqual(
+            calls[0],
+            [
+                "xrandr",
+                "--output", "eDP-1", "--off",
+                "--output", "HDMI-1-0", "--primary", "--mode", "1920x1080",
+                "--scale", "1x1",
+                "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+    def test_duplicate_falls_back_to_laptop_without_external_and_blocks_on_gpu_fault(self):
+        only_internal = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+        )
+        outputs = module.parse_xrandr_query(only_internal)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 0))
+        self.assertEqual(plan.effective_mode, "laptop")
+        self.assertEqual([t.name for t in plan.enabled], ["eDP-1"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            drm = _make_drm_tree(root / "drm", {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"})
+            pci = _make_pci_tree(root / "pci")
+            xid79 = "Dec 14 10:00:41 host kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n"
+
+            def fault_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, xid79, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with self.assertRaises(module.GpuFaultError):
+                module.execute_action(
+                    "duplicate",
+                    skip_hooks=True,
+                    drm_root=drm,
+                    pci_root=pci,
+                    state_path=root / "state.json",
+                    runner=fault_runner,
+                )
 
 
 if __name__ == "__main__":

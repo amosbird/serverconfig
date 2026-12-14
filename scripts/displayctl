@@ -48,8 +48,22 @@ MODE_LINE_RE = re.compile(r"^\s+(?P<name>\S+)\s+(?P<rates>.+)$")
 RATES_LINE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:\s*[*+]+)?(?:\s+|$))+$")
 RATE_PAIR_RE = re.compile(r"(\d+(?:\.\d+)?)(?:\s*([*+]+))?")
 MODE_DIM_RE = re.compile(r"^(?P<w>\d+)x(?P<h>\d+)(?P<interlaced>i)?")
+EDID_HEADER_RE = re.compile(r"^\tEDID:\s*(?P<rest>.*)$")
+NON_DESKTOP_RE = re.compile(r"^\tnon-desktop:\s*(?P<val>\d+)\s*$")
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
-VALID_MODES = ("laptop", "external", "extend")
+NVIDIA_PCI_VENDOR = "0x10de"
+NVIDIA_GPU_PCI_CLASSES = ("0x030000", "0x030200")
+NVIDIA_JOURNAL_GREP = (
+    r"NVRM: loading NVIDIA"
+    r"|GPU has fallen off the bus"
+    r"|GPU Reset Required"
+    r"|Xid \(PCI:[^)]+\): 79\b"
+    r"|nvidia-modeset: ERROR:.*Error while waiting for GPU progress"
+)
+XID_79_RE = re.compile(r"Xid\s+\(PCI:[^)]+\):\s*79\b|GPU has fallen off the bus")
+
+VALID_MODES = ("laptop", "external", "extend", "duplicate")
 WALLPAPER_PATH = Path.home() / "git/serverconfig/black_4k.jpg"
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -90,10 +104,18 @@ class Output:
     geometry: tuple[int, int, int, int] | None
     phys_mm: tuple[int, int] | None
     modes: tuple[Mode, ...]
+    has_edid: bool | None = None
+    non_desktop: bool = False
 
     @property
     def is_internal(self) -> bool:
         return bool(INTERNAL_RE.match(self.name))
+
+    @property
+    def has_physical_evidence(self) -> bool:
+        return self.has_edid is True or (
+            self.phys_mm is not None and self.phys_mm != (0, 0)
+        )
 
     @property
     def max_pixels(self) -> int:
@@ -109,6 +131,7 @@ class OutputTarget:
     x: int
     y: int
     primary: bool
+    scale_from: tuple[int, int] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -125,6 +148,20 @@ class SavedState:
     topology: tuple[str, ...]
     mode: str
     source: str
+
+
+@dataclasses.dataclass(frozen=True)
+class NvidiaHealth:
+    status: str  # "ok", "faulted", or "unknown"
+    reason: str | None = None
+
+    @property
+    def healthy(self) -> bool:
+        return self.status != "faulted"
+
+
+class GpuFaultError(RuntimeError):
+    """Raised when an NVIDIA dGPU fault (e.g. Xid 79) blocks safe NVIDIA modeset."""
 
 
 def runtime_dir() -> Path:
@@ -177,15 +214,32 @@ def planned_provider_bindings(providers: Sequence[Provider]) -> list[tuple[str, 
     return bindings
 
 
+def _is_valid_edid_hex(chunks: Sequence[str]) -> bool:
+    raw = "".join(chunks).strip().lower()
+    if len(raw) < 256 or len(raw) % 2 != 0:
+        return False
+    if not HEX_RE.match(raw):
+        return False
+    if not raw.startswith("00ffffffffffff00"):
+        return False
+    base_block = bytes.fromhex(raw[:256])
+    return sum(base_block) % 256 == 0
+
+
 def parse_xrandr_query(text: str) -> list[Output]:
     outputs: list[Output] = []
     current_header: dict | None = None
     current_modes: list[Mode] = []
+    saw_props = False
+    in_edid = False
+    edid_chunks: list[str] = []
+    non_desktop = False
 
     def flush() -> None:
-        nonlocal current_header, current_modes
+        nonlocal current_header, current_modes, saw_props, in_edid, edid_chunks, non_desktop
         if current_header is None:
             return
+        has_edid = _is_valid_edid_hex(edid_chunks) if saw_props else None
         outputs.append(
             Output(
                 name=current_header["name"],
@@ -195,13 +249,20 @@ def parse_xrandr_query(text: str) -> list[Output]:
                 geometry=current_header["geometry"],
                 phys_mm=current_header["phys_mm"],
                 modes=tuple(current_modes),
+                has_edid=has_edid,
+                non_desktop=non_desktop,
             )
         )
         current_header = None
         current_modes = []
+        saw_props = False
+        in_edid = False
+        edid_chunks = []
+        non_desktop = False
 
     for line in text.splitlines():
         if not line.strip() or line.startswith("Screen "):
+            in_edid = False
             continue
         if not line[0].isspace():
             flush()
@@ -234,6 +295,30 @@ def parse_xrandr_query(text: str) -> list[Output]:
 
         if current_header is None:
             continue
+
+        if line.startswith("\t"):
+            saw_props = True
+            if in_edid and line.startswith("\t\t"):
+                chunk = line.strip()
+                if chunk and HEX_RE.match(chunk):
+                    edid_chunks.append(chunk)
+                    continue
+                in_edid = False
+            edid_match = EDID_HEADER_RE.match(line)
+            if edid_match:
+                in_edid = True
+                edid_chunks = []
+                rest_hex = edid_match.group("rest").strip()
+                if rest_hex and HEX_RE.match(rest_hex):
+                    edid_chunks.append(rest_hex)
+                continue
+            in_edid = False
+            nd_match = NON_DESKTOP_RE.match(line)
+            if nd_match:
+                non_desktop = int(nd_match.group("val")) != 0
+            continue
+
+        in_edid = False
         if ORPHAN_MODE_RE.match(line):
             flush()
             continue
@@ -308,12 +393,22 @@ def classify_outputs(
     outputs: Sequence[Output],
     drm_external: tuple[bool, int],
 ) -> tuple[Output | None, list[Output], list[Output]]:
-    """Split outputs into (internal, real_externals, ghost_externals)."""
-    connected_internal = [o for o in outputs if o.connected and o.is_internal]
+    """Split outputs into (internal, real_externals, ghost_externals).
+
+    Outputs with positive hardware evidence from RandR (a valid EDID or non-zero
+    physical dimensions) are always treated as real displays even when DRM sysfs
+    reports 0 connected external connectors (for example, Xorg's proprietary
+    NVIDIA DDX updates RandR directly without refreshing nvidia-drm sysfs).
+    DRM sysfs counts are only used to filter unverified outputs lacking both
+    EDID and physical dimensions (such as synthetic ConnectedMonitor ghosts).
+    """
+    connected_internal = [
+        o for o in outputs if o.connected and o.is_internal and not o.non_desktop
+    ]
     internal = connected_internal[0] if connected_internal else None
 
     connected_externals = sorted(
-        (o for o in outputs if o.connected and not o.is_internal),
+        (o for o in outputs if o.connected and not o.is_internal and not o.non_desktop),
         key=lambda o: o.name,
     )
     drm_available, drm_ext_count = drm_external
@@ -321,26 +416,24 @@ def classify_outputs(
     if not drm_available:
         return (internal, connected_externals, [])
 
-    if drm_ext_count == 0:
-        return (internal, [], connected_externals)
+    verified = [o for o in connected_externals if o.has_physical_evidence]
+    unverified = [o for o in connected_externals if not o.has_physical_evidence]
 
-    if len(connected_externals) <= drm_ext_count:
+    if not unverified:
+        return (internal, verified, [])
+
+    remaining_slots = max(0, drm_ext_count - len(verified))
+    if remaining_slots >= len(unverified):
         return (internal, connected_externals, [])
 
-    # More RandR externals report connected than DRM reports physically attached
-    # (for example, a stale ConnectedMonitor fake output alongside a real one).
-    # Drop the weakest 0mm x 0mm synthetic candidates first.
-    ranked = sorted(
-        connected_externals,
-        key=lambda o: (
-            o.phys_mm is not None and o.phys_mm != (0, 0),
-            o.max_pixels,
-            o.name,
-        ),
+    ranked_unverified = sorted(
+        unverified,
+        key=lambda o: (o.max_pixels, o.name),
         reverse=True,
     )
-    real = sorted(ranked[:drm_ext_count], key=lambda o: o.name)
-    ghosts = sorted(ranked[drm_ext_count:], key=lambda o: o.name)
+    kept_unverified = ranked_unverified[:remaining_slots]
+    ghosts = sorted(ranked_unverified[remaining_slots:], key=lambda o: o.name)
+    real = sorted(verified + kept_unverified, key=lambda o: o.name)
     return (internal, real, ghosts)
 
 
@@ -412,13 +505,62 @@ def build_layout_plan(
         elif externals:
             effective_mode = "external"
             enabled.extend(_layout_externals(externals))
+    elif mode == "duplicate":
+        if internal is not None and externals:
+            int_mode = pick_mode(internal)
+            canvas = (int_mode.width, int_mode.height) if int_mode is not None else None
+            enabled.append(OutputTarget(internal.name, int_mode, 0, 0, True))
+            for ext in externals:
+                ext_mode = pick_mode(ext)
+                scale_from = (
+                    canvas
+                    if canvas is not None
+                    and ext_mode is not None
+                    and (ext_mode.width, ext_mode.height) != canvas
+                    else None
+                )
+                enabled.append(
+                    OutputTarget(ext.name, ext_mode, 0, 0, False, scale_from=scale_from)
+                )
+        elif internal is not None:
+            effective_mode = "laptop"
+            enabled.append(OutputTarget(internal.name, pick_mode(internal), 0, 0, True))
+        elif len(externals) >= 2:
+            lead_mode = pick_mode(externals[0])
+            canvas = (
+                (lead_mode.width, lead_mode.height) if lead_mode is not None else None
+            )
+            for idx, ext in enumerate(externals):
+                ext_mode = lead_mode if idx == 0 else pick_mode(ext)
+                scale_from = (
+                    canvas
+                    if idx > 0
+                    and canvas is not None
+                    and ext_mode is not None
+                    and (ext_mode.width, ext_mode.height) != canvas
+                    else None
+                )
+                enabled.append(
+                    OutputTarget(
+                        ext.name, ext_mode, 0, 0, idx == 0, scale_from=scale_from
+                    )
+                )
+        elif externals:
+            effective_mode = "external"
+            enabled.extend(_layout_externals(externals))
 
     enabled_names = {t.name for t in enabled}
-    disabled = sorted(
-        o.name
-        for o in outputs
-        if o.name not in enabled_names and (o.active or o.connected)
-    )
+    if enabled_names:
+        disabled = sorted(
+            o.name
+            for o in outputs
+            if o.name not in enabled_names
+            and not o.non_desktop
+            and (o.active or o.connected)
+        )
+    else:
+        # Never produce an off-only plan that blanks the last active display.
+        disabled = []
 
     return LayoutPlan(
         requested_mode=mode,
@@ -446,17 +588,31 @@ def layout_matches_current(plan: LayoutPlan, outputs: Sequence[Output]) -> bool:
         cur_w, cur_h, cur_x, cur_y = out.geometry
         if (cur_x, cur_y) != (target.x, target.y):
             return False
-        if target.mode is not None and (cur_w, cur_h) != (
-            target.mode.width,
-            target.mode.height,
-        ):
+        expected_size = (
+            target.scale_from
+            if target.scale_from is not None
+            else (
+                (target.mode.width, target.mode.height)
+                if target.mode is not None
+                else None
+            )
+        )
+        if expected_size is not None and (cur_w, cur_h) != expected_size:
             return False
 
     return True
 
 
-def build_xrandr_args(plan: LayoutPlan, *, only_off: bool = False) -> list[str]:
+def build_xrandr_args(
+    plan: LayoutPlan,
+    *,
+    only_off: bool = False,
+    current: bool = False,
+    reset_scale_outputs: frozenset[str] = frozenset(),
+) -> list[str]:
     args = ["xrandr"]
+    if current:
+        args.append("--current")
     for name in plan.disabled:
         args.extend(["--output", name, "--off"])
     if only_off:
@@ -469,6 +625,12 @@ def build_xrandr_args(plan: LayoutPlan, *, only_off: bool = False) -> list[str]:
             args.extend(["--mode", target.mode.name])
         else:
             args.append("--auto")
+        if target.scale_from is not None:
+            args.extend(
+                ["--scale-from", f"{target.scale_from[0]}x{target.scale_from[1]}"]
+            )
+        elif target.name in reset_scale_outputs:
+            args.extend(["--scale", "1x1"])
         args.extend(["--pos", f"{target.x}x{target.y}", "--rotate", "normal"])
     return args
 
@@ -620,11 +782,68 @@ def apply_post_hooks(
     apply_redshift(script_dir=script_dir, which=which, runner=runner)
 
 
+class LayoutApplyError(RuntimeError):
+    """Raised when xrandr fails to apply a layout plan."""
+
+    def __init__(self, message: str, *, mutated: bool = False) -> None:
+        super().__init__(message)
+        self.mutated = mutated
+
+
+def _build_recovery_xrandr_args(outputs: Sequence[Output]) -> list[str] | None:
+    """Build a best-effort command to restore previous active outputs after failed fallback."""
+    candidates = [
+        o for o in outputs if o.connected and o.active and not o.non_desktop
+    ]
+    if not candidates:
+        candidates = [
+            o for o in outputs if o.connected and o.is_internal and not o.non_desktop
+        ]
+    if not candidates:
+        return None
+    args = ["xrandr"]
+    for out in candidates:
+        args.extend(["--output", out.name])
+        if out.primary:
+            args.append("--primary")
+        chosen = pick_mode(out)
+        if chosen is not None:
+            args.extend(["--mode", chosen.name])
+        else:
+            args.append("--auto")
+        if out.geometry is not None:
+            args.extend(["--pos", f"{out.geometry[2]}x{out.geometry[3]}"])
+        args.extend(["--rotate", "normal"])
+    return args
+
+
+def _outputs_needing_scale_reset(
+    plan: LayoutPlan,
+    outputs: Sequence[Output],
+) -> frozenset[str]:
+    """Identify outputs with a non-1x1 active CRTC transform that must be reset."""
+    by_name = {o.name: o for o in outputs}
+    to_reset: set[str] = set()
+    for target in plan.enabled:
+        if target.scale_from is not None:
+            continue
+        out = by_name.get(target.name)
+        if out is None or not out.active or out.geometry is None:
+            continue
+        cur_w, cur_h = out.geometry[0], out.geometry[1]
+        active_mode = next((m for m in out.modes if m.current), None)
+        ref_mode = active_mode or target.mode
+        if ref_mode is not None and (cur_w, cur_h) != (ref_mode.width, ref_mode.height):
+            to_reset.add(target.name)
+    return frozenset(to_reset)
+
+
 def apply_layout_plan(
     plan: LayoutPlan,
     outputs: Sequence[Output],
     *,
     dry_run: bool = False,
+    current: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
 ) -> bool:
     """Apply plan if current state differs. Returns True if xrandr was run."""
@@ -633,7 +852,10 @@ def apply_layout_plan(
     if layout_matches_current(plan, outputs):
         return False
 
-    argv = build_xrandr_args(plan)
+    reset_scale = _outputs_needing_scale_reset(plan, outputs)
+    argv = build_xrandr_args(
+        plan, current=current, reset_scale_outputs=reset_scale
+    )
     if dry_run:
         print(" ".join(argv))
         return True
@@ -644,12 +866,45 @@ def apply_layout_plan(
 
     # Two-step fallback for drivers/Reverse PRIME that reject CRTC re-allocation
     # when turning outputs off and on in a single transaction.
+    def _attempt_recovery() -> str | None:
+        recovery = _build_recovery_xrandr_args(outputs)
+        if not recovery:
+            return None
+        try:
+            rec_res = runner(recovery, check=False)
+        except Exception as rec_exc:  # noqa: BLE001
+            return f"recovery failed: {rec_exc}"
+        if rec_res.returncode != 0:
+            rec_err = (rec_res.stderr or "").strip()
+            return f"recovery failed ({rec_res.returncode}): {rec_err}"
+        return None
+
+    turned_off = False
     if plan.disabled:
-        runner(build_xrandr_args(plan, only_off=True), check=False)
-    res2 = runner(argv, check=False)
+        runner(build_xrandr_args(plan, only_off=True, current=current), check=False)
+        turned_off = True
+
+    try:
+        res2 = runner(argv, check=False)
+    except Exception as exc:
+        if turned_off:
+            rec_note = _attempt_recovery()
+            msg = f"xrandr retry error: {exc}"
+            if rec_note:
+                msg = f"{msg}; {rec_note}"
+            raise LayoutApplyError(msg, mutated=True) from exc
+        raise
+
     if res2.returncode != 0:
         err = (res2.stderr or res.stderr or "").strip()
-        raise RuntimeError(f"xrandr failed ({res2.returncode}): {err}")
+        if turned_off:
+            rec_note = _attempt_recovery()
+            if rec_note:
+                err = f"{err}; {rec_note}" if err else rec_note
+        raise LayoutApplyError(
+            f"xrandr failed ({res2.returncode}): {err}",
+            mutated=turned_off,
+        )
     return True
 
 
@@ -664,6 +919,53 @@ def _with_lock(fn: Callable[[], T]) -> T:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+def _needs_edid_props(outputs: Sequence[Output]) -> bool:
+    """Return True if any connected external output needs cached RandR properties."""
+    return any(
+        o.connected
+        and not o.is_internal
+        and o.has_edid is None
+        for o in outputs
+    )
+
+
+def _has_external_activity(outputs: Sequence[Output]) -> bool:
+    return any(
+        not o.is_internal and not o.non_desktop and (o.connected or o.active)
+        for o in outputs
+    )
+
+
+def _enrich_edid_props(
+    outputs: list[Output],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[Output]:
+    if _needs_edid_props(outputs):
+        props_res = runner(["xrandr", "--current", "--props"], check=False)
+        if props_res.returncode == 0 and props_res.stdout.strip():
+            parsed = parse_xrandr_query(props_res.stdout)
+            if parsed:
+                return parsed
+    return outputs
+
+
+def _query_outputs(
+    *,
+    hardware_probe: bool,
+    allow_props: bool = True,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[Output]:
+    query_argv = (
+        ["xrandr", "--query"] if hardware_probe else ["xrandr", "--current", "--query"]
+    )
+    query_res = runner(query_argv, check=True)
+    outputs = parse_xrandr_query(query_res.stdout)
+    if allow_props:
+        outputs = _enrich_edid_props(outputs, runner=runner)
+    return outputs
+
+
 def _needs_hardware_probe(
     action: str,
     outputs: Sequence[Output],
@@ -675,26 +977,213 @@ def _needs_hardware_probe(
     """Return True only when a hardware RandR probe (XRRGetScreenResources) is needed.
 
     A hardware probe wakes a runtime-suspended NVIDIA dGPU from D3cold and stalls
-    the X server while probing disconnected HDMI/DP outputs. When DRM sysfs
-    confirms zero physical external connectors are attached, cached RandR state
-    (--current) is sufficient for laptop mode and stale-CRTC cleanup.
+    the X server while probing disconnected HDMI/DP outputs. Avoid probing when
+    cached RandR state and DRM sysfs both show zero external displays, unless the
+    user explicitly requested an external layout or a provider was just bound.
     """
-    drm_available, drm_ext_count = drm_external
-    if drm_available and drm_ext_count == 0:
-        return False
-
-    if bound_providers or probe:
+    if bound_providers:
         return True
-
-    if not drm_available:
-        return action != "auto"
 
     _internal, externals, _ghosts = classify_outputs(outputs, drm_external)
-    if len(externals) < drm_ext_count:
-        return True
     if any(not o.modes for o in externals):
         return True
+
+    if action in ("external", "extend", "duplicate") and not externals:
+        return True
+
+    drm_available, drm_ext_count = drm_external
+    if not drm_available:
+        return action != "auto" or probe
+
+    if len(externals) < drm_ext_count:
+        return True
+
+    if probe:
+        has_active_connected_ext = any(
+            o.connected and o.active and not o.is_internal and not o.non_desktop
+            for o in outputs
+        )
+        return drm_ext_count > 0 or bool(externals) or has_active_connected_ext
+
     return False
+
+
+def find_nvidia_gpu_pci_devices(
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+) -> list[Path]:
+    """Return sorted sysfs directories for NVIDIA VGA/3D PCI functions."""
+    if not pci_root.is_dir():
+        return []
+    devices: list[Path] = []
+    for entry in sorted(pci_root.iterdir()):
+        vendor_path = entry / "vendor"
+        class_path = entry / "class"
+        if not vendor_path.is_file() or not class_path.is_file():
+            continue
+        try:
+            vendor = vendor_path.read_text(encoding="utf-8").strip().lower()
+            pci_class = class_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if vendor == NVIDIA_PCI_VENDOR and pci_class in NVIDIA_GPU_PCI_CLASSES:
+            devices.append(entry)
+    return devices
+
+
+def parse_nvidia_journal_health(text: str) -> NvidiaHealth:
+    """Parse kernel journal lines from the current boot for fatal NVIDIA GPU faults.
+
+    Resets fault status if a subsequent 'NVRM: loading NVIDIA' line appears
+    (e.g. after a manual driver reload / PCI reset).
+    """
+    faulted = False
+    reason: str | None = None
+    for line in text.splitlines():
+        if "NVRM: loading NVIDIA" in line:
+            faulted = False
+            reason = None
+            continue
+        if XID_79_RE.search(line):
+            faulted = True
+            reason = "Xid 79: GPU has fallen off the bus"
+        elif "GPU Reset Required" in line:
+            faulted = True
+            reason = reason or "NVIDIA GPU reset required"
+        elif "Error while waiting for GPU progress" in line:
+            faulted = True
+            reason = reason or "nvidia-modeset GPU progress timeout"
+    return NvidiaHealth(status="faulted" if faulted else "ok", reason=reason)
+
+
+def check_nvidia_gpu_health(
+    *,
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    nvidia_module_dir: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+    which: Callable[[str], str | None] = shutil.which,
+) -> NvidiaHealth:
+    """Zero-wake check for fatal NVIDIA dGPU faults (Xid 79 / fallen off bus)."""
+    has_pci_gpu = bool(find_nvidia_gpu_pci_devices(pci_root))
+    if nvidia_module_dir is None:
+        # Only consult host /sys/module/nvidia when using the live PCI sysfs root;
+        # custom pci_root fixtures stay fully isolated from host state.
+        has_module = (
+            pci_root == Path("/sys/bus/pci/devices")
+            and Path("/sys/module/nvidia").is_dir()
+        )
+    else:
+        has_module = nvidia_module_dir.is_dir()
+    if not has_pci_gpu and not has_module:
+        return NvidiaHealth(status="ok")
+    if not which("journalctl"):
+        return NvidiaHealth(status="unknown", reason="journalctl unavailable")
+    try:
+        res = runner(
+            [
+                "journalctl",
+                "-k",
+                "-b",
+                "-g",
+                NVIDIA_JOURNAL_GREP,
+                "--no-pager",
+                "-q",
+            ],
+            timeout=2.0,
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return NvidiaHealth(status="unknown", reason=f"journalctl error: {exc}")
+    if res.stdout:
+        return parse_nvidia_journal_health(res.stdout)
+    err = (res.stderr or "").strip()
+    if res.returncode not in (0, 1) or err:
+        return NvidiaHealth(
+            status="unknown",
+            reason=err or f"journalctl exited {res.returncode}",
+        )
+    return NvidiaHealth(status="ok")
+
+
+def sync_nvidia_rtd3_hold(
+    hold_awake: bool,
+    *,
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+) -> list[tuple[str, str]]:
+    """Hold NVIDIA dGPU in D0 ('on') or release to RTD3 ('auto') without waking if unchanged.
+
+    Holding 'on' while an external display is physically attached but disabled
+    (laptop mode) prevents ~12s D3cold<->PME thrashing that causes Turing Xid 79.
+    Releasing to 'auto' when detached or actively driving a CRTC restores ~0W D3cold.
+    """
+    desired = "on" if hold_awake else "auto"
+    updated: list[tuple[str, str]] = []
+    for dev in find_nvidia_gpu_pci_devices(pci_root):
+        control_path = dev / "power" / "control"
+        if not control_path.is_file():
+            continue
+        try:
+            current = control_path.read_text(encoding="utf-8").strip()
+            if current == desired:
+                continue
+            control_path.write_text(desired + "\n", encoding="utf-8")
+            updated.append((dev.name, desired))
+        except OSError:
+            continue
+    return updated
+
+
+def notify_gpu_fault(
+    reason: str,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> None:
+    notifier = which("notify-send")
+    if not notifier:
+        return
+    try:
+        runner(
+            [
+                notifier,
+                "-u",
+                "critical",
+                "displayctl: NVIDIA GPU fault",
+                f"{reason}. Skipping external display modeset to avoid Xorg hang; reboot required.",
+            ],
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _plan_touches_external(plan: LayoutPlan) -> bool:
+    return any(not INTERNAL_RE.match(t.name) for t in plan.enabled) or any(
+        not INTERNAL_RE.match(name) for name in plan.disabled
+    )
+
+
+def _build_internal_only_safe_plan(
+    requested_mode: str,
+    outputs: Sequence[Output],
+) -> LayoutPlan:
+    """Build a plan that touches only the internal panel, never NVIDIA outputs."""
+    connected_internal = [
+        o for o in outputs if o.connected and o.is_internal and not o.non_desktop
+    ]
+    internal = connected_internal[0] if connected_internal else None
+    enabled = (
+        (OutputTarget(internal.name, pick_mode(internal), 0, 0, True),)
+        if internal is not None
+        else ()
+    )
+    return LayoutPlan(
+        requested_mode=requested_mode,
+        effective_mode="laptop",
+        enabled=enabled,
+        disabled=(),
+        ghosts=(),
+    )
 
 
 def execute_action(
@@ -704,23 +1193,52 @@ def execute_action(
     skip_hooks: bool = False,
     force_hooks: bool = True,
     probe: bool = False,
+    ensure_providers: bool = False,
     drm_root: Path = Path("/sys/class/drm"),
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    nvidia_module_dir: Path | None = None,
     state_path: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
 ) -> tuple[LayoutPlan, bool]:
     drm_ext = read_drm_external_connected(drm_root)
     drm_available, drm_ext_count = drm_ext
 
+    health_cache: list[NvidiaHealth] = []
+
+    def get_gpu_health(*, refresh: bool = False) -> NvidiaHealth:
+        if health_cache and not health_cache[0].healthy:
+            # Once a fault is observed during this run, keep the breaker latched.
+            return health_cache[0]
+        if not health_cache or refresh:
+            checked = check_nvidia_gpu_health(
+                pci_root=pci_root,
+                nvidia_module_dir=nvidia_module_dir,
+                runner=runner,
+            )
+            if health_cache:
+                health_cache[0] = checked
+            else:
+                health_cache.append(checked)
+        return health_cache[0]
+
+    outputs = _query_outputs(hardware_probe=False, allow_props=False, runner=runner)
+    if _needs_edid_props(outputs) and get_gpu_health().healthy:
+        outputs = _enrich_edid_props(outputs, runner=runner)
+
     bound: list[tuple[str, str]] = []
-    if (
-        action in ("init", "external", "extend")
+    checked_providers = False
+    did_risky_nvidia_op = False
+    want_providers = (
+        ensure_providers
+        or action in ("init", "external", "extend", "duplicate")
         or not drm_available
         or drm_ext_count > 0
-    ):
+        or _has_external_activity(outputs)
+    )
+    if want_providers and get_gpu_health().healthy:
         bound = ensure_prime_providers(runner=runner)
-
-    query_res = runner(["xrandr", "--current", "--query"], check=True)
-    outputs = parse_xrandr_query(query_res.stdout)
+        checked_providers = True
+        did_risky_nvidia_op = True
 
     if _needs_hardware_probe(
         action,
@@ -728,9 +1246,17 @@ def execute_action(
         drm_ext,
         bound_providers=bound,
         probe=probe,
-    ):
-        query_res = runner(["xrandr", "--query"], check=True)
-        outputs = parse_xrandr_query(query_res.stdout)
+    ) and get_gpu_health(refresh=did_risky_nvidia_op).healthy:
+        outputs = _query_outputs(hardware_probe=True, allow_props=False, runner=runner)
+        did_risky_nvidia_op = True
+        if _needs_edid_props(outputs) and get_gpu_health(refresh=True).healthy:
+            outputs = _enrich_edid_props(outputs, runner=runner)
+        if not checked_providers and _has_external_activity(outputs) and get_gpu_health().healthy:
+            newly_bound = ensure_prime_providers(runner=runner)
+            if newly_bound and get_gpu_health(refresh=True).healthy:
+                outputs = _query_outputs(hardware_probe=True, allow_props=False, runner=runner)
+                if _needs_edid_props(outputs) and get_gpu_health(refresh=True).healthy:
+                    outputs = _enrich_edid_props(outputs, runner=runner)
 
     topology = topology_signature(outputs, drm_ext)
 
@@ -743,9 +1269,59 @@ def execute_action(
         target_mode, source = action, "manual"
 
     plan = build_layout_plan(target_mode, outputs, drm_ext)
-    changed = apply_layout_plan(plan, outputs, dry_run=dry_run, runner=runner)
+
+    gpu_faulted = False
+    if health_cache and not health_cache[0].healthy:
+        gpu_faulted = True
+    elif (did_risky_nvidia_op or _plan_touches_external(plan)) and not get_gpu_health(
+        refresh=did_risky_nvidia_op
+    ).healthy:
+        gpu_faulted = True
+
+    if gpu_faulted:
+        reason = (health_cache[0].reason if health_cache else None) or "NVIDIA GPU fault"
+        if action in ("external", "extend", "duplicate"):
+            if not dry_run and not skip_hooks:
+                notify_gpu_fault(reason, runner=runner)
+            raise GpuFaultError(
+                f"NVIDIA GPU faulted ({reason}); refusing external display modeset "
+                "to prevent Xorg hang — reboot required"
+            )
+        plan = _build_internal_only_safe_plan(target_mode, outputs)
+        # Always pass --current so xrandr never invokes XRRGetScreenResources
+        # across the faulted Reverse PRIME provider.
+        changed = apply_layout_plan(
+            plan, outputs, dry_run=dry_run, current=True, runner=runner
+        )
+        if not dry_run and not skip_hooks and (changed or force_hooks):
+            apply_post_hooks(apply_wallpaper=changed, runner=runner)
+        print(
+            f"displayctl: NVIDIA GPU faulted ({reason}); skipping NVIDIA outputs until reboot",
+            file=sys.stderr,
+            flush=True,
+        )
+        return (plan, changed)
+
+    _internal, externals, _ghosts = classify_outputs(outputs, drm_ext)
+    enabled_names = {t.name for t in plan.enabled}
+    hold_rtd3_awake = bool(externals) and not any(
+        o.name in enabled_names for o in externals
+    )
+
+    pinned_rtd3: list[tuple[str, str]] = []
+    if not dry_run and hold_rtd3_awake:
+        pinned_rtd3 = sync_nvidia_rtd3_hold(True, pci_root=pci_root)
+
+    try:
+        changed = apply_layout_plan(plan, outputs, dry_run=dry_run, runner=runner)
+    except Exception:
+        if pinned_rtd3:
+            sync_nvidia_rtd3_hold(False, pci_root=pci_root)
+        raise
 
     if not dry_run:
+        if not hold_rtd3_awake:
+            sync_nvidia_rtd3_hold(False, pci_root=pci_root)
         save_state(
             SavedState(topology=topology, mode=plan.effective_mode, source=source),
             path=state_path,
@@ -760,19 +1336,58 @@ def cmd_status(
     *,
     probe: bool = False,
     drm_root: Path = Path("/sys/class/drm"),
+    pci_root: Path = Path("/sys/bus/pci/devices"),
+    nvidia_module_dir: Path | None = None,
     state_path: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
 ) -> int:
-    prov_argv = ["xrandr", "--listproviders"] if probe else ["xrandr", "--current", "--listproviders"]
-    query_argv = ["xrandr", "--query"] if probe else ["xrandr", "--current", "--query"]
-    prov_res = runner(prov_argv, check=False)
-    providers = parse_providers(prov_res.stdout) if prov_res.returncode == 0 else []
-    query_res = runner(query_argv, check=True)
-    outputs = parse_xrandr_query(query_res.stdout)
+    health = check_nvidia_gpu_health(
+        pci_root=pci_root,
+        nvidia_module_dir=nvidia_module_dir,
+        runner=runner,
+    )
+    effective_probe = probe and health.healthy
+    if probe and not health.healthy:
+        print(
+            f"Warning: skipping --probe because NVIDIA GPU faulted ({health.reason})",
+            file=sys.stderr,
+        )
+    prov_argv = (
+        ["xrandr", "--listproviders"]
+        if effective_probe
+        else ["xrandr", "--current", "--listproviders"]
+    )
+    try:
+        prov_res = runner(prov_argv, check=False)
+        providers = parse_providers(prov_res.stdout) if prov_res.returncode == 0 else []
+        outputs = _query_outputs(
+            hardware_probe=effective_probe,
+            allow_props=health.healthy,
+            runner=runner,
+        )
+    except subprocess.TimeoutExpired as exc:
+        print(f"displayctl status: xrandr timed out: {exc}", file=sys.stderr)
+        return 1
     drm_ext = read_drm_external_connected(drm_root)
     internal, externals, ghosts = classify_outputs(outputs, drm_ext)
     saved = load_state(state_path)
 
+    if health.status == "ok":
+        print("NVIDIA GPU health: ok")
+    elif health.status == "faulted":
+        print(f"NVIDIA GPU health: FAULTED ({health.reason}) — reboot required")
+    else:
+        print(f"NVIDIA GPU health: unknown ({health.reason})")
+    for dev in find_nvidia_gpu_pci_devices(pci_root):
+        try:
+            ctrl = (dev / "power" / "control").read_text(encoding="utf-8").strip()
+        except OSError:
+            ctrl = "?"
+        try:
+            rstat = (dev / "power" / "runtime_status").read_text(encoding="utf-8").strip()
+        except OSError:
+            rstat = "?"
+        print(f"NVIDIA PCI PM: {dev.name} control={ctrl} status={rstat}")
     print("Providers:")
     for prov in providers:
         print(
@@ -792,7 +1407,15 @@ def cmd_status(
         )
         prim = " primary" if out.primary else ""
         status = "connected" if out.connected else "disconnected"
-        print(f"  {out.name}: {status}{prim} {geom}")
+        details: list[str] = []
+        if out.phys_mm is not None:
+            details.append(f"{out.phys_mm[0]}x{out.phys_mm[1]}mm")
+        if out.has_edid is not None:
+            details.append(f"edid={'yes' if out.has_edid else 'no'}")
+        if out.non_desktop:
+            details.append("non-desktop")
+        suffix = f" ({', '.join(details)})" if details else ""
+        print(f"  {out.name}: {status}{prim} {geom}{suffix}")
     if saved:
         print(
             f"Saved state: mode={saved.mode} source={saved.source} "
@@ -901,10 +1524,94 @@ def _start_system_monitor(
                 os.write(event_fd, token)
             except OSError:
                 break
+        if not stop_event.is_set():
+            print(
+                "displayctl watch: dbus-monitor exited unexpectedly",
+                file=sys.stderr,
+                flush=True,
+            )
 
     thread = threading.Thread(target=_reader, daemon=True)
     thread.start()
     return proc
+
+
+@dataclasses.dataclass
+class WatchTask:
+    kind: str  # "reconcile" or "redshift"
+    reason: str
+    force_hooks: bool
+    probe: bool
+    deadline: float
+    first_at: float
+
+
+class WatchScheduler:
+    """Coalesce RandR, resume, and VT/unlock events without downgrading priority."""
+
+    def __init__(self, *, max_defer_sec: float = 5.0) -> None:
+        self._task: WatchTask | None = None
+        self._max_defer_sec = max_defer_sec
+
+    @property
+    def deadline(self) -> float | None:
+        return self._task.deadline if self._task is not None else None
+
+    def schedule(
+        self,
+        kind: str,
+        reason: str,
+        delay: float,
+        now: float,
+        *,
+        force_hooks: bool = False,
+        probe: bool = False,
+    ) -> None:
+        new_deadline = now + delay
+        cur = self._task
+        if cur is None:
+            self._task = WatchTask(
+                kind=kind,
+                reason=reason,
+                force_hooks=force_hooks,
+                probe=probe,
+                deadline=new_deadline,
+                first_at=now,
+            )
+            return
+
+        max_deadline = cur.first_at + max(self._max_defer_sec, delay)
+        merged_deadline = min(max(cur.deadline, new_deadline), max_deadline)
+        merged_force_hooks = cur.force_hooks or force_hooks
+        merged_probe = cur.probe or probe
+
+        if cur.kind == "reconcile" or kind == "reconcile":
+            merged_kind = "reconcile"
+            if cur.reason == "resume" or reason == "resume":
+                merged_reason = "resume"
+            elif kind == "reconcile":
+                merged_reason = reason
+            else:
+                merged_reason = cur.reason
+        else:
+            merged_kind = "redshift"
+            merged_reason = reason
+
+        self._task = WatchTask(
+            kind=merged_kind,
+            reason=merged_reason,
+            force_hooks=merged_force_hooks,
+            probe=merged_probe,
+            deadline=merged_deadline,
+            first_at=cur.first_at,
+        )
+
+    def pop_due(self, now: float) -> WatchTask | None:
+        if self._task is None or self._task.deadline > now:
+            return None
+        task = self._task
+        self._task = None
+        return task
 
 
 def cmd_watch(
@@ -946,14 +1653,23 @@ def cmd_watch(
             count += 1
         return count
 
-    def reconcile(reason: str) -> None:
+    def reconcile(
+        reason: str,
+        *,
+        force_hooks: bool,
+        probe: bool,
+        ensure_providers: bool = False,
+    ) -> None:
         nonlocal ignore_randr_until
+        changed = False
+        mutated = False
         try:
             plan, changed = _with_lock(
                 lambda: execute_action(
                     "auto",
-                    force_hooks=(reason != "randr"),
-                    probe=(reason == "resume"),
+                    force_hooks=force_hooks,
+                    probe=probe,
+                    ensure_providers=ensure_providers,
                 )
             )
             if changed:
@@ -966,13 +1682,15 @@ def cmd_watch(
                     flush=True,
                 )
         except Exception as exc:  # noqa: BLE001
+            mutated = bool(getattr(exc, "mutated", False))
             print(f"displayctl watch ({reason}): error: {exc}", file=sys.stderr, flush=True)
         finally:
-            try:
-                drain_x_events()
-            except Exception:  # noqa: BLE001
-                pass
-            ignore_randr_until = time.monotonic() + self_event_quiet_sec
+            if changed or mutated:
+                try:
+                    drain_x_events()
+                except Exception:  # noqa: BLE001
+                    pass
+                ignore_randr_until = time.monotonic() + self_event_quiet_sec
 
     def refresh_redshift(reason: str) -> None:
         try:
@@ -980,34 +1698,30 @@ def cmd_watch(
         except Exception as exc:  # noqa: BLE001
             print(f"displayctl watch ({reason}): redshift error: {exc}", file=sys.stderr, flush=True)
 
-    # Initial reconciliation on watcher startup (always enforces redshift).
-    reconcile("startup")
+    # Initial reconciliation on watcher startup: bind Reverse PRIME if needed and
+    # always enforce redshift.
+    reconcile("startup", force_hooks=True, probe=False, ensure_providers=True)
 
-    deadline: float | None = None
-    pending_kind: str | None = None  # "reconcile" or "redshift"
-    pending_reason = "randr"
-
-    def schedule_pending(kind: str, reason: str, delay: float, now: float) -> None:
-        nonlocal deadline, pending_kind, pending_reason
-        pending_kind = kind
-        pending_reason = reason
-        new_deadline = now + delay
-        deadline = max(deadline, new_deadline) if deadline is not None else new_deadline
+    scheduler = WatchScheduler()
 
     try:
         while not stop_event.is_set():
-            timeout: float | None = 1.0
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if pending_kind == "redshift":
-                        refresh_redshift(pending_reason)
-                    else:
-                        reconcile(pending_reason)
-                    deadline = None
-                    pending_kind = None
-                    continue
-                timeout = min(remaining, 1.0)
+            now = time.monotonic()
+            due = scheduler.pop_due(now)
+            if due is not None:
+                if due.kind == "redshift":
+                    refresh_redshift(due.reason)
+                else:
+                    reconcile(
+                        due.reason,
+                        force_hooks=due.force_hooks,
+                        probe=due.probe,
+                    )
+                continue
+
+            timeout: float = 1.0
+            if scheduler.deadline is not None:
+                timeout = min(max(0.0, scheduler.deadline - now), 1.0)
 
             readable, _, _ = select.select([dpy.fileno(), event_r], [], [], timeout)
             now = time.monotonic()
@@ -1018,7 +1732,14 @@ def cmd_watch(
                 except xerror.ConnectionClosedError:
                     break
                 if n_events > 0 and now >= ignore_randr_until:
-                    schedule_pending("reconcile", "randr", debounce_sec, now)
+                    scheduler.schedule(
+                        "reconcile",
+                        "randr",
+                        debounce_sec,
+                        now,
+                        force_hooks=False,
+                        probe=False,
+                    )
 
             if event_r in readable:
                 try:
@@ -1026,9 +1747,23 @@ def cmd_watch(
                 except BlockingIOError:
                     tokens = b""
                 if b"w" in tokens:
-                    schedule_pending("reconcile", "resume", wake_delay_sec, now)
-                elif b"v" in tokens and pending_kind != "reconcile":
-                    schedule_pending("redshift", "vt-active", vt_delay_sec, now)
+                    scheduler.schedule(
+                        "reconcile",
+                        "resume",
+                        wake_delay_sec,
+                        now,
+                        force_hooks=True,
+                        probe=True,
+                    )
+                elif b"v" in tokens:
+                    scheduler.schedule(
+                        "redshift",
+                        "vt-active",
+                        vt_delay_sec,
+                        now,
+                        force_hooks=True,
+                        probe=False,
+                    )
     finally:
         stop_event.set()
         if sys_proc is not None:
@@ -1081,7 +1816,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_common],
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("laptop", "external", "extend", "auto", "init"):
+    for name in ("laptop", "external", "extend", "duplicate", "auto", "init"):
         sub.add_parser(name, parents=[sub_common])
     status_parser = sub.add_parser("status", parents=[sub_common])
     status_parser.add_argument(
@@ -1104,11 +1839,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_watch(debounce_sec=args.debounce, wake_delay_sec=args.wake_delay)
 
     def _run() -> int:
-        execute_action(
-            args.command,
-            dry_run=args.dry_run,
-            skip_hooks=args.no_hooks,
-        )
+        try:
+            execute_action(
+                args.command,
+                dry_run=args.dry_run,
+                skip_hooks=args.no_hooks,
+            )
+        except GpuFaultError as exc:
+            print(f"displayctl: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     return _with_lock(_run)

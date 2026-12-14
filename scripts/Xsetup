@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lay out displays before the window manager starts: bind any Reverse PRIME
-# output sink provider, filter ghost connectors via DRM, and establish a clean
+# output sink provider, filter synthetic ghost connectors, and establish a clean
 # single-laptop or extended layout.
 
 displayctl init --no-hooks
