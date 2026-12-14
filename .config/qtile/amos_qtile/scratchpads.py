@@ -1,7 +1,5 @@
 """Scratchpad actions and passive same-process restoration."""
 
-import sys
-
 from threading import Lock
 
 from libqtile import hook, qtile
@@ -12,9 +10,6 @@ from libqtile.log_utils import logger
 from libqtile.scratchpad import DropDownToggler
 
 from . import runtime
-
-
-__source_code__ = sys._getframe().f_code
 
 
 class Shell:

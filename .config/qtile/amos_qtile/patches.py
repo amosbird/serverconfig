@@ -2,7 +2,6 @@
 
 from importlib.metadata import version
 import copy
-import sys
 
 import xcffib.xproto
 from libqtile import hook
@@ -16,8 +15,6 @@ from libqtile.scratchpad import ScratchPad
 
 from . import bindings, runtime, scratchpads
 
-
-__source_code__ = sys._getframe().f_code
 
 # Chromium/Ozone only throttles background rendering on _NET_WM_STATE_HIDDEN,
 # while FreeRDP suppresses remote frame updates on UnmapNotify + IconicState.
@@ -355,8 +352,6 @@ def reload_config(self):
             runtime.install_hooks(self)
         state["reload_active"] = False
         if not failed:
-            state.pop("candidate_declarations", None)
-            state.pop("candidate_sources", None)
             state.pop("reload_failure", None)
             runtime.finish_reload(self)
 

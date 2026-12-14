@@ -1,21 +1,17 @@
 """Manager-owned state and explicit, repeatable configuration installation."""
 
-from pathlib import Path
 import subprocess
-import sys
 
 from libqtile import hook, qtile
 from libqtile.backend.base import Window as QtileWindow
-from libqtile.command.base import expose_command
 from libqtile.core.manager import Qtile
 from libqtile.core.state import QtileState
 from libqtile.log_utils import logger
 from libqtile.utils import send_notification
 
-from . import bindings, browser, declarations, desktop, patches, scratchpads
+from . import bindings, browser, patches, scratchpads
 
 
-__source_code__ = sys._getframe().f_code
 SCHEMA = 1
 
 
@@ -26,7 +22,7 @@ def get_state(manager):
             "schema": SCHEMA, "shell": None, "previous_focused": [], "hooks": [],
             "input_generation": 0, "input_timer": None, "pending_inputstr": None,
             "super_r_keycodes": [], "reload_snapshot": None, "reload_active": False,
-            "declarations": None, "source_digest": {}, "installed": False,
+            "installed": False,
         }
         manager._amos_runtime = state
     if not isinstance(state, dict) or state.get("schema") != SCHEMA:
@@ -150,46 +146,25 @@ def _unsubscribe_owned(manager):
     state["hooks"].clear()
 
 
-def config_plan(manager):
-    return declarations.plan(manager)
-
-
-def config_apply(manager, expected_digest: str):
-    result = declarations.apply(manager, expected_digest)
-    if not result["ok"]:
-        logger.error("Qtile config refresh rejected: %s", "; ".join(result["errors"]))
-    return result
-
-
-def refresh_config(manager):
-    plan = config_plan(manager)
-    result = config_apply(manager, plan["source_digest"]) if plan["ok"] else plan
-    if result["ok"]:
-        message = ("Scratchpad launch commands/matchers updated; existing windows unchanged"
-                   if result.get("changed") else "No supported declaration changes")
-    else:
-        message = "; ".join(result["errors"])
-        if result["requires_full_reload"]:
-            message += "; use Super+Shift+0 for explicit full reload"
-        logger.error("Qtile config refresh rejected: %s", message)
-    send_notification("Qtile configuration", message)
-    return result
-
-
 def _install_commands():
-    commands = getattr(Qtile, "_commands", {}).copy()
-    for name, function in (("config_plan", config_plan), ("config_apply", config_apply)):
-        setattr(Qtile, name, expose_command()(function))
-        commands[name] = function
-    Qtile._commands = commands
     browser.install_browser_commands()
 
 
-def install(manager, snapshot, legacy_shell=None, entry=None):
+def _retire_refresh_commands():
+    commands = getattr(Qtile, "_commands", None)
+    if isinstance(commands, dict):
+        updated = {k: v for k, v in commands.items() if k not in ("config_plan", "config_apply")}
+        if len(updated) != len(commands):
+            Qtile._commands = updated
+    for retired in ("config_plan", "config_apply"):
+        if hasattr(Qtile, retired):
+            delattr(Qtile, retired)
+
+
+def install(manager, legacy_shell=None):
     if not hasattr(manager, "config"):
         return
     state = get_state(manager)
-    sources = declarations.capture_running_sources(Path(manager.config.file_path).parent, entry)
     if state.get("reload_active") and getattr(manager, "_state", None):
         raise RuntimeError("Refusing config evaluation during an active rebuild")
     patches.check_compatible(manager)
@@ -204,12 +179,6 @@ def install(manager, snapshot, legacy_shell=None, entry=None):
     scratchpads.upgrade_shell(manager)
     patches.install(manager)
     _install_commands()
-    # Preflight evaluation must not commit new defaults over the running config.
-    if state["installed"]:
-        state["candidate_declarations"] = snapshot
-        state["candidate_sources"] = sources
-    else:
-        state["declarations"], state["source_digest"] = snapshot, sources
     state["installed"] = True
     if not getattr(manager, "no_spawn", True) or getattr(manager, "_state", None):
         state["initializing"] = True
@@ -221,7 +190,7 @@ def install_hooks(manager):
     _unsubscribe_owned(manager)
     for event, callback in (
         ("startup", on_startup), ("startup_complete", on_startup_complete),
-        ("startup_once", startup_once), ("setgroup", desktop.show_browser_tabs),
+        ("startup_once", startup_once),
         ("client_new", before_window_created), ("client_managed", after_window_created),
         ("client_killed", window_killed), ("client_focus", client_focused),
     ):
@@ -231,11 +200,10 @@ def install_hooks(manager):
 def on_startup():
     manager = qtile
     state = get_state(manager)
-    if "candidate_declarations" in state:
-        state["declarations"] = state.pop("candidate_declarations")
-        state["source_digest"] = state.pop("candidate_sources")
+    for retired in ("declarations", "source_digest", "candidate_declarations", "candidate_sources"):
+        state.pop(retired, None)
+    _retire_refresh_commands()
     bindings.enable_key_release_events(manager)
-    desktop.initialize_browser_tabs(manager)
     state["initializing"] = False
     if state["reload_snapshot"] is None:
         scratchpads.recover_windows(manager)

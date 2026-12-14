@@ -2,7 +2,6 @@
 """Offline regression coverage against the installed Qtile lifecycle."""
 
 import importlib
-import json
 import sys
 import unittest
 from types import SimpleNamespace
@@ -714,12 +713,10 @@ class ReloadLifecycleTest(unittest.TestCase):
             self.assertTrue(hook_counts())
             callbacks = hook.subscriptions.get("qtile", {})
             installed_runtime = self.fixture.module("runtime")
-            installed_desktop = self.fixture.module("desktop")
             for event, callback in (
                 ("startup", installed_runtime.on_startup),
                 ("client_managed", installed_runtime.after_window_created),
                 ("client_killed", installed_runtime.window_killed),
-                ("setgroup", installed_desktop.show_browser_tabs),
                 ("client_focus", installed_runtime.client_focused),
             ):
                 self.assertIn(callback, callbacks.get(event, []), event)
@@ -749,34 +746,31 @@ class ReloadLifecycleTest(unittest.TestCase):
         self.assertFalse(any(event[0] == "spawn" for event in self.manager.trace))
         self.assertEqual(window_effects(self.manager), [])
 
-    def test_registered_plan_apply_commands_survive_reload_with_native_argument_lifting(self):
-        from libqtile.command.interface import IPCCommandServer, SUCCESS
-        # FakeManager's subclass command cache predates runtime installation; the
-        # production object is Qtile itself, whose command table is updated here.
-        self.manager._commands = Qtile._commands
-        server = IPCCommandServer(self.manager)
-        self.manager.locked = False
-        previous = None
-        for generation in range(3):
-            if generation:
-                self.manager.reload_config()
-            runtime = self.fixture.module("runtime")
+    def test_retired_refresh_commands_are_removed_and_reload_command_survives(self):
+        # Simulate upgrading from a live Qtile process that exposed the retired refresh commands.
+        Qtile.config_plan = lambda self: None
+        Qtile.config_apply = lambda self, digest: None
+        Qtile._commands = {**getattr(Qtile, "_commands", {}),
+                           "config_plan": Qtile.config_plan,
+                           "config_apply": Qtile.config_apply}
+        state = self.runtime.get_state(self.manager)
+        state["declarations"] = {"dropdowns": []}
+        state["source_digest"] = {"legacy": "0"}
+        # A rejected preflight reload must not strip the running process's commands prematurely.
+        with mock.patch.object(self.manager.config, "validate", side_effect=ValueError("bad")):
+            self.manager.reload_config()
+        self.assertIn("config_plan", Qtile._commands)
+        self.assertTrue(hasattr(Qtile, "config_plan"))
+        for _ in range(2):
+            self.manager.reload_config()
             self.manager._commands = Qtile._commands
-            for name in ("config_plan", "config_apply"):
-                self.assertIn(name, self.manager.commands())
-                self.assertIs(self.manager.command(name), getattr(runtime, name))
-            self.assertIs(runtime.config_apply.__annotations__["expected_digest"], str)
-            if previous is not None:
-                self.assertIsNot(self.manager.command("config_apply"), previous)
-            previous = self.manager.command("config_apply")
-            status, plan = server.call(([], "config_plan", (), {}, True))
-            self.assertEqual(status, SUCCESS, plan)
-            self.assertTrue(plan["ok"], plan)
-            status, result = server.call(([], "config_apply", (plan["source_digest"],), {}, True))
-            self.assertEqual(status, SUCCESS, result)
-            self.assertTrue(result["ok"], result)
-            self.assertFalse(result["changed"])
-            json.dumps(result)
+            for retired in ("config_plan", "config_apply"):
+                self.assertNotIn(retired, self.manager.commands())
+                self.assertFalse(hasattr(Qtile, retired))
+            for legacy_key in ("declarations", "source_digest"):
+                self.assertNotIn(legacy_key, state)
+            for expected in ("reload_config", "prepare_ordinary_window", "activate_ordinary_window"):
+                self.assertIn(expected, self.manager.commands())
 
     def test_full_reload_loads_once_and_reinstalls_exact_hooks_after_native_clear(self):
         from libqtile.confreader import Config
@@ -809,12 +803,10 @@ class ReloadLifecycleTest(unittest.TestCase):
             self.manager.reload_config()
         self.assertEqual(events, ["load", "clear", "install"])
         runtime = self.fixture.module("runtime")
-        desktop = self.fixture.module("desktop")
         self.assertEqual(hook.subscriptions.get("qtile", {}), {
             "startup": [runtime.on_startup],
             "startup_complete": [runtime.on_startup_complete],
             "startup_once": [runtime.startup_once],
-            "setgroup": [desktop.show_browser_tabs],
             "client_new": [runtime.before_window_created],
             "client_managed": [runtime.after_window_created],
             "client_killed": [runtime.window_killed],
@@ -851,7 +843,6 @@ class ReloadLifecycleTest(unittest.TestCase):
             self.assertFalse(state["reload_active"])
             self.assertIn("offline backend failed", state["reload_failure"])
             self.assertIsNotNone(state["reload_snapshot"])
-            self.assertFalse(self.fixture.module("declarations").plan(self.manager)["ok"])
             self.manager.trace.clear()
             self.manager.reload_config()
         self.assertEqual(calls, ["rebuild", "rebuild"])

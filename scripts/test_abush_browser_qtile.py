@@ -69,25 +69,29 @@ def load_browser_config(namespace):
 
 
 class QtileConfigTest(unittest.TestCase):
-    def test_group_c_uses_max_with_native_top_tabs(self):
+    def test_no_native_top_tabs_and_group_c_is_ordinary(self):
         with OfflineQtile() as fixture:
             config = fixture.load()
             group = next(group for group in config.groups if group.name == "c")
-            self.assertEqual(group.layouts[0].name, "max")
-            top = config.screens[0].top
-            task_list = top.widgets[0]
-            self.assertEqual((top.size, task_list.highlight_method, task_list.font,
-                              task_list.fontsize, task_list.padding_y),
-                             (44, "block", "Ubuntu Mono", 32, 2))
-            show = mock.Mock()
-            screen = SimpleNamespace(top=SimpleNamespace(show=show),
-                                     group=SimpleNamespace(name="c"))
-            manager = SimpleNamespace(screens=[screen])
+            self.assertEqual(group.layouts, [])
+            self.assertIsNone(group.layout)
+            screen = config.screens[0]
+            self.assertIsNone(screen.top)
+            self.assertIsNone(screen.bottom)
+            self.assertIsNone(screen.left)
+            self.assertIsNone(screen.right)
             desktop = fixture.module("desktop")
-            desktop.initialize_browser_tabs(manager)
-            screen.group.name = "f"
-            desktop.show_browser_tabs(manager)
-            self.assertEqual(show.call_args_list, [mock.call(True), mock.call(False)])
+            self.assertFalse(hasattr(desktop, "show_browser_tabs"))
+            self.assertFalse(hasattr(desktop, "initialize_browser_tabs"))
+            c_keys = {
+                tuple(sorted(key.modifiers))
+                for key in config.keys
+                if key.key == "c" and "control" in key.modifiers and "mod1" in key.modifiers
+            }
+            self.assertEqual(
+                c_keys,
+                {("control", "mod1"), ("control", "mod1", "shift")},
+            )
 
     def test_no_managed_gate_routing_or_control_initialized(self):
         source = "\n".join(path.read_text() for path in
@@ -97,6 +101,7 @@ class QtileConfigTest(unittest.TestCase):
             "install_abush_premap_gate", "ABUSH_CANDIDATE_WINDOWS", "ABUSH_CANDIDATE_LEASES",
             "claim_abush_browser_candidate", "place_abush_browser", "recover_abush_browsers",
             "reclassify_abush_browser", "prevent_abush_browser_focus_steal", "__ABUSH_BIND__",
+            "show_browser_tabs", "initialize_browser_tabs", "TaskList",
         ):
             self.assertNotIn(retired, source)
         root = type("OfflineQtile", (), {"_commands": {"unrelated": object()}})

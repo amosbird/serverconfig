@@ -1,14 +1,10 @@
-"""Pure desktop declarations and explicitly subscribed taskbar callbacks."""
+"""Pure desktop declarations."""
 
-import sys
-
-from libqtile import bar, layout, qtile, widget
+from libqtile import layout
 from libqtile.config import Group, Match, MatchAny, Rule, ScratchPad, Screen
 
 from . import declarations, patches
 
-
-__source_code__ = sys._getframe().f_code
 
 follow_mouse_focus = False
 bring_front_click = "floating_only"
@@ -27,9 +23,8 @@ def build_desktop(snapshot):
         ScratchPad("scratchpad", declarations.build_dropdowns(snapshot)),
         Group("h"),
         Group("2", layout="max"),
-        Group("c", layouts=[layout.Max()]),
     ]
-    groups.extend(Group(name) for name in ["w", "e", "d", "f", "v", "n", "i", "o"])
+    groups.extend(Group(name) for name in ["w", "e", "d", "f", "v", "n", "i", "o", "c"])
     dgroups_app_rules = [
         Rule(Match(wm_class="kitty", title="local"), group="e"),
         Rule(Match(wm_class="kitty", title="work"), group="v"),
@@ -39,24 +34,7 @@ def build_desktop(snapshot):
         Rule(Match(wm_class="Google-chrome"), group="f"),
     ]
     layouts = [layout.MonadTall(border_width=0), layout.Max()]
-    screens = [
-        Screen(
-            top=bar.Bar(
-                [
-                    widget.TaskList(
-                        borderwidth=0,
-                        font="Ubuntu Mono",
-                        fontsize=32,
-                        highlight_method="block",
-                        padding_x=8,
-                        padding_y=2,
-                        rounded=False,
-                    ),
-                ],
-                44,
-            )
-        )
-    ]
+    screens = [Screen()]
     floating_border_colors = patches.ConditionalBorderColor(
         default="#FFB300",
         matches=[
@@ -109,14 +87,3 @@ def build_desktop(snapshot):
         "auto_minimize": auto_minimize,
         "wmname": wmname,
     }
-
-
-def show_browser_tabs(manager=None):
-    manager = qtile if manager is None else manager
-    for screen in manager.screens:
-        if screen.top is not None:
-            screen.top.show(screen.group.name == "c")
-
-
-def initialize_browser_tabs(manager=None):
-    show_browser_tabs(manager)

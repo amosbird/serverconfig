@@ -4,12 +4,18 @@ import importlib
 import importlib.util
 import pathlib
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from libqtile.config import DropDown, Match, MatchAny
+
 from qtile_test_support import FakeWindow, OfflineQtile, hook_counts, window_effects
 
-CONFIG = pathlib.Path(__file__).resolve().parents[1] / ".config/qtile/config.py"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CONFIG = ROOT / ".config/qtile/config.py"
+TEMP_ROOT = ROOT / ".tmp"
 
 
 class QtileConfigTest(unittest.TestCase):
@@ -69,7 +75,11 @@ class QtileConfigTest(unittest.TestCase):
             for name, value in expected.items():
                 self.assertEqual(getattr(config, name), value, name)
             self.assertEqual([group.name for group in config.groups],
-                             ["scratchpad", "h", "2", "c", "w", "e", "d", "f", "v", "n", "i", "o"])
+                             ["scratchpad", "h", "2", "w", "e", "d", "f", "v", "n", "i", "o", "c"])
+            self.assertIsNone(config.screens[0].top)
+            super_zero = [key for key in config.keys if key.key == "0" and "mod4" in key.modifiers]
+            self.assertEqual([tuple(sorted(key.modifiers)) for key in super_zero], [("mod4",)])
+            self.assertEqual(super_zero[0].commands[0].name, "reload_config")
             dropdowns = config.groups[0].dropdowns
             self.assertEqual([dd.name for dd in dropdowns], [
                 "ioa", "tdesktop", "webchat", "chatgpt", "bookmarks", "stardict", "stalonetray",
@@ -190,6 +200,74 @@ class QtileConfigTest(unittest.TestCase):
             self.assertEqual(events, [("hide", NormalState, [42])])
             patches.new_unhide(ordinary)
             self.assertEqual(events[-1], ("unhide", NormalState, [42]))
+
+    def test_scratchpad_declarations_matchers_and_schema_validation(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            declarations = fixture.module("declarations")
+            source_path = CONFIG.parent / "scratchpads.toml"
+            source = source_path.read_text()
+
+            dropdowns = declarations.build_dropdowns(declarations.load())
+            self.assertTrue(all(isinstance(dd, DropDown) for dd in dropdowns))
+
+            matches = declarations.build_matches(declarations.load())
+            self.assertIsInstance(matches["ioa"], Match)
+            self.assertIsInstance(matches["bookmarks"], MatchAny)
+            for name, field, value in [
+                ("ioa", "title", "iOA"),
+                ("tdesktop", "wm_class", "TelegramDesktop"),
+                ("webchat", "wm_class", "webchat"),
+                ("chatgpt", "wm_class", "chatgpt"),
+                ("stardict", "title", "stardict"),
+                ("stalonetray", "title", "stalonetray"),
+                ("bookmarks", "wm_class", "bookmark-manager"),
+                ("bookmarks", "wm_instance_class",
+                 "aocepclkpgckjeikiphffdlileoaceec__bookmarks.html"),
+                ("bookmarks", "wm_instance_class",
+                 "jpgfhlaplofoaempbhliigmjbpofeghk__bookmarks.html"),
+            ]:
+                with self.subTest(name=name, value=value):
+                    def window(text):
+                        return SimpleNamespace(
+                            name=text if field == "title" else "other",
+                            get_wm_class=lambda: (text, "other")
+                            if field == "wm_instance_class"
+                            else ("other", text) if field == "wm_class" else ("other", "other"),
+                        )
+                    self.assertTrue(matches[name].compare(window(value)))
+                    self.assertFalse(matches[name].compare(window(value + "-extra")))
+
+            TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="qtile-decl-test-", dir=TEMP_ROOT) as tmp:
+                path = pathlib.Path(tmp) / "scratchpads.toml"
+                invalid_variants = [
+                    source + "#" * (64 * 1024),
+                    source.replace('command = "tray"', 'command = "' + "x" * 4097 + '"'),
+                    source.replace('match = [{title = "iOA"}]',
+                                   'match = [' + ','.join('{title = "iOA"}' for _ in range(17))
+                                   + ']'),
+                    source + "\n[broken",
+                    source.replace("x = 0.26", "x = true"),
+                    source.replace("x = 0.26", "x = nan"),
+                    source.replace("x = 0.26", "x = inf"),
+                    source.replace("x = 0.26", "x = -0.1"),
+                    source.replace("height = 0.35", "height = 0.0"),
+                    source.replace("opacity = 1.0", "opacity = 1.1"),
+                    source.replace("warp_pointer = true", 'warp_pointer = "true"'),
+                    source.replace('name = "tdesktop"', 'name = "ioa"'),
+                    source.replace('name = "ioa"', 'name = ""'),
+                    source.replace('command = "tray"', 'command = ["tray"]'),
+                    source.replace('match = [{title = "iOA"}]', "match = []"),
+                    source.replace('title = "iOA"', 'func = "arbitrary"'),
+                    source.replace('title = "iOA"', 'title = 12'),
+                    source.replace("x = 0.26", "unknown = 3"),
+                ]
+                for index, variant in enumerate(invalid_variants):
+                    with self.subTest(invalid_index=index):
+                        path.write_text(variant)
+                        with self.assertRaises(ValueError):
+                            declarations.load(path)
 
 
 if __name__ == "__main__":

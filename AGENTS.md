@@ -23,17 +23,15 @@ focused offline regression tests for scripts and configurations live under `scri
 
 - Entry: `.config/qtile/config.py`; import-safe builders and lifecycle helpers:
   `.config/qtile/amos_qtile/`; scratchpad declarations: `scratchpads.toml`.
-- `Super+0` refreshes supported future scratchpad commands/matchers without rebuilding
-  the desktop. `Super+Shift+0` explicitly requests full reload. Changes outside that
-  refresh scope, and changed dropdowns with pending launches, must be reported rather
-  than silently falling back to full reload.
+- `Super+0` reloads the full Qtile configuration (`reload_config`), preserving
+  exact window identities, scratchpad bindings, pending launches, and layout state.
 - Validate offline, never by contacting/reloading live Qtile or manipulating existing
   windows. The fixtures block X11 and socket IPC connections. Use an outer deadline:
 
 ```bash
 PYTHONPATH=scripts timeout -s TERM -k 5s 45s python3 -B -m unittest \
   test_qtile_config test_qtile_scratchpads test_qtile_floating_colors test_qtile_volume \
-  test_bookmark_manager test_abush_browser_qtile test_qtile_reload test_qtile_refresh
+  test_bookmark_manager test_abush_browser_qtile test_qtile_reload
 ```
 
 - The reload compatibility adapter targets Qtile 0.37/X11. Recheck installed native

@@ -1,6 +1,5 @@
 """Key and mouse builders, with lifecycle-owned deferred input."""
 
-import sys
 import xcffib.xproto
 from libqtile import qtile
 from libqtile.backend.x11 import xcbq
@@ -9,8 +8,6 @@ from libqtile.lazy import lazy
 
 from . import runtime, scratchpads
 
-
-__source_code__ = sys._getframe().f_code
 
 super_r = "mod3"
 super_l = "mod4"
@@ -158,10 +155,9 @@ def build_keys():
         Key([super_l], "Home", lazy.spawn("movehome")),
         Key([super_l], "End", lazy.spawn("moveend")),
         Key([super_l], "Insert", lazy.spawn("moveinsert")),
-        Key([super_l], "Delete", lazy.spawn("lxrandr")),
+        Key([super_l], "Delete", lazy.spawn("gpulayout toggle")),
         Key([ctrl, alt], "r", lazy.spawn("rofi-runner")),
-        Key([super_l], "0", lazy.function(runtime.refresh_config)()),
-        Key([super_l, shift], "0", lazy.reload_config()),
+        Key([super_l], "0", lazy.reload_config()),
         Key([ctrl], "Escape", lazy.spawn("dunstctl close-all")),
         Key([ctrl], "Eisu_Toggle", lazy.spawn("dunstctl history-pop")),
         Key([ctrl], "F1", lazy.spawn("volume mute")),
@@ -181,10 +177,9 @@ def build_keys():
         Key([super_l], "t", lazy.spawn("theme toggle")),
     ]
     keys.append(Key([ctrl, alt, shift], "2", lazy.window.togroup("2")))
-    for name in ["w", "e", "d", "f", "v", "n", "i", "o"]:
+    for name in ["w", "e", "d", "f", "v", "n", "i", "o", "c"]:
         keys.append(Key([ctrl, alt], name, lazy.group[name].toscreen()))
         keys.append(Key([ctrl, alt, shift], name, lazy.window.togroup(name)))
-    keys.append(Key([ctrl, alt], "c", lazy.group["c"].toscreen()))
     return keys
 
 
