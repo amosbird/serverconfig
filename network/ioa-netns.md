@@ -34,7 +34,10 @@ tinyproxy 标记、源地址保护、tun0/underlay 的 MASQUERADE）、SmartDNS 
 - 命名空间内只有一条 `default via 198.18.170.1`，iOA 自己加的 tun0 路由、table 20/230、规则 1100/1200
   全部留在命名空间里，不需要 ip 拦截脚本去改写。
 - 宿主机对 veth 出来的流量做 MASQUERADE 到当前物理网卡，并强制走物理路径（不进 Tailscale 出口节点）。
-  宿主机漫游只改变 MASQUERADE 的出口地址，命名空间内的地址和路由不变，iOA 收不到地址事件。
+  同网漫游（同 SSID 与网关）只改变出口地址，命名空间内地址和路由不变，iOA 收不到地址事件；
+  跨网切换（如公司内网 ↔ 外网热点，或有线 802.1X 切换）时，`network-reconfigure` 在更新完路由和 SmartDNS 后
+  调用 `ioa-netns notify`，对 `veth-ioa-ns` 执行一次幂等的 `ip addr replace` 发出单条 `RTM_NEWADDR`，
+  唤醒 SmartGateAgent 的 `watchAddress` 立即清缓存并重拉 `INTRA`/`EXTRA` 场景（避免最长 5 分钟黑窗）。
 
 ## 流量
 

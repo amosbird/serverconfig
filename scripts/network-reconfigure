@@ -70,6 +70,8 @@ SMARTDNS_BASE="/etc/smartdns/smartdns.conf"
 IOA_RESOLVERS_DST="/etc/smartdns/ioa-resolvers.conf"
 INTRANET_RESOLVER_CACHE="/var/lib/network-reconfigure/intranet-resolvers"
 IOA_ENV_STATE="${IOA_ENV_STATE_OVERRIDE:-/run/network-reconfigure/ioa-environment}"
+IOA_NETNS_HELPER="${IOA_NETNS_HELPER_OVERRIDE:-/usr/local/lib/ioa/ioa-netns}"
+IOA_NETNS_NOTIFY_STATE="${IOA_NETNS_NOTIFY_STATE_OVERRIDE:-/run/network-reconfigure/ioa-netns-uplink}"
 UPLINK_STATE="${UPLINK_STATE_OVERRIDE:-/run/network-reconfigure/physical-uplink}"
 UPLINK_LOCALITY_STATE="${UPLINK_LOCALITY_STATE_OVERRIDE:-/run/network-reconfigure/uplink-locality}"
 # The URL a captive portal redirected us to, complete with the session token the gateway minted for
@@ -1763,6 +1765,46 @@ record_physical_uplink() {
     printf '%s\n' "$physical_uplink" > "$UPLINK_STATE"
 }
 
+# Inside netns `ioa`, veth-ioa-ns keeps a static address so host link changes never reach
+# SmartGateAgent's RTMGRP_IPV4_IFADDR watcher. On a genuine cross-network switch (different
+# gateway, SSID, or office/external underlay), emit one idempotent RTM_NEWADDR via `ioa-netns
+# notify` after routes and SmartDNS are ready so SmartGateAgent clears stale caches and re-fetches
+# INTRA/EXTRA immediately instead of waiting up to five minutes. Same-SSID/same-gateway roaming
+# keeps the same key (even across a brief offline gap), so roaming stays silent and never rebuilds
+# tun0.
+ioa_uplink_key() {
+    local ssid=''
+    if [ "$ioa_environment" = office ] && [ -n "$wired_dev" ] && [ -n "$wired_gateway" ]; then
+        printf 'office|%s|%s\n' "$wired_dev" "$wired_gateway"
+        return 0
+    fi
+    [ -n "$physical_uplink" ] || return 0
+    case "$uplink_dev" in
+        wlan* | wlp*)
+            ssid=$(iw dev "$uplink_dev" link 2>/dev/null |
+                awk -F': ' '/SSID/{print $2; exit}') || true
+            ;;
+    esac
+    printf 'external|%s|%s\n' "$physical_uplink" "$ssid"
+}
+
+notify_ioa_netns_if_uplink_changed() {
+    local key prev state_dir
+    key=$(ioa_uplink_key)
+    [ -n "$key" ] || return 0
+    prev=$(cat "$IOA_NETNS_NOTIFY_STATE" 2>/dev/null || true)
+    [ "$key" != "$prev" ] || return 0
+    if [ -x "$IOA_NETNS_HELPER" ]; then
+        if ! "$IOA_NETNS_HELPER" notify >/dev/null 2>&1; then
+            warn "cannot notify ioa namespace of uplink change ($key)"
+            return 0
+        fi
+    fi
+    state_dir=${IOA_NETNS_NOTIFY_STATE%/*}
+    mkdir -p "$state_dir" 2>/dev/null || true
+    printf '%s\n' "$key" > "$IOA_NETNS_NOTIFY_STATE" 2>/dev/null || true
+}
+
 if [ "${FORCE:-0}" != 1 ] &&
    [ "$SMARTDNS_CHANGED" -eq 0 ] &&
    [ "$(cat "$IOA_ENV_STATE" 2>/dev/null || true)" = "$ioa_environment" ] &&
@@ -1777,6 +1819,7 @@ if [ "${FORCE:-0}" != 1 ] &&
         systemctl restart smartdns 2>/dev/null || true
     fi
     record_physical_uplink
+    notify_ioa_netns_if_uplink_changed
     logger -t network-reconfigure -p daemon.info "no change ($current_state); nothing to do"
     exit 0
 fi
@@ -2032,3 +2075,4 @@ if [ "$SMARTDNS_CHANGED" -eq 1 ] ||
 fi
 record_ioa_environment
 record_physical_uplink
+notify_ioa_netns_if_uplink_changed

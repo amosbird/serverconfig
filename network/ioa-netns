@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ioa-netns — create or remove the network namespace iOA runs in.
 #
-# Usage: ioa-netns up | down | status
+# Usage: ioa-netns up | down | status | notify
 #
 # Topology: veth-ioa (host, 198.18.170.1/30) <-> veth-ioa-ns (in netns `ioa`, 198.18.170.2/30).
 # Inside the namespace there is one uplink default via the host end, so iOA sees a single uplink
@@ -197,9 +197,22 @@ status() {
     "$IP" -4 rule show pref "$RULE_STOP_PREF"
 }
 
+notify() {
+    # Wake SmartGateAgent's netlink watcher (watchAddress, RTMGRP_IPV4_IFADDR) inside the namespace
+    # when the host switches to a different physical network. Replacing the existing address emits
+    # one idempotent RTM_NEWADDR without dropping routes or removing NS_ADDR, so SmartGateAgent
+    # clears stale DNS/bad-proxy caches and re-fetches INTRA/EXTRA scene immediately instead of
+    # waiting up to five minutes for its periodic poll.
+    ns_exists || return 0
+    in_ns "$IP" link show "$NS_IF" >/dev/null 2>&1 || return 0
+    in_ns "$IP" addr replace "$NS_ADDR/$PREFIX" dev "$NS_IF"
+    log "notify: $NS ($NS_ADDR on $NS_IF)"
+}
+
 case ${1:-} in
     up) up ;;
     down) down ;;
     status) status ;;
-    *) echo "usage: $0 up|down|status" >&2; exit 2 ;;
+    notify) notify ;;
+    *) echo "usage: $0 up|down|status|notify" >&2; exit 2 ;;
 esac

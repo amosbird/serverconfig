@@ -285,6 +285,13 @@ systemctl()  {
 tailscale()  { return 1; }
 logger()     { printf '%s\n' "$*" >> WORKDIR/logger; return 0; }
 dig()        { return 9; }
+iw() {
+    if [ -r WORKDIR/iw-link ]; then
+        cat WORKDIR/iw-link
+        return 0
+    fi
+    return 1
+}
 # The captive-portal discovery probe. The fixture answers like an open network unless
 # WORKDIR/portal-redirect names a hostname, which is how a gated link is simulated without
 # a real intercepting device.
@@ -384,6 +391,8 @@ STATE_FILE_OVERRIDE=WORKDIR/last-applied
 CN_STATE_FILE_OVERRIDE=WORKDIR/cn-last-applied
 CACHE_DIR_OVERRIDE=WORKDIR/cache
 IOA_ENV_STATE_OVERRIDE=WORKDIR/ioa-environment
+IOA_NETNS_HELPER_OVERRIDE=WORKDIR/ioa-netns-helper
+IOA_NETNS_NOTIFY_STATE_OVERRIDE=WORKDIR/ioa-netns-uplink
 UPLINK_STATE_OVERRIDE=WORKDIR/physical-uplink
 UPLINK_LOCALITY_STATE_OVERRIDE=WORKDIR/uplink-locality
 UPLINK_IP_PROBE_OVERRIDE=WORKDIR/uplink-ip-probe
@@ -2057,6 +2066,139 @@ STUB
         bad "offline reconciliation left stale uplink locality state: $(cat "$WORK/uplink-locality")"
     fi
     rm -f "$WORK/uplink-ip-probe" "$WORK/uplink-ip" "$WORK/uplink-locality" "$WORK/portal-redirect"
+
+    head_ "ioa-netns uplink-change notification"
+    cat >"$WORK/ioa-netns-helper" <<'STUB'
+#!/usr/bin/env bash
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/ioa-netns-calls"
+printf 'ioa-netns:%s\n' "$*" >> "$dir/event-order"
+if [ -e "$dir/ioa-netns-fail" ]; then
+    exit 1
+fi
+STUB
+    chmod 755 "$WORK/ioa-netns-helper"
+    rm -f "$WORK/ioa-netns-uplink" "$WORK/ioa-netns-fail" "$WORK/iw-link"
+    supplicant_says Unauthorized
+    probe_verdict 0
+    ip link set enp1s0 down 2>/dev/null || true
+    ip route flush table main dev enp1s0 2>/dev/null || true
+    ip link set wlan0 up
+    ip link set wlan0 carrier on
+    ip addr replace 10.79.132.10/24 dev wlan0
+    ip route replace 10.79.132.1/32 dev wlan0 scope link
+    ip route replace default via 10.79.132.1 dev wlan0
+    printf 'Connected to aa:bb:cc:dd:ee:01 (on wlan0)\n\tSSID: Tencent-WiFi\n' > "$WORK/iw-link"
+
+    # 1. First usable uplink notifies ioa-netns once, after SmartDNS restart.
+    : > "$WORK/ioa-netns-calls"
+    : > "$WORK/event-order"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 1 ] &&
+       awk '/^systemctl:restart smartdns$/ { dns = NR } /^ioa-netns:notify$/ { n = NR } END { exit !(dns && n && dns < n) }' \
+           "$WORK/event-order"; then
+        ok "first usable uplink notifies ioa-netns once after SmartDNS restart"
+    else
+        bad "first usable uplink notify ordering failed: calls=$(cat "$WORK/ioa-netns-calls") order=$(cat "$WORK/event-order")"
+    fi
+
+    # 2. Steady-state rerun (no change) does not notify.
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    if [ ! -s "$WORK/ioa-netns-calls" ]; then
+        ok "steady-state rerun does not notify ioa-netns"
+    else
+        bad "steady-state rerun unexpectedly notified ioa-netns: $(cat "$WORK/ioa-netns-calls")"
+    fi
+
+    # 3. Same-SSID roaming (new BSSID, even across a brief offline gap) does NOT notify.
+    ip link set wlan0 carrier off
+    ip route del default dev wlan0 2>/dev/null || true
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    ip link set wlan0 carrier on
+    ip route replace default via 10.79.132.1 dev wlan0
+    printf 'Connected to aa:bb:cc:dd:ee:02 (on wlan0)\n\tSSID: Tencent-WiFi\n' > "$WORK/iw-link"
+    run_script 0 >/dev/null
+    if [ ! -s "$WORK/ioa-netns-calls" ]; then
+        ok "same-SSID/same-gateway roam (even across carrier loss) does not notify ioa-netns"
+    else
+        bad "same-SSID roam unexpectedly notified ioa-netns: $(cat "$WORK/ioa-netns-calls")"
+    fi
+
+    # 4. Cross-network switch after offline gap (office Wi-Fi -> phone hotspot) notifies once.
+    ip link set wlan0 carrier off
+    ip route del default dev wlan0 2>/dev/null || true
+    run_script 0 >/dev/null
+    ip link set wlan0 carrier on
+    ip addr replace 10.54.227.172/24 dev wlan0
+    ip route replace 10.54.227.34/32 dev wlan0 scope link
+    ip route replace default via 10.54.227.34 dev wlan0
+    printf 'Connected to ea:3e:a4:d5:4c:2f (on wlan0)\n\tSSID: abk80\n' > "$WORK/iw-link"
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 1 ]; then
+        ok "cross-network switch to new gateway/SSID notifies ioa-netns once"
+    else
+        bad "cross-network switch expected 1 notify, got: $(cat "$WORK/ioa-netns-calls")"
+    fi
+
+    # 5. Same gateway on a different SSID still notifies once.
+    printf 'Connected to 11:22:33:44:55:66 (on wlan0)\n\tSSID: HotelWiFi\n' > "$WORK/iw-link"
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 1 ]; then
+        ok "different SSID with same gateway still notifies ioa-netns once"
+    else
+        bad "different SSID expected 1 notify, got: $(cat "$WORK/ioa-netns-calls")"
+    fi
+
+    # 6. Office wired 802.1X entry (even with Wi-Fi offline and no internet on wire) notifies once,
+    #    and unplugging back to external Wi-Fi notifies once.
+    ip link set wlan0 carrier off
+    ip route del default dev wlan0 2>/dev/null || true
+    ip link set enp1s0 up
+    ip link set enp1s0 carrier on
+    ip addr replace 10.192.253.175/24 dev enp1s0
+    printf '   3 router 10.192.253.242\n   6 domain name server 10.76.9.15\n' > "$WORK/wired-lease"
+    supplicant_says Authorized
+    probe_verdict 1
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 1 ] &&
+       grep -Fxq 'office|enp1s0|10.192.253.242' "$WORK/ioa-netns-uplink"; then
+        ok "office wired 802.1X entry notifies ioa-netns even when Wi-Fi is down"
+    else
+        bad "office entry notify failed: calls=$(cat "$WORK/ioa-netns-calls") state=$(cat "$WORK/ioa-netns-uplink" 2>/dev/null || true)"
+    fi
+
+    supplicant_says Unauthorized
+    probe_verdict 0
+    ip link set enp1s0 down
+    ip link set wlan0 carrier on
+    ip route replace default via 10.54.227.34 dev wlan0
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 1 ]; then
+        ok "leaving office wired 802.1X to external Wi-Fi notifies ioa-netns once"
+    else
+        bad "office exit expected 1 notify, got: $(cat "$WORK/ioa-netns-calls")"
+    fi
+
+    # 7. Transient notify failure does not record the new key, so the next run retries.
+    printf 'Connected to 77:88:99:aa:bb:cc (on wlan0)\n\tSSID: CafeWiFi\n' > "$WORK/iw-link"
+    : > "$WORK/ioa-netns-fail"
+    : > "$WORK/ioa-netns-calls"
+    run_script 0 >/dev/null
+    rm -f "$WORK/ioa-netns-fail"
+    run_script 0 >/dev/null
+    if [ "$(grep -Fxc 'notify' "$WORK/ioa-netns-calls")" -eq 2 ] &&
+       grep -Fxq 'external|wlan0|10.54.227.34|CafeWiFi' "$WORK/ioa-netns-uplink"; then
+        ok "transient ioa-netns notify failure does not poison state and retries on next run"
+    else
+        bad "notify retry failed: calls=$(cat "$WORK/ioa-netns-calls") state=$(cat "$WORK/ioa-netns-uplink" 2>/dev/null || true)"
+    fi
+    rm -f "$WORK/ioa-netns-helper" "$WORK/ioa-netns-uplink" "$WORK/ioa-netns-calls" "$WORK/iw-link"
 
     printf '\n\033[1m%s passed, %s failed\033[0m\n' "$pass" "$fail"
     [ "$fail" -eq 0 ]

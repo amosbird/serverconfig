@@ -135,7 +135,13 @@ do
         fail=1
     fi
 done
-for domain in smartgate.oa.tencent.com sgw.woa.com ioa.tencent.com; do
+for domain in \
+    smartgate.oa.tencent.com \
+    '*-smartgate.oa.tencent.com' \
+    cloud-smartvpn.oa.tencent.com \
+    sgw.woa.com \
+    ioa.tencent.com
+do
     if [ "$(grep -Fxc "nameserver /$domain/china" network/smartdns/smartdns.conf)" -ne 1 ]; then
         echo "FAIL base SmartDNS does not map $domain exactly once to china" >&2
         fail=1
@@ -302,6 +308,19 @@ fi
 if ! grep -Fq 'IOA_ENV_STATE="${IOA_ENV_STATE_OVERRIDE:-/run/network-reconfigure/ioa-environment}"' \
         scripts/network-reconfigure; then
     echo 'FAIL office/external edges are not recorded' >&2
+    fail=1
+fi
+# Inside netns ioa, veth-ioa-ns has a fixed address so host link changes do not reach
+# SmartGateAgent's netlink watcher on their own. Cross-network switches must notify the namespace
+# after routes and SmartDNS are reconciled so SmartGateAgent refreshes INTRA/EXTRA immediately.
+if ! grep -Fq 'notify) notify ;;' network/ioa-netns ||
+   ! grep -Fq 'notify_ioa_netns_if_uplink_changed' scripts/network-reconfigure ||
+   ! awk '
+        /systemctl restart smartdns/ { final_dns = NR }
+        /^[[:space:]]*notify_ioa_netns_if_uplink_changed$/ { notify = NR }
+        END { exit !(final_dns && notify && final_dns < notify) }
+    ' scripts/network-reconfigure; then
+    echo 'FAIL cross-network uplink changes do not notify netns ioa after SmartDNS reconciliation' >&2
     fail=1
 fi
 # An exit node is a default route, so a destination that is only meaningful on the current

@@ -75,6 +75,7 @@ if [ "${IOA_NETNS_SANDBOX:-}" != 1 ]; then
     mutate no-local-specific 's/reconcile_ns_rule "\$((NS_LOCAL_PREF - 1))" iif lo lookup main suppress_prefixlength 0/:/'
     mutate uplink-metric-0 's/metric "\$NS_UPLINK_METRIC"$//'
     mutate no-veth-masquerade 's/postrouting oifname "\$HOST_IF" masquerade/postrouting oifname "$HOST_IF" accept/'
+    mutate no-notify-addr '/^notify()/,/^}/s/in_ns "\$IP" addr replace.*/:/'
     ok "mutation checks: every mutant fails an assertion"
     exit 0
 fi
@@ -330,6 +331,43 @@ netns_script up
 [ "$(from_ioa)" = "up 192.0.2.10" ] || fail "a second up broke the path"
 ok "up is idempotent"
 
+# `notify` wakes SmartGateAgent's RTMGRP_IPV4_IFADDR watcher inside the namespace with one
+# idempotent RTM_NEWADDR without removing NS_ADDR or breaking connectivity.
+notify_log=$(mktemp)
+ip netns exec ioa python3 -c '
+import os, socket, struct, sys
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+s.bind((0, 0x10))  # RTMGRP_IPV4_IFADDR
+s.settimeout(3)
+open(sys.argv[1] + ".ready", "w").close()
+types = []
+try:
+    while True:
+        data = s.recv(4096)
+        off = 0
+        while off + 16 <= len(data):
+            nlmsg_len, nlmsg_type = struct.unpack_from("IH", data, off)
+            if nlmsg_len < 16:
+                break
+            types.append(nlmsg_type)
+            off += (nlmsg_len + 3) & ~3
+        s.settimeout(0.2)
+except socket.timeout:
+    pass
+with open(sys.argv[1], "w") as f:
+    f.write(" ".join(str(t) for t in types) + "\n")
+' "$notify_log" &
+notify_pid=$!
+for _ in $(seq 1 50); do [ -e "$notify_log.ready" ] && break; sleep 0.02; done
+[ -e "$notify_log.ready" ] || fail "netlink watcher in namespace did not become ready"
+netns_script notify
+wait "$notify_pid"
+events=$(tr -d ' \n' <"$notify_log")
+rm -f "$notify_log" "$notify_log.ready"
+[ "$events" = "20" ] || fail "notify should emit exactly one RTM_NEWADDR (20), got '$events'"
+[ "$(from_ioa)" = "up 192.0.2.10" ] || fail "notify broke the namespace path"
+ok "notify emits one RTM_NEWADDR inside the namespace without disrupting the path"
+
 ip route del default via 192.0.2.1 dev wl0
 out=$(from_ioa)
 [ "$out" = "ERR EHOSTUNREACH" ] ||
@@ -383,4 +421,5 @@ left=$(
 )
 [ -z "$left" ] || fail "down left state behind: $left"
 netns_script down || fail "a second down failed"
+netns_script notify || fail "notify while down should succeed as a no-op"
 ok "down removes everything and is idempotent"
