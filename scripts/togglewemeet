@@ -2,39 +2,232 @@
 
 import os
 import signal
+import struct
 import subprocess
 import time
 
+import xcffib
+import xcffib.xproto
 from libqtile.command.client import InteractiveCommandClient
 
+WEMEET_BIN = "/opt/wemeet/bin/wemeetapp"
+MISSING_WINDOW = object()
 
-def wait_for_exit(pids, timeout):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not any(os.path.exists(f"/proc/{pid}") for pid in pids):
+
+def read_proc_status(pid, proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, str(pid), "status"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    fields = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        fields[key] = value.strip()
+    if "Name" not in fields or "State" not in fields:
+        return None
+    try:
+        ppid = int(fields.get("PPid", "0"))
+    except ValueError:
+        ppid = 0
+    nspids = []
+    for token in fields.get("NSpid", "").split():
+        try:
+            nspids.append(int(token))
+        except ValueError:
+            pass
+    if not nspids:
+        nspids = [pid]
+    return {
+        "pid": pid,
+        "name": fields["Name"],
+        "state": fields["State"],
+        "ppid": ppid,
+        "nspids": nspids,
+        "inner_pid": nspids[-1],
+        "zombie": fields["State"].startswith("Z"),
+    }
+
+
+def read_proc_cmdline(pid, proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    return [arg.decode("utf-8", errors="replace") for arg in raw.split(b"\0") if arg]
+
+
+def scan_wemeet_processes(proc_root="/proc"):
+    procs = {}
+    children = {}
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return set(), set()
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        info = read_proc_status(pid, proc_root=proc_root)
+        if info is None:
+            continue
+        procs[pid] = info
+        children.setdefault(info["ppid"], []).append(pid)
+
+    live_inner_pids = set()
+    cleanup_roots = set()
+
+    for pid, info in procs.items():
+        if info["zombie"]:
+            continue
+        if info["name"] == "wemeetapp":
+            live_inner_pids.add(info["inner_pid"])
+            cleanup_roots.add(pid)
+            parent = procs.get(info["ppid"])
+            if parent is not None and not parent["zombie"] and parent["name"] == "bwrap":
+                cleanup_roots.add(parent["pid"])
+        elif info["name"] == "bwrap":
+            cmdline = read_proc_cmdline(pid, proc_root=proc_root)
+            if WEMEET_BIN in cmdline:
+                cleanup_roots.add(pid)
+
+    cleanup_pids = set()
+    visited = set()
+    queue = list(cleanup_roots)
+    while queue:
+        current = queue.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        info = procs.get(current)
+        if info is not None and not info["zombie"]:
+            cleanup_pids.add(current)
+        for child in children.get(current, ()):
+            if child not in visited:
+                queue.append(child)
+
+    return live_inner_pids, cleanup_pids
+
+
+def get_window_pids(window_ids):
+    valid_ids = [wid for wid in window_ids if isinstance(wid, int)]
+    if not valid_ids:
+        return {}
+    conn = None
+    try:
+        conn = xcffib.connect()
+        atom = conn.core.InternAtom(False, len("_NET_WM_PID"), "_NET_WM_PID").reply().atom
+        result = {}
+        for wid in valid_ids:
+            try:
+                reply = conn.core.GetProperty(
+                    False, wid, atom, xcffib.xproto.Atom.CARDINAL, 0, 1
+                ).reply()
+            except xcffib.xproto.WindowError:
+                result[wid] = MISSING_WINDOW
+                continue
+            except Exception:
+                result[wid] = None
+                continue
+            if reply.format == 32 and reply.value_len >= 1:
+                result[wid] = struct.unpack("<I", bytes(reply.value.buf())[:4])[0]
+            else:
+                result[wid] = None
+        return result
+    except Exception:
+        return {wid: None for wid in valid_ids}
+    finally:
+        if conn is not None:
+            conn.disconnect()
+
+
+def has_live_wemeet_window(wemeet_windows, live_inner_pids, window_pid_lookup=get_window_pids):
+    if not wemeet_windows or not live_inner_pids:
+        return False
+    window_ids = [window.get("id") for window in wemeet_windows]
+    pid_by_window = window_pid_lookup(window_ids)
+    for window in wemeet_windows:
+        wid = window.get("id")
+        if wid not in pid_by_window:
             return True
-        time.sleep(0.05)
+        window_pid = pid_by_window[wid]
+        if window_pid is MISSING_WINDOW:
+            continue
+        if window_pid is None or window_pid in live_inner_pids:
+            return True
     return False
 
 
-client = InteractiveCommandClient()
-# Qtile must make the group visible before Wemeet creates or remaps its Qt surfaces.
-client.group["2"].toscreen()
+def is_pid_alive(pid, proc_root="/proc"):
+    info = read_proc_status(pid, proc_root=proc_root)
+    return info is not None and not info["zombie"]
 
-windows = client.windows()
-has_window = any("wemeetapp" in (window.get("wm_class") or []) for window in windows)
-process = subprocess.run(
-    ["pgrep", "-x", "wemeetapp"], capture_output=True, text=True
-)
-if not has_window and process.returncode == 0:
-    pids = list(map(int, process.stdout.split()))
-    for pid in pids:
-        os.kill(pid, signal.SIGTERM)
-    if not wait_for_exit(pids, timeout=3):
-        for pid in pids:
-            if os.path.exists(f"/proc/{pid}"):
-                os.kill(pid, signal.SIGKILL)
-    time.sleep(0.2)
 
-if not has_window or process.returncode != 0:
-    subprocess.Popen(["wemeet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def wait_for_exit(pids, timeout, proc_root="/proc", sleep_fn=time.sleep):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(is_pid_alive(pid, proc_root=proc_root) for pid in pids):
+            return True
+        sleep_fn(0.05)
+    return not any(is_pid_alive(pid, proc_root=proc_root) for pid in pids)
+
+
+def terminate_processes(
+    pids,
+    kill_fn=os.kill,
+    proc_root="/proc",
+    sleep_fn=time.sleep,
+):
+    ordered = sorted(pids, reverse=True)
+    for pid in ordered:
+        try:
+            kill_fn(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if not wait_for_exit(ordered, timeout=3, proc_root=proc_root, sleep_fn=sleep_fn):
+        for pid in ordered:
+            if is_pid_alive(pid, proc_root=proc_root):
+                try:
+                    kill_fn(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        wait_for_exit(ordered, timeout=1, proc_root=proc_root, sleep_fn=sleep_fn)
+    sleep_fn(0.2)
+
+
+def toggle_wemeet(
+    client=None,
+    proc_root="/proc",
+    window_pid_lookup=get_window_pids,
+    kill_fn=os.kill,
+    popen_fn=subprocess.Popen,
+    sleep_fn=time.sleep,
+):
+    if client is None:
+        client = InteractiveCommandClient()
+    # Qtile must make the group visible before Wemeet creates or remaps its Qt surfaces.
+    client.group["2"].toscreen()
+
+    windows = client.windows()
+    wemeet_windows = [
+        window for window in windows if "wemeetapp" in (window.get("wm_class") or [])
+    ]
+    live_inner_pids, cleanup_pids = scan_wemeet_processes(proc_root=proc_root)
+    has_live_window = has_live_wemeet_window(
+        wemeet_windows, live_inner_pids, window_pid_lookup=window_pid_lookup
+    )
+
+    if not has_live_window:
+        if cleanup_pids:
+            terminate_processes(
+                cleanup_pids, kill_fn=kill_fn, proc_root=proc_root, sleep_fn=sleep_fn
+            )
+        popen_fn(["wemeet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    toggle_wemeet()
