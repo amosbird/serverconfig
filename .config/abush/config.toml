@@ -1,4 +1,5 @@
-model = "copilot/gpt-5.6-sol-fast"
+model = "copilot/gemini-4-neon"
+effort = "high"
 agent = "coder"
 
 [auto_summary]
@@ -51,3 +52,6 @@ disabled = true
 [mcp.pipeline-server.env]
 ZHIYAN_TOKEN = "$ZHIYAN_TOKEN"
 ZHIYAN_UID = "$ZHIYAN_UID"
+
+[subagents]
+external_allowlist = ["cursor"]
