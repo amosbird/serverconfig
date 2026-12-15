@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 
+export DESKTOPINTEGRATION=1
 exec /opt/telegram/Telegram -- "$@"

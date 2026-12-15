@@ -93,7 +93,8 @@ class QtileConfigTest(unittest.TestCase):
             self.assertEqual([(dd.command, dd.on_focus_lost_hide, dd.warp_pointer)
                               for dd in dropdowns], [
                 ("systemctl --user start ioagui.service", True, True),
-                ("/opt/telegram/Telegram", False, True), ("runchat", False, True),
+                ("env DESKTOPINTEGRATION=1 /opt/telegram/Telegram", False, True),
+                ("runchat", False, True),
                 ("runai", False, True), ("bookmark-manager", False, True),
                 ("kitty -T stardict -e dict.sh", True, True), ("tray", True, True)])
 

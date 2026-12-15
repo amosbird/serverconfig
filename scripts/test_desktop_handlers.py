@@ -78,6 +78,9 @@ class DesktopRegistrationTest(unittest.TestCase):
         entry = parse_desktop(APPS_DIR / "org.telegram.desktop.desktop")["Desktop Entry"]
         self.assertNotEqual(entry.get("DBusActivatable"), "true")
         self.assertEqual(entry.get("TryExec"), "/opt/telegram/Telegram")
+        # Must match Telegram's base::Platform::CheckUrlScheme() verbatim so
+        # RegisterUrlScheme() does not overwrite ~/.config/mimeapps.list.
+        self.assertEqual(entry.get("Exec"), "/opt/telegram/Telegram -- %u")
 
     def test_mimeapps_does_not_reference_generated_telegram_desktop(self):
         mimeapps = parse_desktop(MIMEAPPS)

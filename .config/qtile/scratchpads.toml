@@ -14,7 +14,7 @@ warp_pointer = true
 
 [[dropdowns]]
 name = "tdesktop"
-command = "/opt/telegram/Telegram"
+command = "env DESKTOPINTEGRATION=1 /opt/telegram/Telegram"
 match = [{wm_class = "TelegramDesktop"}]
 x = 0.1
 y = 0.1

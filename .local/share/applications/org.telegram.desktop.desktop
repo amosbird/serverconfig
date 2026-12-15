@@ -2,7 +2,7 @@
 Name=Telegram Desktop
 Comment=Official desktop version of Telegram messaging app
 TryExec=/opt/telegram/Telegram
-Exec=/home/amos/scripts/tdesktop-open %u
+Exec=/opt/telegram/Telegram -- %u
 Icon=telegram
 Terminal=false
 StartupWMClass=TelegramDesktop
