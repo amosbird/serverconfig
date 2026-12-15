@@ -55,22 +55,57 @@ cat >"$base" <<'JSON'
             {
                 "type": "https",
                 "tag": "remote",
-                "server": "dns.google",
+                "server": "8.8.8.8",
                 "path": "/dns-query",
-                "domain_resolver": "local",
+                "tls": {
+                    "server_name": "dns.google"
+                },
                 "detour": "tailscale-out"
+            },
+            {
+                "type": "tailscale",
+                "tag": "tailscale-dns",
+                "endpoint": "tailscale-out",
+                "accept_default_resolvers": false,
+                "accept_search_domain": true
             }
         ],
         "rules": [
             {
+                "preferred_by": "tailscale-dns",
+                "action": "route",
+                "server": "tailscale-dns"
+            },
+            {
+                "rule_set": "geosite-geolocation-!cn",
+                "action": "route",
+                "server": "remote"
+            },
+            {
+                "domain_suffix": ["recaptcha.net", "app-measurement.com"],
+                "action": "route",
+                "server": "remote"
+            },
+            {
                 "action": "evaluate",
                 "server": "local",
                 "tag": "local-response",
-                "timeout": "500ms"
+                "timeout": "1500ms"
             },
             {
                 "match_response": "local-response",
                 "rule_set": "geoip-cn",
+                "action": "respond",
+                "race": true
+            },
+            {
+                "match_response": "local-response",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "100.64.0.0/10"
+                ],
                 "action": "respond",
                 "race": true
             },
@@ -84,7 +119,7 @@ cat >"$base" <<'JSON'
         "strategy": "ipv4_only",
         "optimistic": {
             "enabled": true,
-            "timeout": "3d"
+            "timeout": "10m"
         }
     },
     "http_clients": [
@@ -105,8 +140,8 @@ cat >"$base" <<'JSON'
     "inbounds": [
         {
             "type": "tun",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-            "mtu": 1400,
+            "address": ["172.19.0.1/30"],
+            "mtu": 1280,
             "auto_route": true,
             "stack": "gvisor"
         }
@@ -124,15 +159,52 @@ cat >"$base" <<'JSON'
                 "rules": [{ "protocol": "dns" }, { "port": 53 }],
                 "action": "hijack-dns"
             },
+            {
+                "ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
+                "outbound": "tailscale-out"
+            },
+            {
+                "preferred_by": "tailscale-out",
+                "outbound": "tailscale-out"
+            },
             { "ip_is_private": true, "outbound": "direct" },
-            { "rule_set": "geoip-cn", "outbound": "direct" }
+            {
+                "rule_set": "geosite-geolocation-!cn",
+                "network": "udp",
+                "port": 443,
+                "action": "reject"
+            },
+            {
+                "domain_suffix": ["recaptcha.net", "app-measurement.com"],
+                "network": "udp",
+                "port": 443,
+                "action": "reject"
+            },
+            {
+                "rule_set": "geosite-geolocation-!cn",
+                "outbound": "tailscale-out"
+            },
+            {
+                "domain_suffix": ["recaptcha.net", "app-measurement.com"],
+                "outbound": "tailscale-out"
+            },
+            { "rule_set": "geoip-cn", "outbound": "direct" },
+            { "network": "udp", "port": 443, "action": "reject" },
+            { "protocol": "quic", "action": "reject" }
         ],
         "rule_set": [
             {
                 "type": "remote",
+                "tag": "geosite-geolocation-!cn",
+                "format": "binary",
+                "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
+                "http_client": "rule-set-direct"
+            },
+            {
+                "type": "remote",
                 "tag": "geoip-cn",
                 "format": "binary",
-                "url": "https://github.com/SagerNet/sing-geoip/raw/rule-set/geoip-cn.srs",
+                "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
                 "http_client": "rule-set-direct"
             }
         ],
