@@ -269,6 +269,55 @@ class QtileConfigTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             declarations.load(path)
 
+    def test_reconcile_current_screen_recovers_removed_screen_and_hides_ghost_group(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            runtime = fixture.module("runtime")
+            win_h = SimpleNamespace(name="kitty")
+            group_h = SimpleNamespace(
+                name="h", screen=None, current_window=win_h,
+                hide=mock.Mock(), focus=mock.Mock(),
+            )
+            group_2 = SimpleNamespace(
+                name="2", screen=None, current_window=SimpleNamespace(name="wemeet"),
+                hide=mock.Mock(), focus=mock.Mock(),
+            )
+            def hide_group_2():
+                group_2.screen = None
+            group_2.hide.side_effect = hide_group_2
+
+            class AliasingScreen:
+                """Mimics Qtile 0.37 Screen.__eq__ matching by Output identity."""
+
+                def __init__(self, index, group, output):
+                    self.index = index
+                    self.group = group
+                    self.output = output
+
+                def __eq__(self, other):
+                    return isinstance(other, AliasingScreen) and self.output == other.output
+
+            s0 = AliasingScreen(0, group_h, "DP-0")
+            s1 = AliasingScreen(1, group_2, "DP-0")
+            self.assertEqual(s1, s0)
+            self.assertIn(s1, [s0])  # Why Qtile's own ``group.screen in self.screens`` fails.
+            group_h.screen = s0
+            group_2.screen = s1
+
+            # Simulate Qtile 0.37 dropping s1 from manager.screens while reusing s0 for DP-0.
+            manager = SimpleNamespace(
+                screens=[s0],
+                groups=[group_h, group_2],
+                current_screen=s1,
+            )
+            runtime.reconcile_current_screen(manager)
+
+            self.assertIs(manager.current_screen, s0)
+            group_2.hide.assert_called_once_with()
+            self.assertIsNone(group_2.screen)
+            group_h.hide.assert_not_called()
+            group_h.focus.assert_called_once_with(win_h, warp=False)
+
 
 if __name__ == "__main__":
     unittest.main()

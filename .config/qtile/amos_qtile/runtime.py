@@ -191,6 +191,7 @@ def install_hooks(manager):
     for event, callback in (
         ("startup", on_startup), ("startup_complete", on_startup_complete),
         ("startup_once", startup_once),
+        ("screens_reconfigured", on_screens_reconfigured),
         ("client_new", before_window_created), ("client_managed", after_window_created),
         ("client_killed", window_killed), ("client_focus", client_focused),
     ):
@@ -210,6 +211,36 @@ def on_startup():
     # Delay focus-lost subscriptions until native state/core reconstruction has finished.
     if not state["reload_active"]:
         finish_reload(manager)
+
+
+def reconcile_current_screen(manager):
+    """Work around Qtile 0.37 Screen.__eq__ aliasing and stale current_screen after reconfigure.
+
+    When shrinking from multi-monitor to single-monitor, Qtile reuses screen 0 for
+    the surviving Output while a removed screen 1 still holds that same Output.
+    Because Screen.__eq__ compares Output, ``s1 in manager.screens`` is True and
+    reconfigure_screens() leaves s1's group mapped on top of screen 0. Use object
+    identity and verify ``screen.group is group``.
+    """
+    screens = getattr(manager, "screens", None) or []
+    if not screens:
+        return
+    live_ids = {id(screen) for screen in screens}
+    for group in getattr(manager, "groups", ()):
+        screen = group.screen
+        if screen is not None and (id(screen) not in live_ids or screen.group is not group):
+            group.hide()
+    if id(getattr(manager, "current_screen", None)) not in live_ids:
+        manager.current_screen = screens[0]
+        hook.fire("current_screen_change")
+        hook.fire("setgroup")
+        group = screens[0].group
+        if group is not None:
+            group.focus(getattr(group, "current_window", None), warp=False)
+
+
+def on_screens_reconfigured():
+    reconcile_current_screen(qtile)
 
 
 def on_startup_complete():

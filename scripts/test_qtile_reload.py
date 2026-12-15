@@ -715,6 +715,7 @@ class ReloadLifecycleTest(unittest.TestCase):
             installed_runtime = self.fixture.module("runtime")
             for event, callback in (
                 ("startup", installed_runtime.on_startup),
+                ("screens_reconfigured", installed_runtime.on_screens_reconfigured),
                 ("client_managed", installed_runtime.after_window_created),
                 ("client_killed", installed_runtime.window_killed),
                 ("client_focus", installed_runtime.client_focused),
@@ -807,6 +808,7 @@ class ReloadLifecycleTest(unittest.TestCase):
             "startup": [runtime.on_startup],
             "startup_complete": [runtime.on_startup_complete],
             "startup_once": [runtime.startup_once],
+            "screens_reconfigured": [runtime.on_screens_reconfigured],
             "client_new": [runtime.before_window_created],
             "client_managed": [runtime.after_window_created],
             "client_killed": [runtime.window_killed],
