@@ -470,6 +470,44 @@ const cases = [
         assert.match(document.getElementById("error").textContent, /consent failed/);
         assert.match(document.getElementById("workbenches").children[0].textContent, /preparing/);
     }],
+    ["closing a personal tab during isolation, placement, or worker restore never leaves No tab advisory error", async () => {
+        const f = fixture({globalAutomation: true}); await physicalReady(f);
+        const advisories = [];
+        f.executor.onAdvisoryError = error => advisories.push(error.message);
+        const work = f.executor.recordFor("remote");
+        // 1) Tab disappears before tabs.get during newPersonalCandidate / positionNewPersonalTab
+        f.hooks["tabs.get"] = async tabId => {
+            if (tabId !== work.tab_id) throw new Error(`No tab with id: ${tabId}.`);
+        };
+        const ephemeral = await f.api.tabs.create({windowId: 1, url: "https://ephemeral.test/", active: true});
+        await settle(); await f.executor.presentationTail.catch(() => {});
+        delete f.hooks["tabs.get"];
+        assert.equal(f.executor.lastError, null);
+        assert.equal(f.executor.personalCandidates.has(ephemeral.id), false);
+        assert.deepEqual(advisories, []);
+        // 2) Tab disappears before tabs.move during positionNewPersonalTab
+        f.hooks["tabs.move"] = async tabId => { throw new Error(`No tab with id: ${tabId}.`); };
+        const movedGone = await f.api.tabs.create({windowId: 1, url: "https://moved-gone.test/", active: true});
+        await settle(); await f.executor.presentationTail.catch(() => {});
+        delete f.hooks["tabs.move"];
+        assert.equal(f.executor.lastError, null);
+        assert.deepEqual(advisories, []);
+        // 3) Tab disappears before worker restart restoreInheritance verification
+        const sleeping = await f.api.tabs.create({windowId: 1, url: "https://closed-while-asleep.test/", active: true});
+        await settle(); await f.executor.inheritanceTail;
+        f.tabs.delete(sleeping.id);
+        f.hooks["tabs.get"] = async tabId => {
+            if (tabId === sleeping.id) throw new Error(`No tab with id: ${tabId}.`);
+        };
+        await f.restart();
+        await f.emitRemote(require("./browser_tab_groups_fixture.js").REMOTE);
+        await f.executor.reconcileAll();
+        delete f.hooks["tabs.get"];
+        assert.equal(f.executor.lastError, null);
+        assert.equal(f.executor.personalCandidates.has(sleeping.id), false);
+        assert.deepEqual(advisories, []);
+        assert.ok(movedGone.id !== sleeping.id);
+    }],
 ];
 if (rofiPath) {
     for (const [file, entrance] of [

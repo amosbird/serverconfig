@@ -338,7 +338,8 @@ const cases = [
         await f.executor.control("disconnect", "remote");
         const released = await f.send({query: "abush_owned_tab"}, sender);
         assert.ok(released.generation > owned.generation);
-        notifications[0]({type: "abush_ownership_changed", owned: false, generation: released.generation});
+        assert.equal(notifications[0]({type: "abush_ownership_changed", owned: false, generation: released.generation}),
+            undefined, "content script onMessage listener must not return true without sendResponse");
         responses[1].cb(owned); await delayed;
         assert.equal(vm.runInContext("ownedWorkspace", context), false);
         const fresh = await f.enable();

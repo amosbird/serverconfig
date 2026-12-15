@@ -88,6 +88,19 @@ const VALID_COLOR_SCHEMES = new Set(["light", "dark", "no_preference"]);
 const VALID_REDUCED_MOTIONS = new Set(["reduce", "no_preference"]);
 const LAST_SNAPSHOT_SENTINEL = "$last_snapshot";
 const FATAL_ENGINE_ERROR_RE = /Lease disconnected|Operation deadline exceeded|Additional page announced|Authorized page closed|Browser transport disconnected|unchanged authorized page|Screenshot failed|Child frame attached/i;
+const MISSING_TAB_ERROR_RE = /^No tab(?: with id:\s*\d+)?\.?$/i;
+const MISSING_WINDOW_ERROR_RE = /^No window(?: with id:\s*\d+)?\.?$/i;
+const NO_RECEIVER_ERROR_RE = /Receiving end does not exist|message port closed before a response was received/i;
+function isMissingTabError(error) {
+    return MISSING_TAB_ERROR_RE.test(String(error?.message || error || "").trim());
+}
+function isMissingWindowError(error) {
+    return MISSING_WINDOW_ERROR_RE.test(String(error?.message || error || "").trim());
+}
+function isBenignTabMessageError(error) {
+    const message = String(error?.message || error || "").trim();
+    return MISSING_TAB_ERROR_RE.test(message) || NO_RECEIVER_ERROR_RE.test(message);
+}
 
 function allowedKeys(value, required, optional = []) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -470,10 +483,17 @@ class WorkspaceExecutor {
         if (!record || !Number.isInteger(record.tab_id)) {
             fail("stale_page", "No materialized work tab for this workbench yet");
         }
-        await this.api(() => this.chrome.tabs.update(record.tab_id, {active: true}), "focus work tab");
-        if (Number.isInteger(record.window_id) && this.chrome.windows?.update) {
-            await this.api(() => this.chrome.windows.update(record.window_id, {focused: true}),
-                "focus work tab window");
+        try {
+            await this.api(() => this.chrome.tabs.update(record.tab_id, {active: true}), "focus work tab");
+            if (Number.isInteger(record.window_id) && this.chrome.windows?.update) {
+                await this.api(() => this.chrome.windows.update(record.window_id, {focused: true}),
+                    "focus work tab window");
+            }
+        } catch (error) {
+            if (isMissingTabError(error) || isMissingWindowError(error)) {
+                fail("stale_page", "Work tab is no longer open");
+            }
+            throw error;
         }
         return this.popupState();
     }
@@ -483,8 +503,32 @@ class WorkspaceExecutor {
         return bounded(() => this.nativeRequest(service, operation, clone(payload)),
             `${service}.${operation}`, 8000);
     }
+    hasActiveIssues() {
+        return this.preferencePending ||
+            this.remoteErrors.size > 0 ||
+            [...this.attachments.values()].some(token => token.cleanup) ||
+            Object.values(this.creations).some(entry => entry.phase === "unknown") ||
+            [...this.personalCandidates.values()].some(candidate => candidate.stage === "expired");
+    }
+    clearLastError() {
+        if (this.lastError === null) return;
+        this.lastError = null;
+        this.updateBadge();
+    }
+    clearAdvisoryErrorIfHealthy() {
+        if (this.lastError !== null && !this.hasActiveIssues()) {
+            this.clearLastError();
+        }
+    }
+    dismissAdvisoryError() {
+        if (!this.hasActiveIssues()) {
+            this.clearLastError();
+        }
+        return this.popupState();
+    }
     reportAdvisoryError(error) {
         this.lastError = error.message || String(error);
+        this.updateBadge();
         this.onAdvisoryError?.(error);
     }
     async acceptNativeBootstrap(payload) {
@@ -657,7 +701,10 @@ class WorkspaceExecutor {
                         this.closeAuthorization(record, "disabled");
                         this.records.delete(record.remote_key);
                     }
-                    this.reportAdvisoryError(error);
+                    if (error.browserCode !== "stale_page" &&
+                            !isMissingTabError(error) && !isMissingWindowError(error)) {
+                        this.reportAdvisoryError(error);
+                    }
                 }
             }
         }
@@ -675,6 +722,7 @@ class WorkspaceExecutor {
         this.bootstrapLeases = [];
         this.restored = true;
         if (!this.controls.size) this.revokedTabs.clear();
+        this.updateBadge();
         if (!this.manualControls) await Promise.all([...this.remotes.keys()].map(key => this.reconcile(key)));
     }
     compactReceipt(receipt) {
@@ -787,9 +835,11 @@ class WorkspaceExecutor {
     ownershipChanged(tabId) {
         this.ownershipGeneration++;
         if (Number.isSafeInteger(tabId) && this.chrome.tabs.sendMessage) {
-            this.chrome.tabs.sendMessage(tabId, {type: "abush_ownership_changed",
-                owned: this.ownsTab(tabId), generation: this.ownershipGeneration})
-                .catch(error => this.reportAdvisoryError(error));
+            Promise.resolve().then(() => this.chrome.tabs.sendMessage(tabId, {type: "abush_ownership_changed",
+                owned: this.ownsTab(tabId), generation: this.ownershipGeneration}))
+                .catch(error => {
+                    if (!isBenignTabMessageError(error)) this.reportAdvisoryError(error);
+                });
         }
     }
     nextRevision(key) {
@@ -831,9 +881,17 @@ class WorkspaceExecutor {
         if (!Number.isSafeInteger(record.tab_id) || record.browser_boot_id !== this.browserBootId || this.revokedTabs.has(record.tab_id)) {
             fail("stale_page", "Original work tab was closed, moved, or replaced");
         }
-        const tab = await this.api(() => this.chrome.tabs.get(record.tab_id), "validate work tab");
-        const window = await this.api(() => this.chrome.windows.get(record.window_id),
-            "validate existing window");
+        let tab, window;
+        try {
+            tab = await this.api(() => this.chrome.tabs.get(record.tab_id), "validate work tab");
+            window = await this.api(() => this.chrome.windows.get(record.window_id),
+                "validate existing window");
+        } catch (error) {
+            if (isMissingTabError(error) || isMissingWindowError(error)) {
+                fail("stale_page", "Original work tab was closed, moved, or replaced");
+            }
+            throw error;
+        }
         if (tab.id !== record.tab_id || tab.windowId !== record.window_id || window.type !== "normal") {
             fail("stale_page", "Original work tab was closed, moved, or replaced; enable again");
         }
@@ -879,10 +937,14 @@ class WorkspaceExecutor {
         if (!token.detaching) {
             const attempt = Promise.resolve().then(() =>
                 this.chrome.debugger.detach({tabId: record.tab_id}));
-            token.detaching = attempt.then(() => this.releaseAttachment(token), error => {
+            token.detaching = attempt.then(() => {
+                this.releaseAttachment(token);
+                this.clearAdvisoryErrorIfHealthy();
+            }, error => {
                 token.detaching = null;
-                if (token.detached) {
+                if (token.detached || isMissingTabError(error)) {
                     this.releaseAttachment(token);
+                    this.clearAdvisoryErrorIfHealthy();
                     return;
                 }
                 this.reportAdvisoryError(error);
@@ -1118,6 +1180,7 @@ class WorkspaceExecutor {
             browser_executor: clone(this.browserExecutorStatus),
             stop_pending: this.automationInhibited && this.preferencePending,
             error: this.lastError || this.browserExecutorStatus.error,
+            error_dismissible: Boolean(this.lastError && !this.hasActiveIssues()),
             cleanup_pending: [...this.attachments.values()].some(token => token.cleanup),
             remotes: [...this.remotes.values()].map(remote => {
                 const record = this.recordFor(remote.remote_key);
@@ -1149,6 +1212,7 @@ class WorkspaceExecutor {
         this.preferencePending = true;
         this.automationOn = false;
         this.preferenceReady = false;
+        this.updateBadge();
         for (const key of new Set([...this.remotes.keys(), ...this.controls])) this.bumpControl(key);
         for (const record of this.records.values()) {
             if (record.phase !== "disabled") this.closeAuthorization(record, "paused");
@@ -1163,6 +1227,7 @@ class WorkspaceExecutor {
                     this.automationOn = on;
                     if (on) this.automationInhibited = false;
                     this.lastError = null;
+                    this.updateBadge();
                 }
             }, error => {
                 if (generation === this.preferenceGeneration) {
@@ -1233,6 +1298,7 @@ class WorkspaceExecutor {
                     }
                     await this.flushEffects(key);
                     this.remoteErrors.delete(key);
+                    this.clearAdvisoryErrorIfHealthy();
                 } catch (error) {
                     this.remoteErrors.set(key, error.message || String(error));
                     this.reportAdvisoryError(error);
@@ -1283,7 +1349,7 @@ class WorkspaceExecutor {
             consentError = error;
         }
         await this.detach(record);
-        this.lastError = null;
+        this.clearLastError();
         this.remoteErrors.delete(key);
         if (this.automationOn) await this.reconcile(key);
         if (consentError) this.reportAdvisoryError(consentError);
@@ -1301,7 +1367,7 @@ class WorkspaceExecutor {
             if (action === "disconnect") {
                 const creationKey = `${this.browserBootId}\0${key}`;
                 if (this.creations[creationKey]?.phase === "unknown") delete this.creations[creationKey];
-                this.lastError = null;
+                this.clearLastError();
             }
             if (record) this.closeAuthorization(record, action === "disconnect" ? "disabled" : "paused");
             else this.nextRevision(key);
@@ -1321,7 +1387,7 @@ class WorkspaceExecutor {
         try {
             if (action === "resume") await this.resume(key);
             else await this.enable(key);
-            this.lastError = null;
+            this.clearLastError();
             return this.popupState();
         } catch (error) {
             this.reportAdvisoryError(error);
@@ -1772,7 +1838,10 @@ class WorkspaceExecutor {
                             "verify partial work creation identity");
                         if (tab.windowId !== value.window_id ||
                                 value.group_id !== null && tab.groupId !== value.group_id) continue;
-                    } catch (error) { this.reportAdvisoryError(error); continue; }
+                    } catch (error) {
+                        if (!isMissingTabError(error)) this.reportAdvisoryError(error);
+                        continue;
+                    }
                 } else if (value.stage !== "creating" || value.group_id !== null) continue;
                 if (boot !== this.browserBootId) return;
                 const record = [...this.records.values()].find(record => record.tab_id === value.tab_id);
@@ -1798,7 +1867,7 @@ class WorkspaceExecutor {
                             tab.groupId !== value.group_id) this.forgetPersonalCandidate(value.tab_id);
                 } catch (error) {
                     this.forgetPersonalCandidate(value.tab_id);
-                    this.reportAdvisoryError(error);
+                    if (!isMissingTabError(error)) this.reportAdvisoryError(error);
                 }
             }
             if (boot !== this.browserBootId) return;
@@ -1889,8 +1958,14 @@ class WorkspaceExecutor {
                     await placement.isolationEffect;
                 }
                 if (!current()) return;
-                const {index, tab, revision} = await this.ordinaryPlacement(created.windowId,
-                    (task, label) => this.api(task, label), () => {}, created.id);
+                let index, tab, revision;
+                try {
+                    ({index, tab, revision} = await this.ordinaryPlacement(created.windowId,
+                        (task, label) => this.api(task, label), () => {}, created.id));
+                } catch (error) {
+                    if (isMissingWindowError(error)) return;
+                    throw error;
+                }
                 if (!current() || index === RIGHT_EDGE_TAB_INDEX) return;
                 if (isolation !== placement.isolation || revision !== this.presentationRevision) continue;
                 if (tab?.groupId >= 0) {
@@ -1911,7 +1986,12 @@ class WorkspaceExecutor {
                         tab.pinned || !tab.active || tab.index <= index ||
                         !samePersonalUrl(placement.url, observedUrl)) return;
                 placement.expectedMove = {windowId: tab.windowId, fromIndex: tab.index, toIndex: index};
-                await this.chrome.tabs.move(created.id, {index});
+                try {
+                    await this.chrome.tabs.move(created.id, {index});
+                } catch (error) {
+                    if (isMissingTabError(error) || isMissingWindowError(error)) return;
+                    throw error;
+                }
                 return;
             }
         }).finally(() => {
@@ -2053,7 +2133,16 @@ class WorkspaceExecutor {
             [...this.records.values(), ...this.workCreations.values()].some(value => value.tab_id === tabId);
         if (!candidate || candidate.browser_boot_id !== this.browserBootId ||
                 this.inheritanceBoot !== this.browserBootId || exempt()) return;
-        const tab = await this.api(() => this.chrome.tabs.get(tabId), "inspect new personal tab");
+        let tab;
+        try {
+            tab = await this.api(() => this.chrome.tabs.get(tabId), "inspect new personal tab");
+        } catch (error) {
+            if (isMissingTabError(error)) {
+                await this.forgetPersonalCandidate(tabId);
+                return;
+            }
+            throw error;
+        }
         if (this.ordinaryCreating > 0 && !tab.active) return;
         if (candidate.stage === "expired" && this.personalCandidates.get(tabId) === candidate &&
                 generation === candidate.generation && candidate.browser_boot_id === this.browserBootId && !exempt()) {
@@ -2091,8 +2180,14 @@ class WorkspaceExecutor {
         }
         const source = candidate.inheritance_source;
         if (source && this.inheritedWorkGroups(candidate).has(source.group_id)) {
-            const sourceTab = await this.api(() => this.chrome.tabs.get(source.tab_id),
-                "verify exact personal inheritance source");
+            let sourceTab;
+            try {
+                sourceTab = await this.api(() => this.chrome.tabs.get(source.tab_id),
+                    "verify exact personal inheritance source");
+            } catch (error) {
+                if (isMissingTabError(error)) return this.forgetPersonalCandidate(tabId);
+                throw error;
+            }
             if (!current()) return;
             if (sourceTab.windowId !== source.window_id || sourceTab.groupId !== source.group_id) {
                 return this.forgetPersonalCandidate(tabId);
@@ -2102,6 +2197,7 @@ class WorkspaceExecutor {
             const placement = this.personalPlacements.get(tabId);
             const members = placement ? await this.api(() => this.chrome.tabs.query({windowId: tab.windowId,
                 groupId: tab.groupId}), "inspect personal inheritance movement") : [];
+            let tabGone = false;
             const isolationEffect = Promise.resolve().then(async () => {
                 // Chrome has no conditional ungroup API: event identity fences the last synchronous step.
                 if (!current() || !this.inheritedWorkGroups(candidate).has(tab.groupId)) return;
@@ -2111,13 +2207,18 @@ class WorkspaceExecutor {
                 }
                 try {
                     await this.chrome.tabs.ungroup([tabId]);
+                } catch (error) {
+                    if (isMissingTabError(error)) { tabGone = true; return; }
+                    throw error;
                 } finally {
                     if (placement) placement.isolating = false;
                 }
             });
             if (placement) placement.isolationEffect = isolationEffect;
             await this.api(() => isolationEffect, "remove new personal tab inheritance");
-            if (this.personalCandidates.get(tabId) === candidate) await this.forgetPersonalCandidate(tabId, true);
+            if (this.personalCandidates.get(tabId) === candidate) {
+                await this.forgetPersonalCandidate(tabId, !tabGone);
+            }
         } else if (tab.groupId >= 0 || candidate.stage === "expired") {
             await this.forgetPersonalCandidate(tabId);
         }
@@ -2479,6 +2580,7 @@ class WorkspaceExecutor {
                 entry.result = clone(result.result);
                 entry.error = null;
                 entry.completion = "applied";
+                this.clearAdvisoryErrorIfHealthy();
             } else if (result?.ok === false && result.result === null &&
                     typeof result.error === "string" && result.error.length > 0 &&
                     !isFatalEngineReply(op.payload.command.action, result.error)) {

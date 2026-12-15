@@ -648,6 +648,10 @@ function registerRuntimeMessageRouter(chromeApi, workspaces, ready, open = openI
                         await ready();
                         return await workspaces.focusWorkTab(message.remote_key);
                     }
+                    if (message.control === "dismiss_error") {
+                        await ready();
+                        return workspaces.dismissAdvisoryError();
+                    }
                     if (message.control === "reconnect") {
                         if (native) {
                             await native.resetReconnect().catch(() => {});

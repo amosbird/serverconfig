@@ -1,5 +1,6 @@
 const toggle = document.getElementById("toggle");
 const reconnectBtn = document.getElementById("reconnect");
+const dismissErrorBtn = document.getElementById("dismiss-error");
 const state = document.getElementById("state");
 const error = document.getElementById("error");
 const list = document.getElementById("workbenches");
@@ -10,6 +11,7 @@ async function control(action, details = {}) {
     const current = ++generation;
     toggle.disabled = action === "stop";
     if (reconnectBtn) reconnectBtn.disabled = action === "reconnect";
+    if (dismissErrorBtn) dismissErrorBtn.disabled = action === "dismiss_error";
     if (action === "start") automationOn = true;
     try {
         const response = await chrome.runtime.sendMessage({control: action, ...details});
@@ -58,15 +60,23 @@ async function control(action, details = {}) {
             return item;
         }));
         error.textContent = response.error || response.browser_executor?.error || "";
+        if (dismissErrorBtn) {
+            dismissErrorBtn.hidden = !(response.error_dismissible === true && !response.browser_executor?.error);
+        }
     } catch (failure) {
-        if (current === generation) error.textContent = failure.message;
+        if (current === generation) {
+            error.textContent = failure.message;
+            if (dismissErrorBtn) dismissErrorBtn.hidden = true;
+        }
     } finally {
         if (current === generation) {
             toggle.disabled = false;
             if (reconnectBtn) reconnectBtn.disabled = false;
+            if (dismissErrorBtn) dismissErrorBtn.disabled = false;
         }
     }
 }
 toggle.addEventListener("click", () => control(automationOn || stopPending ? "stop" : "start"));
 if (reconnectBtn) reconnectBtn.addEventListener("click", () => control("reconnect"));
+if (dismissErrorBtn) dismissErrorBtn.addEventListener("click", () => control("dismiss_error"));
 control("status");

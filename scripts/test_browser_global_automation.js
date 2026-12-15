@@ -574,5 +574,79 @@ const cases = [
             assert.equal(f.tabs.get(work).active, false);
         }
     }],
+    ["benign closed-tab and no-receiver errors stay quiet, and advisory errors/badge auto-clear or dismiss when healthy", async () => {
+        const settle = () => new Promise(resolve => setImmediate(resolve));
+        const f = fresh();
+        const badges = [];
+        f.api.action = {
+            setBadgeText: ({text}) => { badges.push(text); },
+            setBadgeBackgroundColor: () => {},
+        };
+        const advisories = [];
+        await f.ready();
+        f.executor.onAdvisoryError = error => advisories.push(error.message);
+        f.executor.setBrowserExecutorStatus({phase: "ready", error: null});
+
+        // 1) Materializing onto about:blank#abush-work-... with no content script receiver stays quiet
+        f.hooks["tabs.sendMessage"] = async () => {
+            throw new Error("Could not establish connection. Receiving end does not exist.");
+        };
+        await f.materialize();
+        await settle();
+        assert.equal(f.executor.lastError, null);
+        assert.deepEqual(advisories, []);
+
+        // 2) Closing the work tab when tabs.sendMessage and debugger.detach see No tab with id stays quiet
+        const workTabId = f.executor.recordFor("remote").tab_id;
+        await f.executor.execute(execute(f));
+        f.hooks["tabs.sendMessage"] = async id => { throw new Error(`No tab with id: ${id}.`); };
+        f.hooks["debugger.detach"] = async target => { throw new Error(`No tab with id: ${target.tabId}.`); };
+        f.tabs.delete(workTabId);
+        await f.executor.revokeTab(workTabId);
+        await settle();
+        delete f.hooks["tabs.sendMessage"];
+        delete f.hooks["debugger.detach"];
+        assert.equal(f.executor.lastError, null);
+        assert.equal(f.executor.popupState().cleanup_pending, false);
+        assert.deepEqual(advisories, []);
+
+        // 3) Work tab closed while service worker was suspended revokes cleanly on restore without advisory error
+        await f.materialize();
+        const sleepingWorkTab = f.executor.recordFor("remote").tab_id;
+        f.tabs.delete(sleepingWorkTab);
+        f.hooks["tabs.get"] = async id => {
+            if (id === sleepingWorkTab) throw new Error(`No tab with id: ${id}.`);
+        };
+        await f.restart();
+        delete f.hooks["tabs.get"];
+        assert.equal(f.executor.lastError, null);
+
+        // 4) Real advisory error sets badge '!' immediately, is dismissible when healthy, and auto-clears on success
+        f.executor.setBrowserExecutorStatus({phase: "ready", error: null});
+        await f.emitRemote(REMOTE);
+        await f.executor.reconcileAll();
+        badges.length = 0;
+        f.executor.reportAdvisoryError(new Error("Transient test error"));
+        assert.equal(f.executor.lastError, "Transient test error");
+        assert.equal(badges.at(-1), "!");
+        assert.equal(f.executor.popupState().error_dismissible, true);
+        const dismissed = await f.send({control: "dismiss_error"});
+        assert.equal(dismissed.error, null);
+        assert.equal(dismissed.error_dismissible, false);
+        assert.equal(badges.at(-1), "");
+
+        // 5) Successful execute auto-clears stale advisory error and badge
+        f.executor.reportAdvisoryError(new Error("Stale advisory error"));
+        assert.equal(badges.at(-1), "!");
+        await f.executor.execute(execute(f));
+        assert.equal(f.executor.lastError, null);
+        assert.equal(badges.at(-1), "");
+
+        // 6) Stop/Start updates badge immediately ('OFF' -> '')
+        await f.send({control: "stop"});
+        assert.equal(badges.at(-1), "OFF");
+        await f.send({control: "start"});
+        assert.equal(badges.at(-1), "");
+    }],
 ];
 runCases(cases).catch(error => { console.error(error); process.exitCode = 1; });

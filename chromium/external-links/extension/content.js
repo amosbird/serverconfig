@@ -62,7 +62,7 @@ function applyOwnershipChange(message) {
 
 if (typeof document !== "undefined") {
     refreshOwnership();
-    chrome.runtime.onMessage?.addListener?.(message => applyOwnershipChange(message));
+    chrome.runtime.onMessage?.addListener?.(message => { applyOwnershipChange(message); });
     document.addEventListener("click", event => {
         if (ownedWorkspace === null || Date.now() - ownedCheckedAt >= OWNED_RECHECK_MS) {
             refreshOwnership({force: true});

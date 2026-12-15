@@ -13,8 +13,10 @@ function element() {
         addEventListener(name, handler) { this.listeners.set(name, handler); }};
 }
 function popup() {
-    const nodes = Object.fromEntries(["toggle", "state", "error", "workbenches"]
+    const nodes = Object.fromEntries(["toggle", "reconnect", "dismiss-error", "state", "error", "workbenches"]
         .map(name => [name, element()]));
+    nodes.reconnect.hidden = true;
+    nodes["dismiss-error"].hidden = true;
     const requests = [];
     const context = vm.createContext({document: {
         getElementById: id => nodes[id], createElement: () => element(),
@@ -87,5 +89,19 @@ function status(phase, on = true, fields = {}) {
     const ready = await f.respond(status("ready", true, {remotes: [{display: "fixture",
         connected: true, agreed: true, error: null}]}));
     assert.deepEqual(ready.items, ["fixture: Ready"]);
+    assert.equal(f.nodes["dismiss-error"].hidden, true);
+    f.control("status");
+    const dismissible = await f.respond(status("ready", true, {
+        error: "Stale advisory error", error_dismissible: true,
+        remotes: [{display: "fixture", connected: true, agreed: true, error: null}]}));
+    assert.equal(dismissible.error, "Stale advisory error");
+    assert.equal(f.nodes["dismiss-error"].hidden, false);
+    f.nodes["dismiss-error"].listeners.get("click")();
+    const afterDismiss = await f.respond(status("ready", true, {
+        error: null, error_dismissible: false,
+        remotes: [{display: "fixture", connected: true, agreed: true, error: null}]}));
+    assert.equal(afterDismiss.action, "dismiss_error");
+    assert.equal(afterDismiss.error, "");
+    assert.equal(f.nodes["dismiss-error"].hidden, true);
     console.log(`PASS production popup readiness/preference trace: ${f.frames.length} frames`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
