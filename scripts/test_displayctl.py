@@ -300,7 +300,7 @@ class DisplayCtlTest(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, current_query[0], "")
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
-            # 1. Plugging in HDMI-1-0 binds Reverse PRIME and auto-extends.
+            # 1. Plugging in HDMI-1-0 binds Reverse PRIME and auto-duplicates.
             plan, changed = module.execute_action(
                 "auto",
                 skip_hooks=True,
@@ -310,7 +310,7 @@ class DisplayCtlTest(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertTrue(changed)
-            self.assertEqual(plan.effective_mode, "extend")
+            self.assertEqual(plan.effective_mode, "duplicate")
             self.assertIn(
                 ["xrandr", "--current", "--setprovideroutputsource", "NVIDIA-G0", "modesetting"],
                 commands,
@@ -363,7 +363,7 @@ class DisplayCtlTest(unittest.TestCase):
             self.assertEqual(plan.effective_mode, "laptop")
             self.assertEqual(plan.disabled, ("HDMI-1-0",))
 
-            # 5. Re-plugging HDMI-1-0 changes topology and auto-extends again.
+            # 5. Re-plugging HDMI-1-0 changes topology and auto-duplicates again.
             current_query[0] = XRANDR_REVERSE_PRIME_HDMI_1080P
             plan, changed = module.execute_action(
                 "auto",
@@ -374,7 +374,7 @@ class DisplayCtlTest(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertTrue(changed)
-            self.assertEqual(plan.effective_mode, "extend")
+            self.assertEqual(plan.effective_mode, "duplicate")
 
     def test_two_step_fallback_when_single_xrandr_transaction_fails(self):
         outputs = module.parse_xrandr_query(XRANDR_GHOST_OVERLAP)
@@ -724,7 +724,7 @@ class DisplayCtlTest(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertTrue(changed)
-            self.assertEqual(plan.effective_mode, "extend")
+            self.assertEqual(plan.effective_mode, "duplicate")
             self.assertIn(
                 ["xrandr", "--current", "--setprovideroutputsource", "NVIDIA-G0", "modesetting"],
                 commands,
@@ -1054,12 +1054,40 @@ class DisplayCtlTest(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertTrue(changed)
-            self.assertEqual(plan.effective_mode, "extend")
+            self.assertEqual(plan.effective_mode, "duplicate")
             self.assertIn(
                 ["xrandr", "--current", "--setprovideroutputsource", "NVIDIA-G0", "modesetting"],
                 commands,
             )
             self.assertIn(["xrandr", "--query"], commands)
+
+    def test_decide_auto_mode_defaults_to_duplicate_and_preserves_manual_choices(self):
+        outputs = module.parse_xrandr_query(XRANDR_REVERSE_PRIME_HDMI_1080P)
+        topo = ("eDP-1", "HDMI-1-0")
+        self.assertEqual(
+            module.decide_auto_mode(outputs, (True, 1), None, is_init=True),
+            ("duplicate", "auto"),
+        )
+        self.assertEqual(
+            module.decide_auto_mode(
+                outputs, (True, 1), module.SavedState(("eDP-1",), "laptop", "auto")
+            ),
+            ("duplicate", "auto"),
+        )
+        # Legacy auto-saved extend migrates to duplicate; explicit manual modes stay intact.
+        self.assertEqual(
+            module.decide_auto_mode(
+                outputs, (True, 1), module.SavedState(topo, "extend", "auto")
+            ),
+            ("duplicate", "auto"),
+        )
+        for manual_mode in ("external", "laptop", "duplicate", "extend"):
+            self.assertEqual(
+                module.decide_auto_mode(
+                    outputs, (True, 1), module.SavedState(topo, manual_mode, "manual")
+                ),
+                (manual_mode, "manual"),
+            )
 
     def test_nvidia_journal_health_parser_detects_xid79_and_driver_reload_reset(self):
         ok_log = "Dec 14 10:21:02 host kernel: NVRM: loading NVIDIA UNIX x86_64 Kernel Module 580.196.07\n"

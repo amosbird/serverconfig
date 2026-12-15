@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified XRandR display layout manager and hotplug/resume watcher.
 
-Centralizes laptop/external/extend layout switching, PRIME provider binding,
+Centralizes laptop/external/duplicate/extend layout switching, PRIME provider binding,
 ghost-output filtering, stale CRTC cleanup, and event-driven hotplug/wake
 reconciliation.
 """
@@ -662,12 +662,14 @@ def decide_auto_mode(
         return ("laptop", "auto")
 
     if is_init or saved is None:
-        return ("extend", "auto")
+        return ("duplicate", "auto")
 
     if saved.topology == current_topology and saved.mode in VALID_MODES:
+        if saved.mode == "extend" and saved.source == "auto":
+            return ("duplicate", "auto")
         return (saved.mode, saved.source)
 
-    return ("extend", "auto")
+    return ("duplicate", "auto")
 
 
 def load_state(path: Path | None = None) -> SavedState | None:

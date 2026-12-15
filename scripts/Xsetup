@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lay out displays before the window manager starts: bind any Reverse PRIME
 # output sink provider, filter synthetic ghost connectors, and establish a clean
-# single-laptop or extended layout.
+# single-laptop or duplicated layout.
 
 displayctl init --no-hooks
 redshiftctl on || true
