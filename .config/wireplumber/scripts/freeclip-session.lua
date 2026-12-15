@@ -156,10 +156,22 @@ local function pick_local (media_class)
   return best
 end
 
--- Returns true once the node's own route has been inspected (and unmuted /
--- normalized to unity output volume if needed), false while that is not yet
--- possible -- the device params are not cached during the first moments after
--- startup.
+local function is_local_speaker (node, route)
+  local props = node.properties
+  if props ["media.class"] ~= "Audio/Sink" or props ["device.api"] == "bluez5" then
+    return false
+  end
+  if props ["device.icon_name"] == "audio-speakers" then
+    return true
+  end
+  local name = tostring (route.name or ""):lower ()
+  return name:find ("speaker", 1, true) ~= nil
+end
+
+-- Returns true once the node's own route has been inspected (and unmuted, or
+-- normalized to unity output volume for built-in speakers), false while that
+-- is not yet possible -- the device params are not cached during the first
+-- moments after startup.
 local function unmute_route (node)
   local device_id = node.properties ["device.id"]
   local card_device = tonumber (node.properties ["card.profile.device"] or "")
@@ -168,7 +180,6 @@ local function unmute_route (node)
     Constraint { "bound-id", "=", device_id, type = "gobject" }
   }
   if not device then return false end
-  local is_sink = node.properties ["media.class"] == "Audio/Sink"
   for p in device:iterate_params ("Route") do
     local route = cutils.parseParam (p, "Route")
     if route and route.device == card_device and route.props then
@@ -176,7 +187,8 @@ local function unmute_route (node)
       local needs_unmute = route_props.mute == true
       local needs_volume = false
       local unity_volumes = nil
-      if is_sink and type (route_props.channelVolumes) == "table"
+      if is_local_speaker (node, route)
+          and type (route_props.channelVolumes) == "table"
           and #route_props.channelVolumes > 0 then
         for _, v in ipairs (route_props.channelVolumes) do
           if type (v) == "number" and v < 0.999 then
@@ -216,11 +228,11 @@ local function unmute_route (node)
 end
 
 -- Applications only ever see the stable endpoint, so it is the only thing the
--- desktop's volume/mute keys touch. That makes a mute or sub-100% volume left
--- behind on the physical device both invisible and unreachable: the graph stays
--- fully linked while the card silently drops or caps the audio. Physical output
--- devices are an implementation detail of the endpoint, so assert them unmuted
--- and at unity gain whenever we aim a backend at one.
+-- desktop's volume/mute keys touch. That makes a mute left behind on any
+-- physical device invisible and unreachable, and makes sub-100% attenuation on
+-- built-in speakers cap laptop volume silently. Assert every routed device
+-- unmuted, and normalize built-in speaker routes to unity gain without forcing
+-- Bluetooth AVRCP or headphone routes to 100%.
 local function ensure_unmuted (node, attempt)
   if node.properties ["card.profile.device"] then
     if unmute_route (node) then return end

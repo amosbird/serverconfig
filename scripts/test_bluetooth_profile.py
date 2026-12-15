@@ -81,6 +81,9 @@ class AudioControlTest(unittest.TestCase):
         self.assertIn("Core.timeout_add", script)
         self.assertIn('find_node ("freeclip_stable_output"), 0.5', script)
         self.assertIn('set_node_volume (output, 1.0)', script)
+        self.assertIn('local function is_local_speaker (node, route)', script)
+        self.assertIn('props ["device.api"] == "bluez5"', script)
+        self.assertIn('if is_local_speaker (node, route)', script)
         self.assertIn('pod_props.channelVolumes = Pod.Array (unity_volumes)', script)
         self.assertNotIn("set-sink-input-volume", script)
         for command in ("bluetoothctl", "rfkill", "systemctl", "parecord"):
