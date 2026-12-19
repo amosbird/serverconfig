@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -93,6 +94,8 @@ class Mode:
     preferred: bool = False
     current: bool = False
     interlaced: bool = False
+    current_rate: float | None = None
+    multi_rate: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,6 +109,7 @@ class Output:
     modes: tuple[Mode, ...]
     has_edid: bool | None = None
     non_desktop: bool = False
+    edid_id: str | None = None
 
     @property
     def is_internal(self) -> bool:
@@ -214,16 +218,23 @@ def planned_provider_bindings(providers: Sequence[Provider]) -> list[tuple[str, 
     return bindings
 
 
-def _is_valid_edid_hex(chunks: Sequence[str]) -> bool:
-    raw = "".join(chunks).strip().lower()
+def _extract_edid_id(chunks: Sequence[str]) -> str | None:
+    """Validate an EDID hex dump and return a stable 12-hex-char monitor fingerprint."""
+    raw = "".join(c.strip() for c in chunks).lower()
     if len(raw) < 256 or len(raw) % 2 != 0:
-        return False
+        return None
     if not HEX_RE.match(raw):
-        return False
+        return None
     if not raw.startswith("00ffffffffffff00"):
-        return False
+        return None
     base_block = bytes.fromhex(raw[:256])
-    return sum(base_block) % 256 == 0
+    if sum(base_block) % 256 != 0:
+        return None
+    return hashlib.sha256(base_block).hexdigest()[:12]
+
+
+def _is_valid_edid_hex(chunks: Sequence[str]) -> bool:
+    return _extract_edid_id(chunks) is not None
 
 
 def parse_xrandr_query(text: str) -> list[Output]:
@@ -239,7 +250,17 @@ def parse_xrandr_query(text: str) -> list[Output]:
         nonlocal current_header, current_modes, saw_props, in_edid, edid_chunks, non_desktop
         if current_header is None:
             return
-        has_edid = _is_valid_edid_hex(edid_chunks) if saw_props else None
+        edid_id = _extract_edid_id(edid_chunks) if saw_props else None
+        has_edid = (edid_id is not None) if saw_props else None
+        name_counts: dict[str, int] = {}
+        for m in current_modes:
+            name_counts[m.name] = name_counts.get(m.name, 0) + 1
+        final_modes = tuple(
+            dataclasses.replace(m, multi_rate=True)
+            if not m.multi_rate and name_counts[m.name] > 1
+            else m
+            for m in current_modes
+        )
         outputs.append(
             Output(
                 name=current_header["name"],
@@ -248,9 +269,10 @@ def parse_xrandr_query(text: str) -> list[Output]:
                 active=current_header["active"],
                 geometry=current_header["geometry"],
                 phys_mm=current_header["phys_mm"],
-                modes=tuple(current_modes),
+                modes=final_modes,
                 has_edid=has_edid,
                 non_desktop=non_desktop,
+                edid_id=edid_id,
             )
         )
         current_header = None
@@ -348,6 +370,7 @@ def parse_xrandr_query(text: str) -> list[Output]:
             parsed_rates,
             key=lambda item: (item[2], item[0]),
         )
+        active_rate = next((item[0] for item in parsed_rates if item[1]), None)
         current_modes.append(
             Mode(
                 name=mode_name,
@@ -355,8 +378,10 @@ def parse_xrandr_query(text: str) -> list[Output]:
                 height=h,
                 rate=best_rate[0],
                 preferred=any(item[2] for item in parsed_rates),
-                current=any(item[1] for item in parsed_rates),
+                current=active_rate is not None,
                 interlaced=interlaced,
+                current_rate=active_rate,
+                multi_rate=len(parsed_rates) > 1,
             )
         )
 
@@ -599,6 +624,18 @@ def layout_matches_current(plan: LayoutPlan, outputs: Sequence[Output]) -> bool:
         )
         if expected_size is not None and (cur_w, cur_h) != expected_size:
             return False
+        if target.mode is not None:
+            active_mode = next((m for m in out.modes if m.current), None)
+            if active_mode is not None:
+                if active_mode.name != target.mode.name:
+                    return False
+                actual_rate = (
+                    active_mode.current_rate
+                    if active_mode.current_rate is not None
+                    else active_mode.rate
+                )
+                if abs(actual_rate - target.mode.rate) > 1.0:
+                    return False
 
     return True
 
@@ -606,30 +643,30 @@ def layout_matches_current(plan: LayoutPlan, outputs: Sequence[Output]) -> bool:
 def build_xrandr_args(
     plan: LayoutPlan,
     *,
-    only_off: bool = False,
     current: bool = False,
-    reset_scale_outputs: frozenset[str] = frozenset(),
 ) -> list[str]:
     args = ["xrandr"]
     if current:
         args.append("--current")
     for name in plan.disabled:
         args.extend(["--output", name, "--off"])
-    if only_off:
-        return args
     for target in plan.enabled:
         args.extend(["--output", target.name])
         if target.primary:
             args.append("--primary")
         if target.mode is not None:
             args.extend(["--mode", target.mode.name])
+            if target.mode.multi_rate:
+                args.extend(["--rate", f"{target.mode.rate:.2f}"])
         else:
             args.append("--auto")
         if target.scale_from is not None:
             args.extend(
                 ["--scale-from", f"{target.scale_from[0]}x{target.scale_from[1]}"]
             )
-        elif target.name in reset_scale_outputs:
+        else:
+            # Always reset CRTC transform explicitly so stale --scale-from transforms
+            # left by a previous lower-res monitor never cause Configure crtc failed.
             args.extend(["--scale", "1x1"])
         args.extend(["--pos", f"{target.x}x{target.y}", "--rotate", "normal"])
     return args
@@ -643,7 +680,11 @@ def topology_signature(
     names: list[str] = []
     if internal is not None:
         names.append(internal.name)
-    names.extend(o.name for o in externals)
+    for ext in externals:
+        if ext.edid_id:
+            names.append(f"{ext.name}:{ext.edid_id}")
+        else:
+            names.append(ext.name)
     return tuple(names)
 
 
@@ -787,57 +828,75 @@ def apply_post_hooks(
 class LayoutApplyError(RuntimeError):
     """Raised when xrandr fails to apply a layout plan."""
 
-    def __init__(self, message: str, *, mutated: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        mutated: bool = False,
+        topology: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.mutated = mutated
+        self.topology = topology
 
 
-def _build_recovery_xrandr_args(outputs: Sequence[Output]) -> list[str] | None:
+def _build_recovery_xrandr_args(
+    outputs: Sequence[Output],
+    *,
+    current: bool = False,
+    internal_only: bool = False,
+) -> list[str] | None:
     """Build a best-effort command to restore previous active outputs after failed fallback."""
-    candidates = [
-        o for o in outputs if o.connected and o.active and not o.non_desktop
-    ]
-    if not candidates:
+    if internal_only:
         candidates = [
             o for o in outputs if o.connected and o.is_internal and not o.non_desktop
         ]
+    else:
+        candidates = [
+            o for o in outputs if o.connected and o.active and not o.non_desktop
+        ]
+        if not candidates:
+            candidates = [
+                o for o in outputs if o.connected and o.is_internal and not o.non_desktop
+            ]
     if not candidates:
         return None
     args = ["xrandr"]
-    for out in candidates:
+    if current:
+        args.append("--current")
+    for idx, out in enumerate(candidates):
         args.extend(["--output", out.name])
-        if out.primary:
+        if out.primary or (internal_only and idx == 0):
             args.append("--primary")
-        chosen = pick_mode(out)
+        prev_mode = next((m for m in out.modes if m.current), None)
+        chosen = prev_mode or pick_mode(out)
         if chosen is not None:
             args.extend(["--mode", chosen.name])
+            if chosen.multi_rate:
+                rec_rate = (
+                    chosen.current_rate
+                    if chosen.current_rate is not None
+                    else chosen.rate
+                )
+                args.extend(["--rate", f"{rec_rate:.2f}"])
         else:
             args.append("--auto")
-        if out.geometry is not None:
+        args.extend(["--scale", "1x1"])
+        if internal_only:
+            args.extend(["--pos", "0x0"])
+        elif out.geometry is not None:
             args.extend(["--pos", f"{out.geometry[2]}x{out.geometry[3]}"])
         args.extend(["--rotate", "normal"])
     return args
 
 
-def _outputs_needing_scale_reset(
-    plan: LayoutPlan,
-    outputs: Sequence[Output],
-) -> frozenset[str]:
-    """Identify outputs with a non-1x1 active CRTC transform that must be reset."""
-    by_name = {o.name: o for o in outputs}
-    to_reset: set[str] = set()
-    for target in plan.enabled:
-        if target.scale_from is not None:
-            continue
-        out = by_name.get(target.name)
-        if out is None or not out.active or out.geometry is None:
-            continue
-        cur_w, cur_h = out.geometry[0], out.geometry[1]
-        active_mode = next((m for m in out.modes if m.current), None)
-        ref_mode = active_mode or target.mode
-        if ref_mode is not None and (cur_w, cur_h) != (ref_mode.width, ref_mode.height):
-            to_reset.add(target.name)
-    return frozenset(to_reset)
+def _build_off_xrandr_args(names: Sequence[str], *, current: bool = False) -> list[str]:
+    args = ["xrandr"]
+    if current:
+        args.append("--current")
+    for name in names:
+        args.extend(["--output", name, "--off"])
+    return args
 
 
 def apply_layout_plan(
@@ -854,60 +913,107 @@ def apply_layout_plan(
     if layout_matches_current(plan, outputs):
         return False
 
-    reset_scale = _outputs_needing_scale_reset(plan, outputs)
-    argv = build_xrandr_args(
-        plan, current=current, reset_scale_outputs=reset_scale
-    )
+    argv = build_xrandr_args(plan, current=current)
     if dry_run:
         print(" ".join(argv))
         return True
 
-    res = runner(argv, check=False)
+    # Two-step CRTC teardown fallback for drivers/Reverse PRIME that reject CRTC
+    # re-allocation or carry stale transform/viewport state across monitor swaps.
+    def _attempt_recovery() -> str | None:
+        recovery = _build_recovery_xrandr_args(outputs, current=current)
+        if not recovery:
+            return None
+        first_err: str | None = None
+        try:
+            rec_res = runner(recovery, check=False)
+            if rec_res.returncode == 0:
+                return None
+            rec_err = (rec_res.stderr or "").strip()
+            first_err = f"recovery failed ({rec_res.returncode}): {rec_err}"
+        except Exception as rec_exc:  # noqa: BLE001
+            first_err = f"recovery failed: {rec_exc}"
+
+        # Last-resort blackout guard: if restoring previous multi/external outputs
+        # failed, re-enable just the internal panel so the user is never left dark.
+        internal_rec = _build_recovery_xrandr_args(
+            outputs, current=current, internal_only=True
+        )
+        if internal_rec and internal_rec != recovery:
+            try:
+                int_res = runner(internal_rec, check=False)
+                if int_res.returncode == 0:
+                    return f"{first_err}; rescued internal panel"
+                int_err = (int_res.stderr or "").strip()
+                return f"{first_err}; internal rescue failed ({int_res.returncode}): {int_err}"
+            except Exception as int_exc:  # noqa: BLE001
+                return f"{first_err}; internal rescue failed: {int_exc}"
+        return first_err
+
+    try:
+        res = runner(argv, check=False)
+    except Exception as exc:
+        raise LayoutApplyError(f"xrandr error: {exc}", mutated=False) from exc
     if res.returncode == 0:
         return True
 
-    # Two-step fallback for drivers/Reverse PRIME that reject CRTC re-allocation
-    # when turning outputs off and on in a single transaction.
-    def _attempt_recovery() -> str | None:
-        recovery = _build_recovery_xrandr_args(outputs)
-        if not recovery:
-            return None
-        try:
-            rec_res = runner(recovery, check=False)
-        except Exception as rec_exc:  # noqa: BLE001
-            return f"recovery failed: {rec_exc}"
-        if rec_res.returncode != 0:
-            rec_err = (rec_res.stderr or "").strip()
-            return f"recovery failed ({rec_res.returncode}): {rec_err}"
-        return None
+    by_name = {o.name: o for o in outputs}
+
+    # Step 1: tear down only external outputs (never blanking an internal panel)
+    # to cleanly release dirty NVIDIA/Reverse PRIME CRTCs, then retry argv.
+    ext_teardown = sorted(
+        {name for name in plan.disabled if not INTERNAL_RE.match(name)}
+        | {t.name for t in plan.enabled if not INTERNAL_RE.match(t.name)}
+    )
+    # Step 2: if still failing and plan.disabled has remaining active outputs
+    # (e.g. an internal panel occupying a CRTC), disable those and retry.
+    remaining_disabled = [
+        name
+        for name in plan.disabled
+        if name not in ext_teardown
+        and (name not in by_name or by_name[name].active)
+    ]
+
+    teardown_steps: list[list[str]] = []
+    if ext_teardown:
+        teardown_steps.append(ext_teardown)
+    if remaining_disabled:
+        teardown_steps.append(remaining_disabled)
 
     turned_off = False
-    if plan.disabled:
-        runner(build_xrandr_args(plan, only_off=True, current=current), check=False)
-        turned_off = True
-
-    try:
-        res2 = runner(argv, check=False)
-    except Exception as exc:
-        if turned_off:
+    last_res = res
+    for step_off in teardown_steps:
+        try:
+            runner(_build_off_xrandr_args(step_off, current=current), check=False)
+            turned_off = True
+            last_res = runner(argv, check=False)
+        except Exception as exc:
+            turned_off = True
             rec_note = _attempt_recovery()
             msg = f"xrandr retry error: {exc}"
             if rec_note:
                 msg = f"{msg}; {rec_note}"
             raise LayoutApplyError(msg, mutated=True) from exc
-        raise
+        if last_res.returncode == 0:
+            return True
 
-    if res2.returncode != 0:
-        err = (res2.stderr or res.stderr or "").strip()
-        if turned_off:
-            rec_note = _attempt_recovery()
-            if rec_note:
-                err = f"{err}; {rec_note}" if err else rec_note
-        raise LayoutApplyError(
-            f"xrandr failed ({res2.returncode}): {err}",
-            mutated=turned_off,
-        )
-    return True
+    if not teardown_steps:
+        try:
+            last_res = runner(argv, check=False)
+        except Exception as exc:
+            raise LayoutApplyError(f"xrandr retry error: {exc}", mutated=False) from exc
+        if last_res.returncode == 0:
+            return True
+
+    err = (last_res.stderr or res.stderr or "").strip()
+    if turned_off:
+        rec_note = _attempt_recovery()
+        if rec_note:
+            err = f"{err}; {rec_note}" if err else rec_note
+    raise LayoutApplyError(
+        f"xrandr failed ({last_res.returncode}): {err}",
+        mutated=turned_off,
+    )
 
 
 def _with_lock(fn: Callable[[], T]) -> T:
@@ -1200,6 +1306,7 @@ def execute_action(
     pci_root: Path = Path("/sys/bus/pci/devices"),
     nvidia_module_dir: Path | None = None,
     state_path: Path | None = None,
+    should_skip: Callable[[tuple[str, ...]], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
 ) -> tuple[LayoutPlan, bool]:
     drm_ext = read_drm_external_connected(drm_root)
@@ -1226,6 +1333,23 @@ def execute_action(
     outputs = _query_outputs(hardware_probe=False, allow_props=False, runner=runner)
     if _needs_edid_props(outputs) and get_gpu_health().healthy:
         outputs = _enrich_edid_props(outputs, runner=runner)
+
+    # Short-circuit suppressed topologies before binding providers or issuing a
+    # hardware RandR probe so a tripped FailureTracker never wakes the dGPU.
+    if should_skip is not None:
+        cached_topology = topology_signature(outputs, drm_ext)
+        if should_skip(cached_topology):
+            if force_hooks and not dry_run and not skip_hooks:
+                apply_post_hooks(apply_wallpaper=False, runner=runner)
+            saved = load_state(state_path) if action in ("auto", "init") else None
+            early_mode = (
+                decide_auto_mode(
+                    outputs, drm_ext, saved, is_init=(action == "init")
+                )[0]
+                if action in ("auto", "init")
+                else action
+            )
+            return (build_layout_plan(early_mode, outputs, drm_ext), False)
 
     bound: list[tuple[str, str]] = []
     checked_providers = False
@@ -1272,6 +1396,11 @@ def execute_action(
 
     plan = build_layout_plan(target_mode, outputs, drm_ext)
 
+    if should_skip is not None and should_skip(topology):
+        if force_hooks and not dry_run and not skip_hooks:
+            apply_post_hooks(apply_wallpaper=False, runner=runner)
+        return (plan, False)
+
     gpu_faulted = False
     if health_cache and not health_cache[0].healthy:
         gpu_faulted = True
@@ -1292,9 +1421,13 @@ def execute_action(
         plan = _build_internal_only_safe_plan(target_mode, outputs)
         # Always pass --current so xrandr never invokes XRRGetScreenResources
         # across the faulted Reverse PRIME provider.
-        changed = apply_layout_plan(
-            plan, outputs, dry_run=dry_run, current=True, runner=runner
-        )
+        try:
+            changed = apply_layout_plan(
+                plan, outputs, dry_run=dry_run, current=True, runner=runner
+            )
+        except LayoutApplyError as exc:
+            exc.topology = topology
+            raise
         if not dry_run and not skip_hooks and (changed or force_hooks):
             apply_post_hooks(apply_wallpaper=changed, runner=runner)
         print(
@@ -1316,6 +1449,11 @@ def execute_action(
 
     try:
         changed = apply_layout_plan(plan, outputs, dry_run=dry_run, runner=runner)
+    except LayoutApplyError as exc:
+        if pinned_rtd3:
+            sync_nvidia_rtd3_hold(False, pci_root=pci_root)
+        exc.topology = topology
+        raise
     except Exception:
         if pinned_rtd3:
             sync_nvidia_rtd3_hold(False, pci_root=pci_root)
@@ -1413,7 +1551,10 @@ def cmd_status(
         if out.phys_mm is not None:
             details.append(f"{out.phys_mm[0]}x{out.phys_mm[1]}mm")
         if out.has_edid is not None:
-            details.append(f"edid={'yes' if out.has_edid else 'no'}")
+            if out.has_edid and out.edid_id:
+                details.append(f"edid={out.edid_id}")
+            else:
+                details.append(f"edid={'yes' if out.has_edid else 'no'}")
         if out.non_desktop:
             details.append("non-desktop")
         suffix = f" ({', '.join(details)})" if details else ""
@@ -1616,6 +1757,69 @@ class WatchScheduler:
         return task
 
 
+class FailureTracker:
+    """Rate-limit and circuit-break repeated automatic RandR failures on the same topology.
+
+    Resets on any successful reconcile, or when a failure occurs on a different
+    topology. Non-randr triggers (such as resume or startup) and topology changes
+    (including monitor EDID fingerprints) bypass suppression so recovery can run.
+    """
+
+    def __init__(
+        self,
+        *,
+        backoff_secs: Sequence[float] = (5.0, 15.0, 45.0),
+    ) -> None:
+        self._backoff_secs = tuple(backoff_secs)
+        self._topology: tuple[str, ...] | None = None
+        self._count = 0
+        self._suppress_until = 0.0
+        self._tripped_logged = False
+
+    @property
+    def tripped(self) -> bool:
+        return self._count > len(self._backoff_secs)
+
+    def should_skip(
+        self,
+        topology: tuple[str, ...],
+        reason: str,
+        now: float,
+    ) -> bool:
+        if reason != "randr":
+            return False
+        if self._topology is None or topology != self._topology:
+            return False
+        if self.tripped:
+            return True
+        return now < self._suppress_until
+
+    def record_success(self) -> None:
+        self._topology = None
+        self._count = 0
+        self._suppress_until = 0.0
+        self._tripped_logged = False
+
+    def record_failure(self, topology: tuple[str, ...], now: float) -> bool:
+        """Record a failure and return True once when automatic retries become suppressed."""
+        if not topology:
+            return False
+        if topology == self._topology:
+            self._count += 1
+        else:
+            self._topology = topology
+            self._count = 1
+            self._tripped_logged = False
+        if self._count <= len(self._backoff_secs):
+            self._suppress_until = now + self._backoff_secs[self._count - 1]
+            return False
+        self._suppress_until = float("inf")
+        if not self._tripped_logged:
+            self._tripped_logged = True
+            return True
+        return False
+
+
 def cmd_watch(
     debounce_sec: float = 0.6,
     wake_delay_sec: float = 2.0,
@@ -1655,6 +1859,8 @@ def cmd_watch(
             count += 1
         return count
 
+    failure_tracker = FailureTracker()
+
     def reconcile(
         reason: str,
         *,
@@ -1665,6 +1871,16 @@ def cmd_watch(
         nonlocal ignore_randr_until
         changed = False
         mutated = False
+        failed = False
+        skipped = False
+
+        def _check_skip(topo: tuple[str, ...]) -> bool:
+            nonlocal skipped
+            if failure_tracker.should_skip(topo, reason, time.monotonic()):
+                skipped = True
+                return True
+            return False
+
         try:
             plan, changed = _with_lock(
                 lambda: execute_action(
@@ -1672,8 +1888,11 @@ def cmd_watch(
                     force_hooks=force_hooks,
                     probe=probe,
                     ensure_providers=ensure_providers,
+                    should_skip=_check_skip,
                 )
             )
+            if not skipped:
+                failure_tracker.record_success()
             if changed:
                 enabled_desc = ", ".join(
                     f"{t.name}@{t.x},{t.y}" for t in plan.enabled
@@ -1684,10 +1903,20 @@ def cmd_watch(
                     flush=True,
                 )
         except Exception as exc:  # noqa: BLE001
+            failed = True
             mutated = bool(getattr(exc, "mutated", False))
             print(f"displayctl watch ({reason}): error: {exc}", file=sys.stderr, flush=True)
+            failed_topo = getattr(exc, "topology", ())
+            if isinstance(failed_topo, tuple) and failed_topo:
+                if failure_tracker.record_failure(failed_topo, time.monotonic()):
+                    print(
+                        f"displayctl watch ({reason}): suppressing automatic retries for "
+                        f"topology {list(failed_topo)} until topology changes or resume",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         finally:
-            if changed or mutated:
+            if changed or mutated or failed:
                 try:
                     drain_x_events()
                 except Exception:  # noqa: BLE001

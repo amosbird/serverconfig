@@ -224,7 +224,7 @@ class DisplayCtlTest(unittest.TestCase):
                     "xrandr",
                     "--output", "DP-0", "--off",
                     "--output", "eDP-1-1", "--primary", "--mode", "3840x2160",
-                    "--pos", "0x0", "--rotate", "normal",
+                    "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
                 ],
             )
 
@@ -869,7 +869,7 @@ class DisplayCtlTest(unittest.TestCase):
         def failing_runner(argv, *, timeout=10.0, check=True):
             argv = list(argv)
             calls.append(argv)
-            # Initial transaction and retry fail; only_off and recovery succeed.
+            # Initial transaction and retries fail; teardown --off and recovery succeed.
             if "--output" in argv and "DP-1-0" in argv and "--mode" in argv:
                 return subprocess.CompletedProcess(argv, 1, "", "Configure crtc 1 failed")
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -877,15 +877,19 @@ class DisplayCtlTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             module.apply_layout_plan(plan, outputs, runner=failing_runner)
 
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(calls[1], ["xrandr", "--output", "eDP-1", "--off"])
+        # Attempt 1: single transaction fails.
+        # Step 1: external-only teardown (DP-1-0 --off, keeping eDP-1 lit) + retry fails.
+        # Step 2: full disabled teardown (eDP-1 --off) + retry fails.
         # Recovery re-enables eDP-1 so the user is never left with all displays off.
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(calls[1], ["xrandr", "--output", "DP-1-0", "--off"])
+        self.assertEqual(calls[3], ["xrandr", "--output", "eDP-1", "--off"])
         self.assertEqual(
-            calls[3],
+            calls[5],
             [
                 "xrandr",
                 "--output", "eDP-1", "--primary", "--mode", "3840x2160",
-                "--pos", "0x0", "--rotate", "normal",
+                "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
             ],
         )
 
@@ -970,7 +974,8 @@ class DisplayCtlTest(unittest.TestCase):
 
         self.assertTrue(ctx.exception.mutated)
         self.assertEqual(len(calls), 4)
-        self.assertEqual(calls[1], ["xrandr", "--output", "eDP-1", "--off"])
+        # Step 1 tears down the external output first before ever turning off eDP-1.
+        self.assertEqual(calls[1], ["xrandr", "--output", "DP-1-0", "--off"])
         self.assertIn("eDP-1", calls[3])
         self.assertIn("recovery failed", str(ctx.exception))
 
@@ -1192,7 +1197,7 @@ class DisplayCtlTest(unittest.TestCase):
                     "xrandr",
                     "--current",
                     "--output", "eDP-1", "--primary", "--mode", "3840x2160",
-                    "--pos", "0x0", "--rotate", "normal",
+                    "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
                 ],
                 rescue_cmds,
             )
@@ -1496,7 +1501,7 @@ class DisplayCtlTest(unittest.TestCase):
                     "xrandr",
                     "--current",
                     "--output", "eDP-1", "--primary", "--mode", "3840x2160",
-                    "--pos", "0x0", "--rotate", "normal",
+                    "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
                 ],
                 cmds2,
             )
@@ -1521,9 +1526,9 @@ class DisplayCtlTest(unittest.TestCase):
             [
                 "xrandr",
                 "--output", "eDP-1", "--primary", "--mode", "3840x2160",
-                "--pos", "0x0", "--rotate", "normal",
+                "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
                 "--output", "DP-1-0", "--mode", "3840x2160",
-                "--pos", "0x0", "--rotate", "normal",
+                "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
             ],
         )
 
@@ -1542,9 +1547,9 @@ class DisplayCtlTest(unittest.TestCase):
             [
                 "xrandr",
                 "--output", "eDP-1", "--primary", "--mode", "3840x2160",
-                "--pos", "0x0", "--rotate", "normal",
+                "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
                 "--output", "HDMI-1-0", "--mode", "1920x1080",
-                "--scale-from", "3840x2160",
+                "--rate", "60.00", "--scale-from", "3840x2160",
                 "--pos", "0x0", "--rotate", "normal",
             ],
         )
@@ -1616,6 +1621,220 @@ class DisplayCtlTest(unittest.TestCase):
                     state_path=root / "state.json",
                     runner=fault_runner,
                 )
+
+    def test_swapping_monitor_on_same_port_changes_edid_topology_and_auto_duplicates(self):
+        # Build two valid 128-byte EDIDs with distinct serial bytes and valid checksums.
+        def make_edid_hex(serial_byte: int) -> str:
+            block = bytearray(128)
+            block[0:8] = bytes.fromhex("00ffffffffffff00")
+            block[12] = serial_byte
+            block[127] = (-sum(block[:127])) % 256
+            return block.hex()
+
+        edid_old = make_edid_hex(0x11)
+        edid_new = make_edid_hex(0x22)
+        props_old = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-1 connected (normal)\n"
+            "\tEDID: \n"
+            f"\t\t{edid_old[:64]}\n\t\t{edid_old[64:128]}\n"
+            f"\t\t{edid_old[128:192]}\n\t\t{edid_old[192:256]}\n"
+            "\tnon-desktop: 0 \n"
+            "   1920x1080     60.00 +\n"
+        )
+        props_new = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-1 connected (normal)\n"
+            "\tEDID: \n"
+            f"\t\t{edid_new[:64]}\n\t\t{edid_new[64:128]}\n"
+            f"\t\t{edid_new[128:192]}\n\t\t{edid_new[192:256]}\n"
+            "\tnon-desktop: 0 \n"
+            "   3840x2160     60.00 +\n"
+        )
+        out_old = module.parse_xrandr_query(props_old)
+        out_new = module.parse_xrandr_query(props_new)
+        topo_old = module.topology_signature(out_old, (True, 0))
+        topo_new = module.topology_signature(out_new, (True, 0))
+        self.assertNotEqual(topo_old, topo_new)
+        self.assertEqual(topo_old[0], "eDP-1")
+        self.assertTrue(topo_old[1].startswith("DP-1-1:"))
+        self.assertTrue(topo_new[1].startswith("DP-1-1:"))
+
+        saved_manual_laptop = module.SavedState(topo_old, "laptop", "manual")
+        # Same physical monitor keeps manual laptop preference.
+        self.assertEqual(
+            module.decide_auto_mode(out_old, (True, 0), saved_manual_laptop),
+            ("laptop", "manual"),
+        )
+        # Swapping to a different monitor on the SAME DP-1-1 port auto-duplicates.
+        self.assertEqual(
+            module.decide_auto_mode(out_new, (True, 0), saved_manual_laptop),
+            ("duplicate", "auto"),
+        )
+
+    def test_duplicate_fallback_tears_down_external_crtc_without_blanking_internal(self):
+        outputs = module.parse_xrandr_query(XRANDR_NVIDIA_DP_WITH_EDID_PROPS)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 0))
+        self.assertEqual(plan.disabled, ())
+        calls: list[list[str]] = []
+
+        def flaky_runner(argv, *, timeout=10.0, check=True):
+            argv = list(argv)
+            calls.append(argv)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "xrandr: Configure crtc 3 failed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        changed = module.apply_layout_plan(plan, outputs, runner=flaky_runner)
+        self.assertTrue(changed)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--scale", calls[0])
+        # Step 1 tears down ONLY DP-1-0 (never eDP-1) before retrying duplicate.
+        self.assertEqual(calls[1], ["xrandr", "--output", "DP-1-0", "--off"])
+        self.assertEqual(calls[2], calls[0])
+
+    def test_layout_matches_current_rejects_mismatched_active_mode_or_refresh_rate(self):
+        # A 4K monitor currently running at 29.98Hz must not satisfy a 60Hz target.
+        running_30hz = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-1 connected 3840x2160+0+0 (normal) 698mm x 393mm\n"
+            "   3840x2160     60.00 +  29.98*\n"
+        )
+        outputs = module.parse_xrandr_query(running_30hz)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 1))
+        self.assertFalse(module.layout_matches_current(plan, outputs))
+        argv = module.build_xrandr_args(plan)
+        self.assertIn("--rate", argv)
+        self.assertEqual(argv[argv.index("--rate") + 1], "60.00")
+
+        # Matching 60Hz on a multi-rate line satisfies layout_matches_current.
+        running_60hz = running_30hz.replace("60.00 +  29.98*", "60.00*+  29.98")
+        self.assertTrue(
+            module.layout_matches_current(plan, module.parse_xrandr_query(running_60hz))
+        )
+
+        # A 1080p mode scaled 2x to 3840x2160+0+0 must not satisfy a native 3840x2160 target.
+        scaled_1080p = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-1 connected 3840x2160+0+0 (normal) 698mm x 393mm\n"
+            "   3840x2160     60.00 +\n"
+            "   1920x1080     60.00*\n"
+        )
+        scaled_outputs = module.parse_xrandr_query(scaled_1080p)
+        native_plan = module.build_layout_plan("duplicate", scaled_outputs, (True, 1))
+        self.assertFalse(module.layout_matches_current(native_plan, scaled_outputs))
+
+    def test_recovery_falls_back_to_internal_only_when_external_restore_fails(self):
+        # Both eDP-1 and DP-1-1 were active; switching to 'external' fails AND restoring
+        # both together fails because DP-1-1's CRTC is wedged -> must rescue eDP-1 alone.
+        dual_active = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+            "DP-1-1 connected 3840x2160+0+0 (normal) 698mm x 393mm\n"
+            "   3840x2160     60.00*+\n"
+        )
+        outputs = module.parse_xrandr_query(dual_active)
+        plan = module.build_layout_plan("external", outputs, (True, 1))
+        calls: list[list[str]] = []
+
+        def broken_dp_runner(argv, *, timeout=10.0, check=True):
+            argv = list(argv)
+            calls.append(argv)
+            if "DP-1-1" in argv and "--mode" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "Configure crtc 3 failed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with self.assertRaises(module.LayoutApplyError) as ctx:
+            module.apply_layout_plan(plan, outputs, runner=broken_dp_runner)
+
+        self.assertTrue(ctx.exception.mutated)
+        self.assertIn("rescued internal panel", str(ctx.exception))
+        # Final call must enable ONLY eDP-1 (never leaving all displays black).
+        self.assertEqual(
+            calls[-1],
+            [
+                "xrandr",
+                "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+    def test_execute_action_should_skip_short_circuits_before_provider_or_hardware_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            drm = _make_drm_tree(root / "drm", {"card1-eDP-1": "connected", "card0-DP-1": "connected"})
+            commands: list[list[str]] = []
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_NO_MM_QUERY, "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, XRANDR_NVIDIA_DP_WITH_EDID_PROPS, "")
+                raise AssertionError(f"unexpected command after should_skip: {argv}")
+
+            seen_topos: list[tuple[str, ...]] = []
+
+            def skip_all(topo: tuple[str, ...]) -> bool:
+                seen_topos.append(topo)
+                return True
+
+            _plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                ensure_providers=True,
+                probe=True,
+                drm_root=drm,
+                pci_root=self.empty_pci_root,
+                state_path=root / "state.json",
+                should_skip=skip_all,
+                runner=fake_runner,
+            )
+            self.assertFalse(changed)
+            self.assertEqual(len(seen_topos), 1)
+            self.assertTrue(seen_topos[0][1].startswith("DP-1-0:"))
+            self.assertNotIn(["xrandr", "--current", "--listproviders"], commands)
+            self.assertNotIn(["xrandr", "--query"], commands)
+
+    def test_failure_tracker_backs_off_trips_and_resets_on_topology_change_or_resume(self):
+        tracker = module.FailureTracker(backoff_secs=(5.0, 15.0))
+        topo_a = ("eDP-1", "DP-1-1:aaaaaaaaaaaa")
+        topo_b = ("eDP-1", "DP-1-1:bbbbbbbbbbbb")
+
+        self.assertFalse(tracker.should_skip(topo_a, "randr", 10.0))
+        # Failure 1 -> 5s backoff.
+        self.assertFalse(tracker.record_failure(topo_a, 10.0))
+        self.assertTrue(tracker.should_skip(topo_a, "randr", 12.0))
+        self.assertFalse(tracker.should_skip(topo_a, "randr", 15.0))
+        # Resume and topology change are never suppressed.
+        self.assertFalse(tracker.should_skip(topo_a, "resume", 12.0))
+        self.assertFalse(tracker.should_skip(topo_b, "randr", 12.0))
+
+        # Failure 2 -> 15s backoff; Failure 3 -> circuit trips and returns True once.
+        self.assertFalse(tracker.record_failure(topo_a, 15.0))
+        self.assertTrue(tracker.record_failure(topo_a, 30.0))
+        self.assertTrue(tracker.tripped)
+        self.assertFalse(tracker.record_failure(topo_a, 100.0))
+        self.assertTrue(tracker.should_skip(topo_a, "randr", 9999.0))
+        self.assertFalse(tracker.should_skip(topo_b, "randr", 9999.0))
+        self.assertFalse(tracker.should_skip(topo_a, "resume", 9999.0))
+
+        # Success resets completely.
+        tracker.record_success()
+        self.assertFalse(tracker.tripped)
+        self.assertFalse(tracker.should_skip(topo_a, "randr", 9999.0))
 
 
 if __name__ == "__main__":
