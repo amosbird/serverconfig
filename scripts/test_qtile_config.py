@@ -319,6 +319,387 @@ class QtileConfigTest(unittest.TestCase):
             group_h.hide.assert_not_called()
             group_h.focus.assert_called_once_with(win_h, warp=False)
 
+    def test_focus_hygiene_dedups_focused_atom_and_clear_focus_uses_input_only_sink(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            patches = fixture.module("patches")
+            import xcffib.xproto
+            from libqtile.backend.x11 import core as x11_core
+            from libqtile.backend.x11.window import _Window
+
+            atoms = {"_NET_WM_STATE_FOCUSED": 77, "_NET_WM_STATE_ABOVE": 55}
+            x11_ops = []
+
+            class FakeRawCore:
+                def CreateWindow(self, *args):
+                    x11_ops.append(("CreateWindow", args))
+
+                def MapWindow(self, wid):
+                    x11_ops.append(("MapWindow", wid))
+
+                def SetInputFocus(self, revert_to, focus, timestamp):
+                    x11_ops.append(("SetInputFocus", revert_to, focus, timestamp))
+
+            class FakeRawConn:
+                def __init__(self):
+                    self.core = FakeRawCore()
+                    self._next_id = 0x9900001
+
+                def generate_id(self):
+                    wid = self._next_id
+                    self._next_id += 1
+                    return wid
+
+            class FakeRoot:
+                def __init__(self):
+                    self.wid = 0x100
+                    self.active = 0
+
+                def get_property(self, name, prop_type, unpack=int):
+                    if name == "_NET_ACTIVE_WINDOW" and self.active:
+                        return [self.active]
+                    return []
+
+                def set_property(self, name, value):
+                    if name == "_NET_ACTIVE_WINDOW":
+                        self.active = value
+
+            class FakeXWin:
+                def __init__(self, wid, state):
+                    self.wid = wid
+                    self.state = list(state)
+
+                def get_property(self, name, prop_type, unpack=int):
+                    return list(self.state) if name == "_NET_WM_STATE" else []
+
+                def set_property(self, name, value):
+                    if name == "_NET_WM_STATE":
+                        self.state = list(value)
+
+            root = FakeRoot()
+            raw = FakeRawConn()
+            core = SimpleNamespace(
+                name="x11",
+                _root=root,
+                conn=SimpleNamespace(atoms=atoms, conn=raw),
+                qtile=None,
+            )
+            manager = SimpleNamespace(core=core, windows_map={})
+            core.qtile = manager
+            patches.install(manager)
+            first_focus = _Window.focus
+            first_clear = x11_core.Core.clear_focus
+            patches.install(manager)
+            self.assertIs(_Window.focus, first_focus)
+            self.assertIs(x11_core.Core.clear_focus, first_clear)
+            self.assertTrue(getattr(_Window.focus, "_cmd", False))
+
+            class DummyWin:
+                def __init__(self, wid, state, can_focus=True):
+                    self.wid = wid
+                    self.qtile = manager
+                    self.window = FakeXWin(wid, state)
+                    self.can_focus = can_focus
+                    self.grab_clicks = 0
+
+                def _grab_click(self):
+                    self.grab_clicks += 1
+
+                def _amos_focus(self, warp=True):
+                    if not self.can_focus:
+                        return
+                    # Mimic Qtile 0.37 appending without dedup and removing only one copy.
+                    self.window.state.append(77)
+                    old = manager.windows_map.get(root.active)
+                    if old is not None and 77 in old.window.state:
+                        old.window.state.remove(77)
+                    root.active = self.wid
+
+            win_a = DummyWin(0x2200004, [55, 77, 77, 77])
+            win_b = DummyWin(0x4e0000b, [77, 77])
+            win_c = DummyWin(0x520000b, [], can_focus=False)
+            manager.windows_map = {win_a.wid: win_a, win_b.wid: win_b, win_c.wid: win_c}
+            root.active = win_a.wid
+
+            # Non-focusable window must not strip old active window's focused atom.
+            patches.new_focus(win_c, warp=False)
+            self.assertEqual(root.active, win_a.wid)
+            self.assertEqual(win_a.window.state, [55, 77, 77, 77])
+
+            # Focusing win_b deduplicates win_b and strips all duplicate copies from win_a.
+            patches.new_focus(win_b, warp=False)
+            self.assertEqual(root.active, win_b.wid)
+            self.assertEqual(win_b.window.state, [77])
+            self.assertEqual(win_a.window.state, [55])
+
+            # Switching to an empty group clears focused state, re-grabs click, and focuses sink.
+            win_b.window.state = [55, 77, 77]
+            with mock.patch.object(
+                x11_core.Core, "_amos_clear_focus",
+                side_effect=lambda c: c._root.set_property("_NET_ACTIVE_WINDOW", 0),
+            ):
+                patches.clear_focus(core)
+                patches.clear_focus(core)
+
+            self.assertEqual(root.active, 0)
+            self.assertEqual(win_b.window.state, [55])
+            self.assertEqual(win_b.grab_clicks, 1)
+            # Focus sink is created and mapped once, then reused across subsequent clear_focus.
+            creates = [op for op in x11_ops if op[0] == "CreateWindow"]
+            maps = [op for op in x11_ops if op[0] == "MapWindow"]
+            focuses = [op for op in x11_ops if op[0] == "SetInputFocus"]
+            self.assertEqual(len(creates), 1)
+            self.assertEqual(creates[0][1][8], xcffib.xproto.WindowClass.InputOnly)
+            self.assertEqual(creates[0][1][10], xcffib.xproto.CW.OverrideRedirect)
+            self.assertEqual(maps, [("MapWindow", 0x9900001)])
+            self.assertEqual(len(focuses), 2)
+            self.assertEqual(focuses[0][2], 0x9900001)
+            self.assertEqual(focuses[1][2], 0x9900001)
+
+    def test_unmanaged_tooltip_lifecycle_sweeps_hidden_and_blocks_late_maps(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            patches = fixture.module("patches")
+            runtime = fixture.module("runtime")
+            import xcffib.xproto
+            from libqtile.backend.x11 import core as x11_core
+
+            atoms = {
+                "_NET_WM_WINDOW_TYPE": 10,
+                "_NET_WM_WINDOW_TYPE_TOOLTIP": 11,
+                "_NET_WM_WINDOW_TYPE_NOTIFICATION": 12,
+                "_NET_WM_WINDOW_TYPE_MENU": 13,
+                "WM_TRANSIENT_FOR": 14,
+                "WM_CLIENT_LEADER": 15,
+                "_NET_WM_PID": 16,
+                "WM_CLIENT_MACHINE": 17,
+                "_NET_WM_STATE": 18,
+                "_NET_WM_STATE_FOCUSED": 19,
+            }
+            unmapped = []
+            xwin_props = {}
+            xwin_attrs = {}
+
+            class FakeRawCore:
+                def QueryTree(self, root_wid):
+                    return SimpleNamespace(
+                        reply=lambda: SimpleNamespace(children=list(xwin_attrs.keys()))
+                    )
+
+                def UnmapWindowUnchecked(self, wid):
+                    unmapped.append(wid)
+
+            class FakeRawConn:
+                def __init__(self):
+                    self.core = FakeRawCore()
+
+                def get_setup(self):
+                    return SimpleNamespace(resource_id_mask=0x1FFFFF)
+
+            class FakeXWindow:
+                def __init__(self, conn, wid):
+                    self.conn = conn
+                    self.wid = wid
+
+                def get_property(self, prop, prop_type=None, unpack=None):
+                    value = xwin_props.get(self.wid, {}).get(prop)
+                    if value is None:
+                        return [] if unpack is int else None
+                    return value
+
+                def get_attributes(self):
+                    return xwin_attrs.get(self.wid)
+
+                def unmap(self):
+                    self.conn.conn.core.UnmapWindowUnchecked(self.wid)
+
+            class ManagedWin(FakeWindow):
+                def __init__(self, wid, manager, group, hidden=False):
+                    self._wid = wid
+                    self.qtile = manager
+                    self._group = group
+                    self.hidden = hidden
+                    self.window = FakeXWindow(manager.core.conn, wid)
+
+                def get_wm_class(self):
+                    return ("google-chrome", "Google-chrome")
+
+                def _amos_hide(self):
+                    self.hidden = True
+
+            screen = SimpleNamespace(group=None)
+            screen2 = SimpleNamespace(group=None)
+            group_f = SimpleNamespace(name="f", screen=screen)
+            group_2 = SimpleNamespace(name="2", screen=screen2)
+            group_e = SimpleNamespace(name="e", screen=None)
+            screen.group = group_f
+            screen2.group = group_2
+
+            raw = FakeRawConn()
+            conn = SimpleNamespace(atoms=atoms, conn=raw)
+            core = SimpleNamespace(
+                name="x11", _root=SimpleNamespace(wid=0x100), conn=conn, qtile=None
+            )
+            manager = SimpleNamespace(core=core, screens=[screen, screen2], windows_map={})
+            core.qtile = manager
+            patches.install(manager)
+            self.assertNotIn(xcffib.xproto.MapNotifyEvent, x11_core._IGNORED_EVENTS)
+            self.assertEqual(
+                x11_core.EVENT_TO_HANDLER[xcffib.xproto.MapNotifyEvent],
+                "handle_MapNotify",
+            )
+            state = runtime.get_state(manager)
+
+            chrome = ManagedWin(0x2200004, manager, group_f, hidden=False)
+            bwrap_a = ManagedWin(0x6200017, manager, group_2, hidden=False)
+            bwrap_b = ManagedWin(0x6400017, manager, group_e, hidden=True)
+            manager.windows_map = {
+                chrome.wid: chrome,
+                bwrap_a.wid: bwrap_a,
+                bwrap_b.wid: bwrap_b,
+            }
+            xwin_props[chrome.wid] = {"_NET_WM_PID": [21438], "WM_CLIENT_MACHINE": "host"}
+            xwin_props[bwrap_a.wid] = {"_NET_WM_PID": [2], "WM_CLIENT_LEADER": [0x620000F]}
+            xwin_props[bwrap_b.wid] = {"_NET_WM_PID": [2], "WM_CLIENT_LEADER": [0x640000F]}
+
+            # Pre-existing viewable tooltip before startup is passively seeded (never unmapped).
+            xwin_props[0x2200090] = {
+                "_NET_WM_WINDOW_TYPE": [11],
+                "_NET_WM_PID": [21438],
+            }
+            xwin_attrs[0x2200090] = SimpleNamespace(
+                override_redirect=True, map_state=xcffib.xproto.MapState.Viewable
+            )
+            # Non-tooltip override-redirect (dunst notification) must never be tracked.
+            xwin_props[0x7000001] = {"_NET_WM_WINDOW_TYPE": [12], "_NET_WM_PID": [21438]}
+            xwin_attrs[0x7000001] = SimpleNamespace(
+                override_redirect=True, map_state=xcffib.xproto.MapState.Viewable
+            )
+            # Standalone unmanaged tooltip (no managed window owns it) must never be unmapped.
+            xwin_props[0x8000001] = {"_NET_WM_WINDOW_TYPE": [11], "_NET_WM_PID": [99999]}
+            # Hidden bwrap_b tooltip (PID=2, distinct client_leader/client_base).
+            xwin_props[0x6400099] = {
+                "_NET_WM_WINDOW_TYPE": [11],
+                "_NET_WM_PID": [2],
+                "WM_CLIENT_LEADER": [0x640000F],
+            }
+            # Visible bwrap_a tooltip (PID=2, distinct client_leader/client_base).
+            xwin_props[0x6200099] = {
+                "_NET_WM_WINDOW_TYPE": [11],
+                "_NET_WM_PID": [2],
+                "WM_CLIENT_LEADER": [0x620000F],
+            }
+            # Late-mapped Chrome tooltip (500ms hover timer race after workspace switch).
+            xwin_props[0x22000AA] = {
+                "_NET_WM_WINDOW_TYPE": [11],
+                "_NET_WM_PID": [21438],
+            }
+
+            with mock.patch.object(patches, "XWindow", FakeXWindow):
+                patches.seed_unmanaged_tooltips(manager)
+                self.assertEqual(set(state["unmanaged_tooltips"]), {0x2200090})
+                self.assertEqual(unmapped, [])
+
+                # Notification and standalone tooltips are ignored/kept.
+                patches.handle_map_notify(
+                    core, SimpleNamespace(window=0x7000001, override_redirect=True)
+                )
+                self.assertNotIn(0x7000001, state["unmanaged_tooltips"])
+                patches.handle_map_notify(
+                    core, SimpleNamespace(window=0x8000001, override_redirect=True)
+                )
+                self.assertIn(0x8000001, state["unmanaged_tooltips"])
+
+                # bwrap_b (hidden) tooltip is unmapped immediately without touching visible bwrap_a.
+                patches.handle_map_notify(
+                    core, SimpleNamespace(window=0x6400099, override_redirect=True)
+                )
+                patches.handle_map_notify(
+                    core, SimpleNamespace(window=0x6200099, override_redirect=True)
+                )
+                self.assertEqual(unmapped, [0x6400099])
+                self.assertIn(0x6200099, state["unmanaged_tooltips"])
+                self.assertNotIn(0x6400099, state["unmanaged_tooltips"])
+
+                # During active config reload, hiding does not unmap unmanaged tooltips.
+                state["reload_active"] = True
+                patches.sweep_orphaned_tooltips(manager)
+                self.assertEqual(unmapped, [0x6400099])
+                state["reload_active"] = False
+
+                # Switching away from group_f hides Chrome -> Chrome tooltip 0x2200090 is swept,
+                # standalone tooltip 0x8000001 stays untouched.
+                group_f.screen = None
+                patches.new_hide(chrome)
+                self.assertEqual(unmapped, [0x6400099, 0x2200090])
+                self.assertNotIn(0x2200090, state["unmanaged_tooltips"])
+                self.assertIn(0x8000001, state["unmanaged_tooltips"])
+
+                # Late-mapped Chrome tooltip (hover timer after switch) is unmapped on arrival.
+                patches.handle_map_notify(
+                    core, SimpleNamespace(window=0x22000AA, override_redirect=True)
+                )
+                self.assertEqual(unmapped, [0x6400099, 0x2200090, 0x22000AA])
+                self.assertNotIn(0x22000AA, state["unmanaged_tooltips"])
+
+                # UnmapNotify evicts tracked tooltips (X11 also emits UnmapNotify before Destroy)
+                # and delegates cleanly to native handler.
+                with mock.patch.object(
+                    x11_core.Core, "_amos_handle_unmap_notify", mock.Mock()
+                ) as orig_unmap:
+                    patches.handle_unmap_notify(core, SimpleNamespace(window=0x6200099))
+                    patches.handle_unmap_notify(core, SimpleNamespace(window=0x8000001))
+                    self.assertEqual(orig_unmap.call_count, 2)
+                self.assertEqual(state["unmanaged_tooltips"], {})
+
+    def test_multi_window_tooltip_respects_transient_for_and_visible_sibling(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            patches = fixture.module("patches")
+
+            atoms = {"_NET_WM_WINDOW_TYPE_TOOLTIP": 11}
+            raw = SimpleNamespace(get_setup=lambda: SimpleNamespace(resource_id_mask=0x1FFFFF))
+            conn = SimpleNamespace(atoms=atoms, conn=raw)
+            core = SimpleNamespace(name="x11", conn=conn)
+            screen1 = SimpleNamespace(group=None)
+            visible_group = SimpleNamespace(name="f", screen=screen1)
+            hidden_group = SimpleNamespace(name="d", screen=None)
+            screen1.group = visible_group
+            manager = SimpleNamespace(core=core, screens=[screen1], windows_map={})
+
+            class ManagedWin(FakeWindow):
+                def __init__(self, wid, group, hidden):
+                    self._wid = wid
+                    self._group = group
+                    self.hidden = hidden
+                    self.window = SimpleNamespace(get_property=lambda *a, **kw: [])
+
+            win_visible = ManagedWin(0x2200004, visible_group, hidden=False)
+            win_hidden = ManagedWin(0x2200008, hidden_group, hidden=True)
+            manager.windows_map = {win_visible.wid: win_visible, win_hidden.wid: win_hidden}
+
+            # Same client_base without transient_for: NOT orphaned while one window is visible.
+            self.assertFalse(patches.is_tooltip_orphaned(manager, {
+                "transient_for": None, "client_leader": None,
+                "client_base": 0x2200000, "pid": 21438, "machine": None,
+            }))
+            # Exact transient_for pointing at hidden window: orphaned.
+            self.assertTrue(patches.is_tooltip_orphaned(manager, {
+                "transient_for": win_hidden.wid, "client_leader": None,
+                "client_base": 0x2200000, "pid": 21438, "machine": None,
+            }))
+            # Exact transient_for pointing at visible window: kept.
+            self.assertFalse(patches.is_tooltip_orphaned(manager, {
+                "transient_for": win_visible.wid, "client_leader": None,
+                "client_base": 0x2200000, "pid": 21438, "machine": None,
+            }))
+            # Once both windows are hidden, client_base tooltip becomes orphaned.
+            win_visible.hidden = True
+            self.assertTrue(patches.is_tooltip_orphaned(manager, {
+                "transient_for": None, "client_leader": None,
+                "client_base": 0x2200000, "pid": 21438, "machine": None,
+            }))
+
 
 if __name__ == "__main__":
     unittest.main()

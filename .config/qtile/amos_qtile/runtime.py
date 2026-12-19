@@ -22,11 +22,12 @@ def get_state(manager):
             "schema": SCHEMA, "shell": None, "previous_focused": [], "hooks": [],
             "input_generation": 0, "input_timer": None, "pending_inputstr": None,
             "super_r_keycodes": [], "reload_snapshot": None, "reload_active": False,
-            "installed": False,
+            "installed": False, "unmanaged_tooltips": {},
         }
         manager._amos_runtime = state
     if not isinstance(state, dict) or state.get("schema") != SCHEMA:
         raise RuntimeError("Unsupported Qtile runtime state; explicit restart migration required")
+    state.setdefault("unmanaged_tooltips", {})
     return state
 
 
@@ -205,6 +206,7 @@ def on_startup():
         state.pop(retired, None)
     _retire_refresh_commands()
     bindings.enable_key_release_events(manager)
+    patches.seed_unmanaged_tooltips(manager)
     state["initializing"] = False
     if state["reload_snapshot"] is None:
         scratchpads.recover_windows(manager)
