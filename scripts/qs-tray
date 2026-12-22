@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Launch or control the Quickshell tray dock.
 # Usage:
-#   qs-tray            # run foreground daemon (for systemd/qs-tray.service)
-#   qs-tray toggle     # toggle centered tray dock via IPC
+#   qs-tray [run]      # run foreground daemon (for systemd/qs-tray.service)
+#   qs-tray wait-ready # wait up to 4s for org.kde.StatusNotifierWatcher on D-Bus
+#   qs-tray toggle     # toggle centered tray dock via IPC (auto-starts unit if needed)
 #   qs-tray show|hide|status
 
 set -euo pipefail
@@ -12,15 +13,53 @@ if [[ ! -f "$CONFIG" ]]; then
     CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.config/quickshell/tray/shell.qml"
 fi
 
+wait_sni_ready() {
+    local tries="${1:-40}"
+    local i
+    for ((i = 0; i < tries; i++)); do
+        if busctl --user --no-pager list 2>/dev/null | grep -q '^org\.kde\.StatusNotifierWatcher[[:space:]]'; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+wait_ipc_ready() {
+    local tries="${1:-30}"
+    local i
+    for ((i = 0; i < tries; i++)); do
+        if qs -p "$CONFIG" ipc call tray status >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
 case "${1:-run}" in
     run)
         exec quickshell -p "$CONFIG"
         ;;
-    toggle|show|hide|status)
+    wait-ready)
+        wait_sni_ready "${2:-40}"
+        ;;
+    toggle|show)
+        if qs -p "$CONFIG" ipc call tray "$1" 2>/dev/null; then
+            exit 0
+        fi
+        systemctl --user start qs-tray.service
+        if wait_ipc_ready 30; then
+            exec qs -p "$CONFIG" ipc call tray show
+        fi
+        echo "qs-tray: timed out waiting for qs-tray.service IPC" >&2
+        exit 1
+        ;;
+    hide|status)
         exec qs -p "$CONFIG" ipc call tray "$1"
         ;;
     *)
-        echo "usage: qs-tray [run|toggle|show|hide|status]" >&2
+        echo "usage: qs-tray [run|wait-ready|toggle|show|hide|status]" >&2
         exit 2
         ;;
 esac

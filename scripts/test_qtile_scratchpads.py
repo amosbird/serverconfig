@@ -22,7 +22,7 @@ class QtileScratchpadTest(unittest.TestCase):
         self.manager.trace.clear()
 
     def test_all_dropdown_shortcuts_use_unified_raise_and_focus_toggle(self):
-        shortcuts = {"1": "ioa", "4": "stalonetray", "8": "chatgpt", "9": "webchat",
+        shortcuts = {"1": "ioa", "8": "chatgpt", "9": "webchat",
                      "0": "tdesktop", "minus": "stardict", "b": "bookmarks"}
         for key, name in shortcuts.items():
             with self.subTest(key=key):
@@ -35,6 +35,12 @@ class QtileScratchpadTest(unittest.TestCase):
                     self.assertEqual(call.name, "function")
                     call.args[0](self.manager)
                     toggle.assert_called_once_with(name)
+
+        tray_binding = [binding for binding in self.config.keys
+                        if binding.key == "4" and set(binding.modifiers) == {"control", "mod1"}]
+        self.assertEqual(len(tray_binding), 1)
+        self.assertEqual(tray_binding[0].commands[0].name, "spawn")
+        self.assertEqual(tray_binding[0].commands[0].args, ("qs-tray toggle",))
 
     def test_toggle_adopts_existing_window_instead_of_hanging_on_systemd_spawn(self):
         window = FakeWindow(self.manager, name="iOA")
@@ -54,10 +60,10 @@ class QtileScratchpadTest(unittest.TestCase):
         self.assertEqual(window_effects(self.manager), [])
 
     def test_the_tray_row_stays_centered_however_many_icons_it_holds(self):
-        window = FakeWindow(self.manager, name="stalonetray")
+        window = FakeWindow(self.manager, name="quickshell-tray")
         window._place = mock.Mock(side_effect=window.place)
         patches = self.fixture.module("patches")
-        for width in (96, 288, 480):
+        for width in (380, 620, 960):
             window.width = width
             patches.center_tray(window)
             self.assertEqual((window.x, window.y), ((1920 - width) // 2, (1080 - 555) // 2))
@@ -67,29 +73,31 @@ class QtileScratchpadTest(unittest.TestCase):
         # Native hints can change the requested size: center the actual resulting size.
         def native_place(x, y, width, height, *_args, **_kwargs):
             window.x, window.y = x, y
-            window.width, window.height = min(width, 288), min(height, 96)
+            window.width, window.height = min(width, 620), min(height, 68)
         window._place.side_effect = native_place
-        patches.new_place(window, 0, 0, 500, 300, 8, "red")
-        self.assertEqual((window.x, window.y, window.width, window.height), (816, 492, 288, 96))
+        patches.new_place(window, 0, 0, 800, 300, 8, "red")
+        self.assertEqual((window.x, window.y, window.width, window.height), (650, 506, 620, 68))
         window.group = self.manager.screens[1].group
         patches.center_tray(window)
-        self.assertEqual((window.x, window.y), (2736, 492))
+        self.assertEqual((window.x, window.y), (2570, 506))
 
-    def test_tray_drops_the_fcitx5_xembed_icon(self):
-        source = (ROOT / "scripts/tray").read_text()
-        self.assertIn("exec stalonetray --icon-size=96 --kludges=force_icons_size", source)
-        self.assertNotIn("fcitx5-remote", source)
-        self.assertIn("ignore_classes fcitx", (ROOT / ".stalonetrayrc").read_text())
-        self.assertIn("remember_icon_order false", (ROOT / ".stalonetrayrc").read_text())
-        dropdown = next(group for group in self.config.groups
-                        if group.name == "scratchpad").dropdowns
-        self.assertEqual(next(dd.command for dd in dropdown if dd.name == "stalonetray"), "tray")
-        self.assertIn('run "tray" systemctl --user start tray.service',
-                      (ROOT / "scripts/startup").read_text())
-        unit = (ROOT / "systemd/tray.service").read_text()
-        self.assertIn("ExecStart=/home/amos/scripts/tray", unit)
+    def test_quickshell_tray_replaces_legacy_stalonetray_stack(self):
+        startup = (ROOT / "scripts/startup").read_text()
+        self.assertIn('run "qs-tray" systemctl --user start qs-tray.service', startup)
+        self.assertIn('run "qs-tray-ready" qs-tray wait-ready', startup)
+        self.assertLess(
+            startup.index('run "qs-tray-ready" qs-tray wait-ready'),
+            startup.index('run_fish_bg "copyq"'),
+        )
+        self.assertNotRegex(startup, r"(?<![-\w])tray\.service\b")
+        unit = (ROOT / "systemd/qs-tray.service").read_text()
+        self.assertIn("ExecStart=/home/amos/scripts/qs-tray run", unit)
         self.assertIn("Restart=always", unit)
-        self.assertIn("systemd/tray.service", (ROOT / "restore.sh").read_text())
+        restore = (ROOT / "restore.sh").read_text()
+        self.assertIn("systemd/qs-tray.service", restore)
+        self.assertIn('"$HOME/.config/systemd/user/tray.service"', restore)
+        self.assertFalse((ROOT / "scripts/tray").exists())
+        self.assertFalse((ROOT / ".stalonetrayrc").exists())
 
     def test_bookmark_manager_is_a_reusable_scratchpad(self):
         source = (ROOT / "scripts/bookmark-manager").read_text()

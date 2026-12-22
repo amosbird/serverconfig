@@ -196,7 +196,7 @@ def build_keys():
         Key([ctrl, alt], "1", scratchpads.toggle_scratchpad("ioa")),
         Key([ctrl, alt], "2", focus_or_spawn_wecom()),
         Key([ctrl, alt], "3", focus_or_spawn_wechat()),
-        Key([ctrl, alt], "4", scratchpads.toggle_scratchpad("stalonetray")),
+        Key([ctrl, alt], "4", lazy.spawn("qs-tray toggle")),
         Key([ctrl, alt], "8", scratchpads.toggle_scratchpad("chatgpt")),
         Key([ctrl, alt], "9", scratchpads.toggle_scratchpad("webchat")),
         Key([ctrl, alt], "0", scratchpads.toggle_scratchpad("tdesktop")),

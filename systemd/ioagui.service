@@ -8,6 +8,7 @@
 # exactly one GUI, owned by systemd.
 [Unit]
 Description=iOA zero-trust client GUI
+After=qs-tray.service
 
 [Service]
 Environment=DISPLAY=:0

@@ -137,7 +137,6 @@ def build_desktop(snapshot):
             (scratchpad_matches["chatgpt"], "#84A98C"),
             (scratchpad_matches["bookmarks"], "#4F6D7A"),
             (scratchpad_matches["stardict"], "#E83E8C"),
-            (scratchpad_matches["stalonetray"], "#F2CC8F"),
             (Match(wm_class="Google-chrome", role="pop-up"), "#6A994E"),
             (Match(wm_class="copyq"), "#E9C46A"),
         ],

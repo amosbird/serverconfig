@@ -465,10 +465,7 @@ class ConditionalBorderWidth(int):
 
 
 def center_tray(win):
-    if (
-        not scratchpads.matches(win.qtile, "stalonetray", win)
-        and getattr(win, "name", None) != "quickshell-tray"
-    ):
+    if getattr(win, "name", None) != "quickshell-tray":
         return
     screen = (win.group.screen if win.group else None) or win.qtile.current_screen
     if screen is None:

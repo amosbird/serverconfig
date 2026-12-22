@@ -84,21 +84,20 @@ class QtileConfigTest(unittest.TestCase):
             self.assertEqual(super_zero[0].commands[0].name, "reload_config")
             dropdowns = config.groups[0].dropdowns
             self.assertEqual([dd.name for dd in dropdowns], [
-                "ioa", "tdesktop", "webchat", "chatgpt", "bookmarks", "stardict", "stalonetray",
+                "ioa", "tdesktop", "webchat", "chatgpt", "bookmarks", "stardict",
             ])
             self.assertEqual([(dd.x, dd.y, dd.width, dd.height, dd.opacity)
                               for dd in dropdowns], [
                 (0.26, 0.224, 0.8, 0.35, 1.0), (0.1, 0.1, 0.8, 0.85, 1.0),
                 (0.1, 0.1, 0.8, 0.85, 1.0), (0.1, 0.1, 0.8, 0.85, 1.0),
-                (0.1, 0.05, 0.8, 0.9, 1.0), (0.25, 0.1, 0.5, 0.8, 0.75),
-                (0.1, 0.0, 0.8, 0.35, 0.9)])
+                (0.1, 0.05, 0.8, 0.9, 1.0), (0.25, 0.1, 0.5, 0.8, 0.75)])
             self.assertEqual([(dd.command, dd.on_focus_lost_hide, dd.warp_pointer)
                               for dd in dropdowns], [
                 ("systemctl --user start ioagui.service", True, True),
                 ("env DESKTOPINTEGRATION=1 /opt/telegram/Telegram", False, True),
                 ("runchat", False, True),
                 ("runai", False, True), ("bookmark-manager", False, True),
-                ("kitty -T stardict -e dict.sh", True, True), ("tray", True, True)])
+                ("kitty -T stardict -e dict.sh", True, True)])
 
     def test_ordinary_offline_fixture_runs_exact_ipc_without_managed_gate(self):
         fixture_path = CONFIG.parents[2] / "scripts/browser_lifecycle_native_fixture.py"
@@ -223,7 +222,6 @@ class QtileConfigTest(unittest.TestCase):
                 ("webchat", "wm_class", "webchat"),
                 ("chatgpt", "wm_class", "chatgpt"),
                 ("stardict", "title", "stardict"),
-                ("stalonetray", "title", "stalonetray"),
                 ("bookmarks", "wm_class", "bookmark-manager"),
                 ("bookmarks", "wm_instance_class",
                  "aocepclkpgckjeikiphffdlileoaceec__bookmarks.html"),
@@ -246,7 +244,7 @@ class QtileConfigTest(unittest.TestCase):
                 path = pathlib.Path(tmp) / "scratchpads.toml"
                 invalid_variants = [
                     source + "#" * (64 * 1024),
-                    source.replace('command = "tray"', 'command = "' + "x" * 4097 + '"'),
+                    source.replace('command = "runchat"', 'command = "' + "x" * 4097 + '"'),
                     source.replace('match = [{title = "iOA"}]',
                                    'match = [' + ','.join('{title = "iOA"}' for _ in range(17))
                                    + ']'),
@@ -260,7 +258,7 @@ class QtileConfigTest(unittest.TestCase):
                     source.replace("warp_pointer = true", 'warp_pointer = "true"'),
                     source.replace('name = "tdesktop"', 'name = "ioa"'),
                     source.replace('name = "ioa"', 'name = ""'),
-                    source.replace('command = "tray"', 'command = ["tray"]'),
+                    source.replace('command = "runchat"', 'command = ["runchat"]'),
                     source.replace('match = [{title = "iOA"}]', "match = []"),
                     source.replace('title = "iOA"', 'func = "arbitrary"'),
                     source.replace('title = "iOA"', 'title = 12'),

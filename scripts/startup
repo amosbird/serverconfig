@@ -32,15 +32,12 @@ run_fish_bg() {
 }
 
 run_bg "caps-indicator" caps-indicator
-run "bluetooth-indicator" systemctl --user start bluetooth-indicator.service
-run "network-indicator" systemctl --user start network-indicator.service
-run "gpu-indicator" systemctl --user start gpu-indicator.service
-run "battery-indicator" systemctl --user start battery-indicator.service
-run "fcitx5-indicator" systemctl --user start fcitx5-indicator.service
-run "tray" systemctl --user start tray.service
-# Start order does not decide the icon order: the indicators sort out the end
-# of the row between them (scripts/trayorder.py).
-run "clock-indicator" systemctl --user start clock-indicator.service
+# Start the StatusNotifierWatcher (Quickshell tray) first and wait until it
+# owns org.kde.StatusNotifierWatcher so Qt/SNI apps launched below (copyq,
+# flameshot, fcitx5, WeCom, WeChat, iOA) register natively instead of falling
+# back to XEmbed.
+run "qs-tray" systemctl --user start qs-tray.service
+run "qs-tray-ready" qs-tray wait-ready
 run "display-watcher" systemctl --user start display-watcher.service
 run "redshift" redshiftctl on
 run "xset-dpms" xset s off -dpms

@@ -29,7 +29,6 @@ class FloatingBorderColorsTest(unittest.TestCase):
             ("chatgpt", ("chatgpt",), "normal", "#84A98C"),
             ("Bookmarks", ("bookmark-manager",), "normal", "#4F6D7A"),
             ("stardict", ("kitty",), "normal", "#E83E8C"),
-            ("stalonetray", ("stalonetray",), "normal", "#F2CC8F"),
             ("popup", ("Google-chrome",), "pop-up", "#6A994E"),
             ("copyq", ("copyq",), "normal", "#E9C46A"),
         ]
@@ -41,6 +40,7 @@ class FloatingBorderColorsTest(unittest.TestCase):
 
     def test_borderless_utility_windows_have_zero_width(self):
         for title, classes in (("float", ("kitty",)), ("dtpick", ("kitty",)),
+                               ("quickshell-tray", ()),
                                ("urxvt_scratchpad", ("kitty",)), ("shot", ("flameshot",)),
                                ("企业微信", ("WeCom", "wecom")),
                                ("微信", ("wechat", "wechat")),

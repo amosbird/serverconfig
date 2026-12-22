@@ -148,6 +148,68 @@ class TrayBackendTest(unittest.TestCase):
         self.assertNotIn("import cairo", source)
         self.assertNotIn("trayorder", source)
 
+    def test_gpu_provider_skips_periodic_xrandr_layout_poll(self):
+        from unittest import mock
+
+        prov = object.__new__(module.GpuProvider)
+        prov.emit = module.Emitter(io.StringIO())
+        prov.layout = "unknown"
+        prov.gpulayout = mock.Mock()
+        prov.gpulayout.detect_current_layout.return_value = "nvidia"
+        prov.displayctl = mock.Mock()
+        prov.displayctl.check_nvidia_gpu_health.return_value = mock.Mock(
+            healthy=True, status="ok", reason=""
+        )
+
+        with mock.patch.object(prov, "_read_dgpu_pm", return_value=("active", "auto")):
+            prov.refresh(refresh_layout=True)
+            self.assertEqual(prov.layout, "nvidia")
+            self.assertEqual(prov.gpulayout.detect_current_layout.call_count, 1)
+
+            prov.refresh(refresh_layout=False)
+            prov.refresh(refresh_layout=False)
+            self.assertEqual(prov.gpulayout.detect_current_layout.call_count, 1)
+
+            prov.refresh(refresh_layout=True)
+            self.assertEqual(prov.gpulayout.detect_current_layout.call_count, 2)
+
+    def test_qs_tray_startup_restore_and_legacy_cleanup_contracts(self):
+        qs_tray = (ROOT / "scripts/qs-tray").read_text(encoding="utf-8")
+        self.assertIn("wait-ready)", qs_tray)
+        self.assertIn("StatusNotifierWatcher", qs_tray)
+        self.assertIn("systemctl --user start qs-tray.service", qs_tray)
+
+        unit = (ROOT / "systemd/qs-tray.service").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/home/amos/scripts/qs-tray run", unit)
+        self.assertIn("Restart=always", unit)
+        self.assertIn("LANG=en_US.UTF-8", unit)
+
+        ioa_unit = (ROOT / "systemd/ioagui.service").read_text(encoding="utf-8")
+        self.assertIn("After=qs-tray.service", ioa_unit)
+
+        startup = (ROOT / "scripts/startup").read_text(encoding="utf-8")
+        self.assertIn('run "qs-tray" systemctl --user start qs-tray.service', startup)
+        self.assertIn('run "qs-tray-ready" qs-tray wait-ready', startup)
+        for retired in (
+            "tray.service",
+            "bluetooth-indicator.service",
+            "network-indicator.service",
+            "gpu-indicator.service",
+            "battery-indicator.service",
+            "fcitx5-indicator.service",
+            "clock-indicator.service",
+        ):
+            self.assertNotRegex(startup, rf"(?<![-\w]){retired.replace('.', r'\.')}\b")
+            self.assertFalse((ROOT / "systemd" / retired).exists(), retired)
+
+        restore = (ROOT / "restore.sh").read_text(encoding="utf-8")
+        self.assertIn('install -Dm644 "$DIR/systemd/qs-tray.service"', restore)
+        self.assertIn('install -Dm644 "$DIR/systemd/audio-mute-led.service"', restore)
+        self.assertNotIn('install -Dm644 "$DIR/systemd/tray.service"', restore)
+
+        for qml in ("shell.qml", "Backend.qml", "GlyphCanvas.qml", "ActionDrawer.qml"):
+            self.assertTrue((ROOT / ".config/quickshell/tray" / qml).is_file(), qml)
+
 
 if __name__ == "__main__":
     unittest.main()

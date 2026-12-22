@@ -75,15 +75,3 @@ height = 0.8
 opacity = 0.75
 on_focus_lost_hide = true
 warp_pointer = true
-
-[[dropdowns]]
-name = "stalonetray"
-command = "tray"
-match = [{title = "stalonetray"}]
-x = 0.1
-y = 0.0
-width = 0.8
-height = 0.35
-opacity = 0.9
-on_focus_lost_hide = true
-warp_pointer = true

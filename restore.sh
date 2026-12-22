@@ -64,7 +64,6 @@ configs=(
     .xprofile
     .xinitrc
     .xserverrc
-    .stalonetrayrc
     .bashrc
     .perltidyrc
     .wgetrc
@@ -304,24 +303,8 @@ if [[ -n $GUI ]]; then
     sudo systemctl enable --now touchegg.service
     install -Dm644 "$DIR/systemd/audio-mute-led.service" \
         "$HOME/.config/systemd/user/audio-mute-led.service"
-    install -Dm644 "$DIR/systemd/bluetooth-indicator.service" \
-        "$HOME/.config/systemd/user/bluetooth-indicator.service"
-    install -Dm644 "$DIR/systemd/network-indicator.service" \
-        "$HOME/.config/systemd/user/network-indicator.service"
-    install -Dm644 "$DIR/systemd/gpu-indicator.service" \
-        "$HOME/.config/systemd/user/gpu-indicator.service"
-    install -Dm644 "$DIR/systemd/battery-indicator.service" \
-        "$HOME/.config/systemd/user/battery-indicator.service"
-    install -Dm644 "$DIR/systemd/fcitx5-indicator.service" \
-        "$HOME/.config/systemd/user/fcitx5-indicator.service"
-    install -Dm644 "$DIR/systemd/clock-indicator.service" \
-        "$HOME/.config/systemd/user/clock-indicator.service"
     install -Dm644 "$DIR/systemd/display-watcher.service" \
         "$HOME/.config/systemd/user/display-watcher.service"
-    # Keep stalonetray in its own user unit so restarting an indicator never
-    # tears down the tray or other docked apps.
-    install -Dm644 "$DIR/systemd/tray.service" \
-        "$HOME/.config/systemd/user/tray.service"
     install -Dm644 "$DIR/systemd/qs-tray.service" \
         "$HOME/.config/systemd/user/qs-tray.service"
     # The ngnclient daemon bounces a dead session via
@@ -386,7 +369,15 @@ if [[ -n $GUI ]]; then
         printf '[freeclip-session]\ndesired-mode=hfp\n' \
             > "$HOME/.local/state/wireplumber/freeclip-session"
     rm -f "$HOME/.config/systemd/user/bluetooth-audio-default.service" \
-        "$HOME/.config/systemd/user/bluetooth-sco-watchdog.service"
+        "$HOME/.config/systemd/user/bluetooth-sco-watchdog.service" \
+        "$HOME/.config/systemd/user/tray.service" \
+        "$HOME/.config/systemd/user/bluetooth-indicator.service" \
+        "$HOME/.config/systemd/user/network-indicator.service" \
+        "$HOME/.config/systemd/user/gpu-indicator.service" \
+        "$HOME/.config/systemd/user/battery-indicator.service" \
+        "$HOME/.config/systemd/user/fcitx5-indicator.service" \
+        "$HOME/.config/systemd/user/clock-indicator.service" \
+        "$HOME/.stalonetrayrc"
     systemctl --user daemon-reload
     systemctl --user enable --now ioa-health.timer
     systemctl --user enable --now audio-mute-led.service
