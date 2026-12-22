@@ -56,3 +56,13 @@
    appname = Chromium
    summary = "Download Complete"
    script = /home/amos/scripts/dunst_download_complete.sh
+
+[wecom_ignore]
+   appname = "企业微信"
+   skip_display = true
+   history_ignore = true
+
+[wecom_en_ignore]
+   appname = "WeCom"
+   skip_display = true
+   history_ignore = true

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=WeCom
+Name[zh_CN]=企业微信
+Comment=WeCom
+Comment[zh_CN]=企业微信
+Icon=/usr/share/icons/hicolor/256x256/apps/uniwecom.png
+TryExec=/usr/bin/uniwecom
+Exec=/home/amos/scripts/uniwecom-open %U
+StartupWMClass=wecom
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/uniwecom;x-scheme-handler/wxwork;x-scheme-handler/wxworksaas;x-scheme-handler/wework;

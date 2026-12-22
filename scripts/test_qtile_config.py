@@ -74,8 +74,10 @@ class QtileConfigTest(unittest.TestCase):
                             auto_minimize=False, wmname="LG3D")
             for name, value in expected.items():
                 self.assertEqual(getattr(config, name), value, name)
-            self.assertEqual([group.name for group in config.groups],
-                             ["scratchpad", "h", "2", "w", "e", "d", "f", "v", "n", "i", "o", "c"])
+            self.assertEqual(
+                [group.name for group in config.groups],
+                ["scratchpad", "h", "2", "3", "w", "e", "d", "f", "v", "n", "i", "o", "c"],
+            )
             self.assertIsNone(config.screens[0].top)
             super_zero = [key for key in config.keys if key.key == "0" and "mod4" in key.modifiers]
             self.assertEqual([tuple(sorted(key.modifiers)) for key in super_zero], [("mod4",)])
@@ -699,6 +701,217 @@ class QtileConfigTest(unittest.TestCase):
                 "transient_for": None, "client_leader": None,
                 "client_base": 0x2200000, "pid": 21438, "machine": None,
             }))
+
+
+    def test_wecom_ctrl_alt_2_workspace_rules_and_focus_or_spawn(self):
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            fixture.manager.rebuild()
+            bindings = fixture.module("bindings")
+            desktop = fixture.module("desktop")
+
+            # Group "2" stays on max layout for WeCom multi-window suite.
+            group_2_def = next(group for group in config.groups if group.name == "2")
+            self.assertEqual(group_2_def.layout, "max")
+
+            # Wemeet hotkeys are removed; Ctrl+Alt+2 activates WeCom; Ctrl+Alt+Shift+2 moves to "2".
+            self.assertFalse(any(
+                key.key == "2" and set(key.modifiers) == {"mod3"}
+                for key in config.keys
+            ))
+            ctrl_alt_2 = [
+                key for key in config.keys
+                if key.key == "2" and set(key.modifiers) == {"control", "mod1"}
+            ]
+            self.assertEqual(len(ctrl_alt_2), 1)
+            self.assertEqual(ctrl_alt_2[0].commands[0].name, "function")
+            self.assertTrue(any(
+                key.key == "2" and set(key.modifiers) == {"control", "mod1", "shift"}
+                for key in config.keys
+            ))
+
+            # dgroups_app_rules routes WeCom and its WeChatAppEx/libwemeet engines to group "2".
+            wecom_rule = next(rule for rule in config.dgroups_app_rules if rule.group == "2")
+
+            def make_probe(classes, pid=0):
+                probe = SimpleNamespace(
+                    name="x", get_wm_class=lambda: classes, get_pid=lambda: pid,
+                )
+                probe.match = lambda m: m.compare(probe)
+                return probe
+
+            for classes in (("WeCom", "wecom"), ("libwemeet.so", "libwemeet.so")):
+                self.assertTrue(wecom_rule.matches(make_probe(classes)), classes)
+            self.assertFalse(wecom_rule.matches(make_probe(("wemeetapp", "wemeetapp"))))
+            self.assertFalse(wecom_rule.matches(make_probe(("wechat", "wechat"))))
+            with mock.patch.object(
+                desktop, "_read_proc_exe",
+                side_effect=lambda pid: {
+                    101: "/opt/UniWecom/RadiumWMPF/runtime/WeChatAppEx",
+                    102: "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx",
+                }.get(pid),
+            ):
+                self.assertTrue(wecom_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 101)))
+                self.assertFalse(
+                    wecom_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 102))
+                )
+                self.assertFalse(
+                    wecom_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 103))
+                )
+
+            activate = ctrl_alt_2[0].commands[0].args[0]
+            group_2 = fixture.manager.groups_map["2"]
+            toscreen_calls = []
+            group_2.toscreen = lambda: toscreen_calls.append("2")
+
+            # Internal Qtile windows and non-focusable WeCom notification overlays are ignored.
+            fixture.manager.windows_map[999] = type("Internal", (), {"name": "bar", "wid": 999})()
+            toast = FakeWindow(fixture.manager, wid=200, group="2", name="企业微信")
+            toast.get_wm_class = lambda: ("WeCom", "wecom")
+            toast.hints = {"input": 0}
+            toast.window.get_net_wm_state = lambda: [
+                "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP",
+            ]
+
+            # 1. Cold start: shows group "2" first, spawns uniwecom once, debounces double-tap.
+            with mock.patch.object(bindings.time, "monotonic", side_effect=[10.0, 10.5, 13.0]):
+                activate(fixture.manager)
+                activate(fixture.manager)
+                self.assertEqual(toscreen_calls, ["2", "2"])
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "uniwecom")],
+                )
+                # After cooldown elapses with still no managed window (e.g. tray), spawns again.
+                activate(fixture.manager)
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "uniwecom"), ("spawn", "uniwecom")],
+                )
+
+            # 2. Existing WeCom windows on another group migrate to group "2" and focus main window.
+            fixture.manager.trace.clear()
+            doc = FakeWindow(fixture.manager, wid=201, group="h", name="WeDriveMainWindow")
+            doc.get_wm_class = lambda: ("WeCom", "wecom")
+            main = FakeWindow(fixture.manager, wid=202, group="h", name="企业微信")
+            main.get_wm_class = lambda: ("WeCom", "wecom")
+            activate(fixture.manager)
+            self.assertEqual(doc.group.name, "2")
+            self.assertEqual(main.group.name, "2")
+            self.assertIs(group_2.current_window, main)
+            self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+
+            # 3. Already on group "2" with WeDrive focused: preserves active sub-window, no spawn.
+            fixture.manager.trace.clear()
+            doc.focus()
+            activate(fixture.manager)
+            self.assertIs(group_2.current_window, doc)
+            self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+            self.assertEqual(desktop.WECOM_GROUP, "2")
+
+    def test_wechat_ctrl_alt_3_workspace_rules_and_focus_or_spawn(self):
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            fixture.manager.rebuild()
+            bindings = fixture.module("bindings")
+            desktop = fixture.module("desktop")
+
+            # Group "3" uses max layout for WeChat and its mini-program windows.
+            group_3_def = next(group for group in config.groups if group.name == "3")
+            self.assertEqual(group_3_def.layout, "max")
+
+            # Ctrl+Alt+3 activates WeChat; Ctrl+Alt+Shift+3 moves windows to group "3".
+            ctrl_alt_3 = [
+                key for key in config.keys
+                if key.key == "3" and set(key.modifiers) == {"control", "mod1"}
+            ]
+            self.assertEqual(len(ctrl_alt_3), 1)
+            self.assertEqual(ctrl_alt_3[0].commands[0].name, "function")
+            self.assertTrue(any(
+                key.key == "3" and set(key.modifiers) == {"control", "mod1", "shift"}
+                for key in config.keys
+            ))
+
+            # dgroups_app_rules routes WeChat and its WeChatAppEx (not WeCom's) to group "3".
+            wechat_rule = next(rule for rule in config.dgroups_app_rules if rule.group == "3")
+
+            def make_probe(classes, pid=0):
+                probe = SimpleNamespace(
+                    name="x", get_wm_class=lambda: classes, get_pid=lambda: pid,
+                )
+                probe.match = lambda m: m.compare(probe)
+                return probe
+
+            for classes in (("wechat", "wechat"), ("WeChat", "WeChat")):
+                self.assertTrue(wechat_rule.matches(make_probe(classes)), classes)
+            self.assertFalse(wechat_rule.matches(make_probe(("WeCom", "wecom"))))
+            with mock.patch.object(
+                desktop, "_read_proc_exe",
+                side_effect=lambda pid: {
+                    201: "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx",
+                    202: "/opt/UniWecom/RadiumWMPF/runtime/WeChatAppEx",
+                }.get(pid),
+            ):
+                self.assertTrue(
+                    wechat_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 201))
+                )
+                self.assertFalse(
+                    wechat_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 202))
+                )
+                self.assertFalse(
+                    wechat_rule.matches(make_probe(("WeChatAppEx", "WeChatAppEx"), 203))
+                )
+
+            activate = ctrl_alt_3[0].commands[0].args[0]
+            group_3 = fixture.manager.groups_map["3"]
+            toscreen_calls = []
+            group_3.toscreen = lambda: toscreen_calls.append("3")
+
+            # 1. Cold start: shows group "3", spawns wechat once, debounces double-tap.
+            with mock.patch.object(bindings.time, "monotonic", side_effect=[20.0, 20.5, 23.0]):
+                activate(fixture.manager)
+                activate(fixture.manager)
+                self.assertEqual(toscreen_calls, ["3", "3"])
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "wechat")],
+                )
+                activate(fixture.manager)
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "wechat"), ("spawn", "wechat")],
+                )
+
+            # 2. Existing WeChat windows migrate to group "3" and focus main window without
+            #    touching WeCom windows.
+            fixture.manager.trace.clear()
+            wecom_win = FakeWindow(fixture.manager, wid=300, group="2", name="企业微信")
+            wecom_win.get_wm_class = lambda: ("WeCom", "wecom")
+            mp = FakeWindow(fixture.manager, wid=301, group="h", name="小程序")
+            mp.get_wm_class = lambda: ("WeChatAppEx", "WeChatAppEx")
+            mp.get_pid = lambda: 201
+            main = FakeWindow(fixture.manager, wid=302, group="h", name="微信")
+            main.get_wm_class = lambda: ("wechat", "wechat")
+            with mock.patch.object(
+                desktop, "_read_proc_exe",
+                side_effect=lambda pid: (
+                    "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx" if pid == 201 else None
+                ),
+            ):
+                activate(fixture.manager)
+                self.assertEqual(wecom_win.group.name, "2")
+                self.assertEqual(mp.group.name, "3")
+                self.assertEqual(main.group.name, "3")
+                self.assertIs(group_3.current_window, main)
+                self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+
+                # 3. Already on group "3" with mini-program focused: preserves focus, no spawn.
+                fixture.manager.trace.clear()
+                mp.focus()
+                activate(fixture.manager)
+                self.assertIs(group_3.current_window, mp)
+                self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+            self.assertEqual(desktop.WECHAT_GROUP, "3")
 
 
 if __name__ == "__main__":

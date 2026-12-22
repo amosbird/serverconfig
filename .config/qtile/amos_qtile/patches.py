@@ -465,7 +465,10 @@ class ConditionalBorderWidth(int):
 
 
 def center_tray(win):
-    if not scratchpads.matches(win.qtile, "stalonetray", win):
+    if (
+        not scratchpads.matches(win.qtile, "stalonetray", win)
+        and getattr(win, "name", None) != "quickshell-tray"
+    ):
         return
     screen = (win.group.screen if win.group else None) or win.qtile.current_screen
     if screen is None:
@@ -474,6 +477,15 @@ def center_tray(win):
     y = int(screen.y + (screen.height - win.height) / 2)
     if (win.x, win.y) != (x, y):
         win._place(x, y, win.width, win.height, win.borderwidth, win.bordercolor, above=True)
+
+
+def new_paint_borders(self, color, width):
+    if hasattr(width, "get_border_for_window"):
+        width = width.get_border_for_window(self)
+        self._old_bw = width
+    if hasattr(color, "get_border_for_window"):
+        color = color.get_border_for_window(self)
+    return self._amos_paint_borders(color, width)
 
 
 def new_place(self, x, y, width, height, borderwidth, bordercolor, above=False,
@@ -749,6 +761,9 @@ def install(manager):
         if not hasattr(_Window, "_place"):
             _Window._place = _Window.place
         _Window.place = new_place
+        if not hasattr(_Window, "_amos_paint_borders"):
+            _Window._amos_paint_borders = _Window.paint_borders
+        _Window.paint_borders = new_paint_borders
         if not hasattr(_Window, "_amos_hide"):
             _Window._amos_hide = _Window.hide
         _Window.hide = new_hide

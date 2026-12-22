@@ -6,4 +6,4 @@ Exec=/home/amos/scripts/chromium %U
 Name=Google Chrome (Amos Bird profile)
 Icon=google-chrome
 Categories=Network;WebBrowser;
-MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+MimeType=text/html;application/xhtml+xml;application/xhtml_xml;x-scheme-handler/http;x-scheme-handler/https;

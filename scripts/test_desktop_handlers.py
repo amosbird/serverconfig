@@ -15,6 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 APPS_DIR = ROOT / ".local" / "share" / "applications"
 MIMEAPPS = ROOT / ".config" / "mimeapps.list"
 WIN_HANDLER = ROOT / "scripts" / "win-handler.sh"
+UNIWECOM_OPEN = ROOT / "scripts" / "uniwecom-open"
 MYFEH = ROOT / "scripts" / "myfeh"
 ZATHURA = ROOT / "scripts" / "zathura"
 
@@ -97,9 +98,67 @@ class DesktopRegistrationTest(unittest.TestCase):
             "org.telegram.desktop.desktop;",
         )
 
+    def test_wecom_schemes_route_to_native_uniwecom_handler(self):
+        mimeapps = parse_desktop(MIMEAPPS)
+        for section in ("Added Associations", "Default Applications"):
+            for scheme in ("uniwecom", "wework", "wxwork", "wxworksaas"):
+                self.assertEqual(
+                    mimeapps[section][f"x-scheme-handler/{scheme}"],
+                    "uniwecom.desktop;",
+                )
+        self.assertFalse((APPS_DIR / "wxwork.desktop").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = pathlib.Path(tmp)
+            bin_dir = tmpdir / "bin"
+            bin_dir.mkdir()
+            qtile_log = tmpdir / "qtile.log"
+            wecom_log = tmpdir / "wecom.log"
+            make_stub(bin_dir, "qtile", f'printf "%s\\n" "$*" > "{qtile_log}"\n')
+            wecom_stub = make_stub(
+                bin_dir, "uniwecom", f'printf "%s\\n" "$@" > "{wecom_log}"\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "UNIWECOM_BIN": str(wecom_stub),
+            }
+            uri = "wxwork://message?uin=12345&type=1"
+            proc = subprocess.run(
+                [str(UNIWECOM_OPEN), uri],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(qtile_log.read_text(encoding="utf-8").strip(),
+                             "cmd-obj -o group 2 -f toscreen")
+            self.assertEqual(wecom_log.read_text(encoding="utf-8").strip(), uri)
+
     def test_zathura_resolves_helper_relative_to_script_dir(self):
         text = ZATHURA.read_text(encoding="utf-8")
         self.assertIn('"$script_dir/zathura_getfifo.pl"', text)
+
+    def test_default_browser_handlers_and_xprofile_browser_env(self):
+        mimeapps = parse_desktop(MIMEAPPS)
+        defaults = mimeapps["Default Applications"]
+        for mime_type in (
+            "x-scheme-handler/http",
+            "x-scheme-handler/https",
+            "text/html",
+            "application/xhtml+xml",
+            "application/xhtml_xml",
+        ):
+            self.assertEqual(defaults[mime_type], "chromium-amos.desktop;")
+
+        entry = parse_desktop(APPS_DIR / "chromium-amos.desktop")["Desktop Entry"]
+        self.assertEqual(entry["Exec"], "/home/amos/scripts/chromium %U")
+        categories = {c for c in entry.get("Categories", "").split(";") if c}
+        self.assertIn("WebBrowser", categories)
+
+        xprofile = (ROOT / ".xprofile").read_text(encoding="utf-8")
+        self.assertIn('export BROWSER="$HOME/scripts/chromium"', xprofile)
+        self.assertRegex(xprofile, r"_envs=\([\s\S]*\bBROWSER\b[\s\S]*\)")
 
 
 class WinHandlerTest(unittest.TestCase):

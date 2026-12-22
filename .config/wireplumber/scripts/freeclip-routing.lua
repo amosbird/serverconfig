@@ -35,7 +35,7 @@ local STABLE = {
 
 -- Matched case-insensitively as a substring of application.name,
 -- application.process.binary and node.name.
-local FORCED_APPS = { "wemeet" }
+local FORCED_APPS = { "wemeet", "wwmpapp", "wecom", "wechat", "liteav" }
 
 local metadata = nil
 local endpoint_ids = {}   -- endpoint node.name -> node.id

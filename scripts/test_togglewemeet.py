@@ -294,14 +294,6 @@ class ToggleWemeetTest(unittest.TestCase):
         self.assertNotIn("xdotool", script)
         self.assertNotIn("focus_by_name", script)
 
-    def test_wemeet_group_uses_max_layout_for_auxiliary_windows(self):
-        self.assertIn('Group("2", layout="max")', QTILE_DESKTOP.read_text())
-
-    def test_qtile_binding_still_uses_togglewemeet(self):
-        self.assertIn(
-            'Key([ctrl, alt], "2", lazy.spawn("togglewemeet"))', QTILE_BINDINGS.read_text()
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

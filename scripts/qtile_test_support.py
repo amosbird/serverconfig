@@ -188,7 +188,7 @@ class FakeManager(Qtile):
         old_groups = {wid: window.group.name for wid, window in self.windows_map.items()
                       if window.group is not None}
         self.trace.append(("fixture.rebuild_groups_and_screens",))
-        self.groups = [FakeGroup(name) for name in ("h", "2", "f", "other")]
+        self.groups = [FakeGroup(name) for name in ("h", "2", "3", "f", "other")]
         self.groups_map = {group.name: group for group in self.groups}
         self.screens = [FakeScreen(self, index, self.groups[index]) for index in range(2)]
         self.current_screen = self.screens[0]

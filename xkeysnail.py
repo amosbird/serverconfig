@@ -147,6 +147,15 @@ define_keymap(
     "copyq Emacs-like keys",
 )
 
+define_keymap(
+    re.compile(r"^(wecom|WeCom|wechat|WeChat|WeChatAppEx)$"),
+    {
+        K("C-k"): K("up"),
+        K("C-j"): K("down"),
+    },
+    "WeCom/WeChat up/down keys",
+)
+
 # Zoom reset/out/in: LSuper-F1/F2/F3 mirrors Emacs' bare F1/F2/F3 in every other app.
 define_keymap(
     None,

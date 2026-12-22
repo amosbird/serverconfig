@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+qtile cmd-obj -o group 2 -f toscreen >/dev/null 2>&1 || true
+exec "${UNIWECOM_BIN:-/usr/bin/uniwecom}" "$@"

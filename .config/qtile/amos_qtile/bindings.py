@@ -1,12 +1,15 @@
 """Key and mouse builders, with lifecycle-owned deferred input."""
 
+import time
+
 import xcffib.xproto
 from libqtile import qtile
+from libqtile.backend.base import Window as QtileWindow
 from libqtile.backend.x11 import xcbq
 from libqtile.config import Click, Drag, Key
 from libqtile.lazy import lazy
 
-from . import runtime, scratchpads
+from . import desktop, runtime, scratchpads
 
 
 super_r = "mod3"
@@ -72,6 +75,75 @@ def enable_key_release_events(manager=None):
         manager.core._root.set_attribute(eventmask=manager.core.eventmask)
 
 
+_APP_SPAWN_COOLDOWN = 2.0
+
+
+def _matches_app_window(window, classes, exe_prefix):
+    if not isinstance(window, QtileWindow):
+        return False
+    if desktop.is_app_overlay(window):
+        return False
+    return desktop.matches_app_suite(window, classes, exe_prefix)
+
+
+def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, preferred_names=()):
+    @lazy.function
+    def activate(manager):
+        group = manager.groups_map.get(group_name)
+        if group is not None:
+            group.toscreen()
+        app_windows = [
+            window for window in manager.windows_map.values()
+            if _matches_app_window(window, classes, exe_prefix)
+        ]
+        if app_windows:
+            in_group = [window for window in app_windows if window.group is group]
+            if not in_group and group is not None:
+                for window in app_windows:
+                    window.togroup(group_name)
+                in_group = app_windows
+            if group is not None and group.current_window not in in_group:
+                target = next(
+                    (
+                        window for window in in_group
+                        if getattr(window, "name", None) in preferred_names
+                    ),
+                    in_group[0],
+                )
+                target.focus(warp=False)
+            return
+        state = runtime.get_state(manager)
+        now = time.monotonic()
+        if now - state.get(state_key, 0.0) < _APP_SPAWN_COOLDOWN:
+            return
+        state[state_key] = now
+        manager.spawn(spawn_cmd)
+
+    return activate()
+
+
+def focus_or_spawn_wecom():
+    return focus_or_spawn_app(
+        desktop.WECOM_GROUP,
+        desktop.WECOM_CLASSES,
+        desktop.WECOM_EXE_PREFIX,
+        "uniwecom",
+        "wecom_last_spawn",
+        preferred_names=("企业微信", "WeCom"),
+    )
+
+
+def focus_or_spawn_wechat():
+    return focus_or_spawn_app(
+        desktop.WECHAT_GROUP,
+        desktop.WECHAT_CLASSES,
+        desktop.WECHAT_EXE_PREFIX,
+        "wechat",
+        "wechat_last_spawn",
+        preferred_names=("微信", "WeChat"),
+    )
+
+
 def build_keys():
     keys = [
         Key([super_r], "e", lazy.spawn("rofi -show emoji -modi emoji")),
@@ -85,10 +157,6 @@ def build_keys():
         Key([super_r], "f", lazy.spawn("copyq toggle")),
         Key([super_r], "0", defer_inputstr("0", "0.0.0.0")),
         Key([super_r], "1", defer_inputstr("1", "127.0.0.1")),
-        Key(
-            [super_r], "2",
-            lazy.spawn('joinwemeet "$(xclip -selection clipboard -out)"', shell=True),
-        ),
         Key([super_r], "3", lazy.spawn("rofipass")),
         Key([super_r], "4", defer_inputstr("4", "amosbird@gmail.com")),
         Key([super_r], "r", lazy.spawn("rofidbtbl")),
@@ -126,8 +194,8 @@ def build_keys():
         Key([super_l], "z", lazy.spawn("lockscreen")),
         Key([ctrl, alt], "Eisu_toggle", lazy.spawn("toggleaudio")),
         Key([ctrl, alt], "1", scratchpads.toggle_scratchpad("ioa")),
-        Key([ctrl, alt], "2", lazy.spawn("togglewemeet")),
-        Key([ctrl, alt], "3", lazy.spawn("echo p | nc -U /tmp/scrcpy.socket", shell=True)),
+        Key([ctrl, alt], "2", focus_or_spawn_wecom()),
+        Key([ctrl, alt], "3", focus_or_spawn_wechat()),
         Key([ctrl, alt], "4", scratchpads.toggle_scratchpad("stalonetray")),
         Key([ctrl, alt], "8", scratchpads.toggle_scratchpad("chatgpt")),
         Key([ctrl, alt], "9", scratchpads.toggle_scratchpad("webchat")),
@@ -177,6 +245,7 @@ def build_keys():
         Key([super_l], "t", lazy.spawn("theme toggle")),
     ]
     keys.append(Key([ctrl, alt, shift], "2", lazy.window.togroup("2")))
+    keys.append(Key([ctrl, alt, shift], "3", lazy.window.togroup("3")))
     for name in ["w", "e", "d", "f", "v", "n", "i", "o", "c"]:
         keys.append(Key([ctrl, alt], name, lazy.group[name].toscreen()))
         keys.append(Key([ctrl, alt, shift], name, lazy.window.togroup(name)))

@@ -92,6 +92,15 @@ fi
 
 if [[ $# -eq 1 && $1 != -* ]]; then
     url=$1
+    if [[ $url != http://* && $url != https://* && $url != file:///* && -e $url ]]; then
+        url=$(python3 -B -S - "$url" <<'PY'
+import pathlib
+import sys
+
+print(pathlib.Path(sys.argv[1]).resolve().as_uri())
+PY
+        ) || exit
+    fi
     if [[ $url != http://* && $url != https://* && $url != file:///* ]]; then
         printf 'chromium: unsupported URL scheme\n' >&2
         exit 2

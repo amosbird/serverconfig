@@ -14,10 +14,11 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.manager.rebuild()
         self.layout = self.config.floating_layout
 
-    def window(self, name="ordinary", classes=("unknown",), role="normal"):
+    def window(self, name="ordinary", classes=("unknown",), role="normal", wm_type="normal"):
         window = FakeWindow(self.manager, name=name)
         window.get_wm_class = lambda: classes
         window.get_wm_role = lambda: role
+        window.get_wm_type = lambda: wm_type
         return window
 
     def test_designed_floating_windows_use_rainbow_colors(self):
@@ -40,11 +41,27 @@ class FloatingBorderColorsTest(unittest.TestCase):
 
     def test_borderless_utility_windows_have_zero_width(self):
         for title, classes in (("float", ("kitty",)), ("dtpick", ("kitty",)),
-                               ("urxvt_scratchpad", ("kitty",)), ("shot", ("flameshot",))):
+                               ("urxvt_scratchpad", ("kitty",)), ("shot", ("flameshot",)),
+                               ("企业微信", ("WeCom", "wecom")),
+                               ("微信", ("wechat", "wechat")),
+                               ("WeChat", ("WeChat", "WeChat")),
+                               ("WeChatAppEx", ("WeChatAppEx", "WeChatAppEx")),
+                               ("libwemeet.so", ("libwemeet.so", "libwemeet.so"))):
             with self.subTest(title=title):
                 self.assertEqual(self.layout.border_width.get_border_for_window(
                     self.window(title, classes)), 0)
         self.assertEqual(self.layout.border_width.get_border_for_window(self.window()), 8)
+
+    def test_popup_overlay_wm_types_float_borderless_without_affecting_dialogs(self):
+        for wm_type in ("menu", "dropdown", "tooltip", "combo", "dnd", "notification"):
+            with self.subTest(wm_type=wm_type):
+                window = self.window(wm_type=wm_type)
+                self.assertTrue(self.layout.match(window))
+                self.assertEqual(self.layout.border_width.get_border_for_window(window), 0)
+        for wm_type in ("normal", "dialog", "utility"):
+            with self.subTest(wm_type=wm_type):
+                window = self.window(wm_type=wm_type)
+                self.assertEqual(self.layout.border_width.get_border_for_window(window), 8)
 
     def test_reload_keeps_conditional_border_width_numeric(self):
         patches = self.fixture.module("patches")
@@ -63,6 +80,61 @@ class FloatingBorderColorsTest(unittest.TestCase):
             "default": 8, "get_border_for_window": lambda self, window: 0})(8)
         patches.new_place(window, 1, 2, 100, 200, other, "red")
         self.assertEqual(window._place.call_args.args, (1, 2, 100, 200, 0, "red"))
+
+    def test_wecom_and_wechat_notification_overlays_float_without_repositioning_or_border(self):
+        patches = self.fixture.module("patches")
+
+        def make_app_win(classes, *, input_hint=1, net_wm_state=()):
+            win = self.window("企业微信", classes)
+            win.hints = {"input": input_hint}
+            win.window.get_net_wm_state = lambda: list(net_wm_state)
+            return win
+
+        # Main WeCom/WeChat windows (input=1, no ABOVE state) stay tiled.
+        main_wecom = make_app_win(("WeCom", "wecom"), input_hint=1, net_wm_state=[])
+        main_wechat = make_app_win(("wechat", "wechat"), input_hint=1, net_wm_state=[])
+        self.assertFalse(self.layout.match(main_wecom))
+        self.assertFalse(self.layout.match(main_wechat))
+
+        # Notification toast (input=0 and/or _NET_WM_STATE_ABOVE/STAYS_ON_TOP) floats
+        # and keeps its client-specified position via no_reposition_rules.
+        toast = make_app_win(
+            ("WeCom", "wecom"),
+            input_hint=0,
+            net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
+        )
+        above_only = make_app_win(
+            ("wechat", "wechat"),
+            input_hint=1,
+            net_wm_state=["_NET_WM_STATE_ABOVE"],
+        )
+        other_app = make_app_win(
+            ("kitty", "kitty"),
+            input_hint=0,
+            net_wm_state=["_NET_WM_STATE_ABOVE"],
+        )
+        for overlay in (toast, above_only):
+            self.assertTrue(self.layout.match(overlay))
+            self.assertTrue(any(m.compare(overlay) for m in self.layout.no_reposition_rules))
+            self.assertEqual(self.layout.border_width.get_border_for_window(overlay), 0)
+        self.assertFalse(self.layout.match(other_app))
+
+        # no_reposition_rules calls paint_borders() directly; verify ConditionalBorderWidth unwraps.
+        toast._amos_paint_borders = mock.Mock()
+        patches.new_paint_borders(toast, self.layout.border_focus, self.layout.border_width)
+        toast._amos_paint_borders.assert_called_once_with("#FFB300", 0)
+        self.assertEqual(toast._old_bw, 0)
+
+        # Mini-program windows (WeChatAppEx) float borderless at their natural portrait size
+        # without being forced into no_reposition_rules (Qtile centers them on screen).
+        miniprogram = make_app_win(
+            ("com.tencent.wechatappex", "WeChatAppEx"),
+            input_hint=1,
+            net_wm_state=[],
+        )
+        self.assertTrue(self.layout.match(miniprogram))
+        self.assertFalse(any(m.compare(miniprogram) for m in self.layout.no_reposition_rules))
+        self.assertEqual(self.layout.border_width.get_border_for_window(miniprogram), 0)
 
     def test_undesigned_floating_windows_keep_original_yellow(self):
         for window in (self.window(), self.window("dtpick", ("kitty",))):

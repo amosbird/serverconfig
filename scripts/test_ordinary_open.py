@@ -1242,6 +1242,28 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(count.read_text(), "1")
         self.assertEqual(capture.read_text(), target.resolve().as_uri())
 
+    def test_chromium_converts_existing_local_path_to_file_uri_and_rejects_missing_path(self):
+        process = self.proc / "44"
+        process.mkdir()
+        profile = self.base / "profile"
+        (process / "cmdline").write_bytes(
+            b"chrome\0--user-data-dir=" + os.fsencode(profile) + b"\0"
+        )
+        target = self.base / "local page#frag.html"
+        target.write_text("<h1>ok</h1>")
+
+        result = subprocess.run([ROOT / "scripts/chromium", str(target)], env=self.environment(),
+                                capture_output=True, text=True, timeout=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / "client").read_text(), target.resolve().as_uri())
+
+        missing = subprocess.run(
+            [ROOT / "scripts/chromium", str(self.base / "missing.html")],
+            env=self.environment(), capture_output=True, text=True, timeout=2,
+        )
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("unsupported URL scheme", missing.stderr)
+
 
 class ExternalLinksProfileUpdateTest(unittest.TestCase):
     extension_id = "ahonjbfnmpjgjgaabbppofphidfomgcj"

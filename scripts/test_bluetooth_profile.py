@@ -12,6 +12,7 @@ SESSION = ROOT / ".config/wireplumber/scripts/freeclip-session.lua"
 SESSION_COMPONENT = (
     ROOT / ".config/wireplumber/wireplumber.conf.d/52-freeclip-session.conf"
 )
+ROUTING = ROOT / ".config/wireplumber/scripts/freeclip-routing.lua"
 WEMEET = ROOT / "scripts/wemeet"
 MUTE = ROOT / "scripts/microphone-mute"
 LED_SYNC = ROOT / "scripts/audio-mute-led"
@@ -113,6 +114,11 @@ class AudioControlTest(unittest.TestCase):
         self.assertIn('exec /usr/bin/wemeet "$@"', script)
         self.assertNotIn("bluetooth-profile --route", script)
         self.assertNotIn("LD_PRELOAD", script)
+
+    def test_forced_routing_covers_wemeet_wecom_and_wechat_engines(self):
+        script = ROUTING.read_text()
+        for app in ("wemeet", "wwmpapp", "wecom", "wechat", "liteav"):
+            self.assertIn(f'"{app}"', script)
 
     def test_cli_commands_write_metadata(self):
         for command, expected in (("a2dp", '"a2dp"'), ("hfp", '"hfp"')):
