@@ -263,26 +263,37 @@ def select_start_layout(
         runner=runner,
     )
 
+    drm_external = has_nvidia_drm_external(drm_root)
     chosen = "intel"
     if pending is not None:
         requested, force, verified = pending
         if requested == "intel":
             chosen = "intel"
-        elif health.healthy and (
-            force or verified or has_nvidia_drm_external(drm_root)
-        ):
+        elif health.healthy and (force or verified or drm_external):
             chosen = "nvidia"
         else:
             chosen = "intel"
-    elif health.healthy and has_nvidia_drm_external(drm_root):
+    elif health.healthy and drm_external:
         chosen = "nvidia"
 
     if chosen in available:
-        return chosen
-    if "intel" in available:
-        return "intel"
-    # Backwards-compatible fallback when /etc/X11/xorg.conf.d still only defines "layout".
-    return ""
+        selected = chosen
+    elif "intel" in available:
+        selected = "intel"
+    else:
+        # Backwards-compatible fallback when /etc/X11/xorg.conf.d still only defines "layout".
+        selected = ""
+
+    # Sync PCIe RTD3 hold BEFORE Xorg starts so ServerLayout "nvidia" (or an
+    # attached external display) never races into D3cold during Xorg init, and
+    # switching back to unplugged "intel" immediately restores ~0W D3cold.
+    if health.healthy:
+        displayctl.sync_nvidia_rtd3_hold(
+            selected == "nvidia" or drm_external,
+            pci_root=pci_root,
+        )
+
+    return selected
 
 
 def notify(

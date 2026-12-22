@@ -1293,7 +1293,8 @@ class DisplayCtlTest(unittest.TestCase):
             self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
             self.assertEqual(audio_ctrl.read_text(encoding="utf-8").strip(), "auto")
 
-            # 2. Switching back to 'external' releases power/control='auto' (CRTC keeps GPU in D0).
+            # 2. Switching back to 'external' keeps power/control='on' while DP-1-0 is physically
+            #    attached so DPMS / Thunderbolt reset / unplug races never drop the dGPU to D3cold.
             current_query[0] = XRANDR_NVIDIA_DP_NO_MM_QUERY
             def ext_runner(argv, *, timeout=10.0, check=True):
                 argv = list(argv)
@@ -1310,10 +1311,9 @@ class DisplayCtlTest(unittest.TestCase):
                 runner=ext_runner,
             )
             self.assertTrue(changed)
-            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
 
-            # 3. Pin 'on' again, then unplug DP-1-0 -> auto-reconcile releases back to 'auto'.
-            ctrl_file.write_text("on\n", encoding="utf-8")
+            # 3. Unplugging DP-1-0 in intel layout releases power/control back to 'auto' (~0W D3cold).
             current_query[0] = unplugged_laptop
             plan, changed = module.execute_action(
                 "auto",
@@ -1326,7 +1326,7 @@ class DisplayCtlTest(unittest.TestCase):
             self.assertFalse(changed)
             self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
 
-    def test_rtd3_hold_rolls_back_to_auto_when_modeset_fails(self):
+    def test_rtd3_hold_stays_on_when_modeset_fails_with_attached_external(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             state_path = root / "state.json"
@@ -1367,8 +1367,115 @@ class DisplayCtlTest(unittest.TestCase):
                     state_path=state_path,
                     runner=failing_runner,
                 )
-            # Failed transition must release the RTD3 hold back to auto.
-            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+            # Failed transition with an external monitor still attached (and possibly torn
+            # down during retry) must keep power/control='on' to avoid D3cold/PME thrashing.
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+
+    def test_rtd3_hold_stays_on_in_nvidia_primary_layout_even_when_unplugged(self):
+        providers_nvidia_primary = (
+            "Providers: number : 2\n"
+            "Provider 0: id: 0x1b7 cap: 0x1, Source Output crtcs: 4 outputs: 3 "
+            "associated providers: 1 name:NVIDIA-0\n"
+            "Provider 1: id: 0x42 cap: 0xf, Source Output, Sink Output, Source Offload, "
+            "Sink Offload crtcs: 3 outputs: 1 associated providers: 1 name:modesetting\n"
+        )
+        nv_duplicate = (
+            "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767\n"
+            "DP-1 connected primary 3840x2160+0+0 (normal) 697mm x 392mm\n"
+            "   3840x2160     60.00*+\n"
+            "eDP-1-1 connected 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+        )
+        nv_unplugged = (
+            "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767\n"
+            "DP-1 disconnected (normal)\n"
+            "eDP-1-1 connected primary 3840x2160+0+0 (normal) 344mm x 194mm\n"
+            "   3840x2160     60.00*+\n"
+        )
+
+        self.assertTrue(
+            module.detect_nvidia_primary_layout(
+                module.parse_providers(providers_nvidia_primary), []
+            )
+        )
+        self.assertFalse(
+            module.detect_nvidia_primary_layout(
+                module.parse_providers(PROVIDERS_ALREADY_BOUND), []
+            )
+        )
+        self.assertTrue(
+            module.detect_nvidia_primary_layout(
+                None, module.parse_xrandr_query(nv_unplugged)
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_path = root / "state.json"
+            drm_0ext = _make_drm_tree(
+                root / "drm",
+                {"card1-eDP-1": "connected", "card0-DP-1": "disconnected"},
+            )
+            pci_root = _make_pci_tree(root / "pci", nvidia_control="auto")
+            ctrl_file = pci_root / "0000:01:00.0" / "power" / "control"
+            current_query = [nv_duplicate]
+            commands: list[list[str]] = []
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                commands.append(argv)
+                if argv[0] == "journalctl":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv == ["xrandr", "--current", "--listproviders"]:
+                    return subprocess.CompletedProcess(argv, 0, providers_nvidia_primary, "")
+                if argv == ["xrandr", "--current", "--query"]:
+                    return subprocess.CompletedProcess(argv, 0, current_query[0], "")
+                if argv == ["xrandr", "--current", "--props"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # 1. ServerLayout 'nvidia' with DP-1 active still pins power/control='on'.
+            module.execute_action(
+                "init",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+
+            # 2. After unplugging DP-1, auto-reconcile in ServerLayout 'nvidia' (eDP-1-1)
+            #    must KEEP power/control='on' without calling --listproviders.
+            commands.clear()
+            ctrl_file.write_text("auto\n", encoding="utf-8")
+            current_query[0] = nv_unplugged
+            plan, changed = module.execute_action(
+                "auto",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                runner=fake_runner,
+            )
+            self.assertEqual(plan.effective_mode, "laptop")
+            self.assertFalse(changed)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+            self.assertNotIn(["xrandr", "--current", "--listproviders"], commands)
+
+            # 3. Even when FailureTracker short-circuits (should_skip=True), nvidia primary
+            #    layout still pins power/control='on'.
+            ctrl_file.write_text("auto\n", encoding="utf-8")
+            module.execute_action(
+                "auto",
+                skip_hooks=True,
+                drm_root=drm_0ext,
+                pci_root=pci_root,
+                state_path=state_path,
+                should_skip=lambda _topo: True,
+                runner=fake_runner,
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
 
     def test_gpu_health_unknown_and_vanished_pci_with_loaded_module(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1835,6 +1942,85 @@ class DisplayCtlTest(unittest.TestCase):
         tracker.record_success()
         self.assertFalse(tracker.tripped)
         self.assertFalse(tracker.should_skip(topo_a, "randr", 9999.0))
+
+    def test_xorg_dbus_nudge_resolves_pid_and_emits_unicast_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            (tmp_dir / ".X0-lock").write_text("      1961\n", encoding="utf-8")
+            self.assertEqual(module.read_xorg_lock_pid(":0", tmp_dir=tmp_dir), 1961)
+            self.assertEqual(module.read_xorg_lock_pid(":0.0", tmp_dir=tmp_dir), 1961)
+            self.assertIsNone(module.read_xorg_lock_pid(":9", tmp_dir=tmp_dir))
+            self.assertIsNone(module.read_xorg_lock_pid("remote:0", tmp_dir=tmp_dir))
+
+            busctl_list = (
+                ":1.5                         1064 systemd-logind  root             :1.5          systemd-logind.service    -       -\n"
+                ":1.28                        1961 Xorg            amos             :1.28         session-1.scope           1       -\n"
+                ":1.99                        9999 Xorg            other            :1.99         session-2.scope           2       -\n"
+                "org.freedesktop.login1       1064 systemd-logind  root             :1.5          systemd-logind.service    -       -\n"
+            )
+            self.assertEqual(
+                module.parse_xorg_dbus_names(busctl_list, target_pid=1961),
+                [":1.28"],
+            )
+            self.assertEqual(
+                module.parse_xorg_dbus_names(busctl_list, target_pid=None, target_user="amos"),
+                [":1.28"],
+            )
+
+            calls: list[list[str]] = []
+
+            def fake_runner(argv, *, timeout=10.0, check=True):
+                argv = list(argv)
+                calls.append(argv)
+                if "list" in argv:
+                    return subprocess.CompletedProcess(argv, 0, busctl_list, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            nudged = module.nudge_xorg_dbus(
+                display=":0",
+                tmp_dir=tmp_dir,
+                which=lambda name: "/usr/bin/busctl" if name == "busctl" else None,
+                runner=fake_runner,
+            )
+            self.assertEqual(nudged, [":1.28"])
+            self.assertEqual(
+                calls[-1],
+                [
+                    "/usr/bin/busctl",
+                    "--system",
+                    "--destination=:1.28",
+                    "emit",
+                    "/",
+                    "com.local.XorgResume",
+                    "Wakeup",
+                ],
+            )
+
+    def test_xorg_resume_nudger_schedule_and_stuck_vt_retry(self):
+        nudger = module.XorgResumeNudger()
+        self.assertIsNone(nudger.next_deadline)
+        self.assertFalse(nudger.pop_due(100.0))
+
+        nudger.arm("resume", 100.0)
+        self.assertAlmostEqual(nudger.next_deadline, 100.3)
+        self.assertFalse(nudger.pop_due(100.2))
+        self.assertTrue(nudger.pop_due(100.3))
+        self.assertAlmostEqual(nudger.next_deadline, 101.0)
+        self.assertTrue(nudger.pop_due(102.0))
+        self.assertIsNone(nudger.next_deadline)
+
+        # If XFree86_has_VT is still 0 inside the retry window, schedule another nudge.
+        nudger.record_result(0, 102.0)
+        self.assertAlmostEqual(nudger.next_deadline, 103.0)
+        self.assertTrue(nudger.pop_due(103.0))
+
+        # Once XFree86_has_VT recovers to 1, stop retrying.
+        nudger.record_result(1, 103.0)
+        self.assertIsNone(nudger.next_deadline)
+
+        # Past the retry window, stop even if still 0.
+        nudger.record_result(0, 111.0)
+        self.assertIsNone(nudger.next_deadline)
 
 
 if __name__ == "__main__":

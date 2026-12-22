@@ -124,14 +124,20 @@ class GpuIndicator:
         self.ctrl = None
         self.health = self.displayctl.NvidiaHealth(status="ok")
         self.icon = None
+        self._drawn_key = None
+        self._last_tooltip = None
         self.tip = traytooltip.Tooltip()
         # The icons are the Tail's to make, once the row has settled.
         self.tail = trayorder.Tail(INSTANCE, self.dock, self.undock)
         GLib.timeout_add_seconds(15, self.tick)
-        self.refresh()
+        self.refresh(refresh_layout=True)
 
-    def load(self):
-        self.layout = self.gpulayout.detect_current_layout()
+    def load(self, *, refresh_layout=False):
+        # Xorg's ServerLayout is immutable for the life of the X server; avoid
+        # calling `xrandr --current --listproviders` on every 15s tick because
+        # NVIDIA's DDX still re-probes DFPs and spams Xorg.0.log on every call.
+        if refresh_layout or self.layout == "unknown":
+            self.layout = self.gpulayout.detect_current_layout()
         self.rstat, self.ctrl = read_dgpu_pm(displayctl_mod=self.displayctl)
         self.health = self.displayctl.check_nvidia_gpu_health()
 
@@ -193,12 +199,16 @@ class GpuIndicator:
 
     def dock(self):
         self.undock()
+        key = (self.layout, self.rstat, not self.health.healthy, ICON_SIZE)
         self.icon = Gtk.StatusIcon.new_from_pixbuf(
-            self.status_icon(self.layout, self.rstat, not self.health.healthy, ICON_SIZE)
+            self.status_icon(*key)
         )
+        self._drawn_key = key
         self.icon.set_title("GPU Layout")
         self.tip.attach([self.icon])
-        self.tip.set(self.tooltip())
+        tip_text = self.tooltip()
+        self.tip.set(tip_text)
+        self._last_tooltip = tip_text
         self.icon.connect("size-changed", self.on_icon_size_changed)
         self.icon.connect("popup-menu", self.show_menu)
         self.icon.connect("activate", self.activate)
@@ -206,39 +216,51 @@ class GpuIndicator:
 
     def undock(self):
         self.tip.detach()
+        self._drawn_key = None
+        self._last_tooltip = None
         if self.icon is not None:
             icon, self.icon = self.icon, None
             icon.set_visible(False)
 
-    def draw_icon(self):
+    def draw_icon(self, *, force=False):
         if self.icon is None:
             return
         size = self.icon.get_size() or ICON_SIZE
+        key = (self.layout, self.rstat, not self.health.healthy, size)
+        if not force and key == getattr(self, "_drawn_key", None):
+            return
         self.icon.set_from_pixbuf(
-            self.status_icon(self.layout, self.rstat, not self.health.healthy, size)
+            self.status_icon(*key)
         )
+        self._drawn_key = key
 
     def on_icon_size_changed(self, icon, size):
         if icon is not self.icon:
             return False
         # GtkStatusIcon otherwise keeps its 48 px natural allocation centered
         # when stalonetray expands the XEmbed socket to 96 px on HiDPI.
-        icon.set_from_pixbuf(
-            self.status_icon(self.layout, self.rstat, not self.health.healthy, size)
-        )
+        key = (self.layout, self.rstat, not self.health.healthy, size)
+        if key != getattr(self, "_drawn_key", None):
+            icon.set_from_pixbuf(
+                self.status_icon(*key)
+            )
+            self._drawn_key = key
         return True
 
     def tooltip(self):
         return format_tooltip(self.layout, self.rstat, self.ctrl, self.health)
 
-    def refresh(self):
-        self.load()
+    def refresh(self, *, refresh_layout=False):
+        self.load(refresh_layout=refresh_layout)
         self.draw_icon()
-        self.tip.set(self.tooltip())
+        tip_text = self.tooltip()
+        if tip_text != getattr(self, "_last_tooltip", None):
+            self.tip.set(tip_text)
+            self._last_tooltip = tip_text
         return False
 
     def tick(self):
-        self.refresh()
+        self.refresh(refresh_layout=False)
         return True
 
     def trigger_toggle(self, *_args):
@@ -267,7 +289,7 @@ class GpuIndicator:
         toggle_item.connect("activate", self.trigger_toggle)
         menu.append(toggle_item)
         refresh_item = Gtk.MenuItem(label="Refresh")
-        refresh_item.connect("activate", lambda *_: self.refresh())
+        refresh_item.connect("activate", lambda *_: self.refresh(refresh_layout=True))
         menu.append(refresh_item)
         menu.show_all()
         menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time)

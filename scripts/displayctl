@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -28,6 +29,7 @@ from typing import Callable, Sequence, TypeVar
 T = TypeVar("T")
 
 INTERNAL_RE = re.compile(r"^(?:eDP|LVDS)", re.IGNORECASE)
+SECONDARY_INTERNAL_RE = re.compile(r"^(?:eDP|LVDS)-\d+-\d+$", re.IGNORECASE)
 DRM_INTERNAL_RE = re.compile(r"^card\d+-(?:eDP|LVDS)-", re.IGNORECASE)
 DRM_CONNECTOR_RE = re.compile(r"^card\d+-.+")
 
@@ -200,6 +202,24 @@ def parse_providers(text: str) -> list[Provider]:
             )
         )
     return providers
+
+
+def detect_nvidia_primary_layout(
+    providers: Sequence[Provider] | None = None,
+    outputs: Sequence[Output] = (),
+) -> bool:
+    """Return True when Xorg Screen 0 is driven by NVIDIA (ServerLayout 'nvidia').
+
+    Prefers Provider 0 from `xrandr --current --listproviders` when already queried;
+    otherwise infers from secondary-provider internal panel naming (`eDP-1-1` /
+    `LVDS-1-1`), which only occurs when Intel modesetting is a Reverse PRIME sink
+    behind NVIDIA, avoiding any dGPU wake in `intel` layout.
+    """
+    if providers:
+        primary = next((p for p in providers if p.index == 0), None)
+        if primary is not None:
+            return primary.name.lower().startswith("nvidia")
+    return any(SECONDARY_INTERNAL_RE.match(o.name) for o in outputs)
 
 
 def planned_provider_bindings(providers: Sequence[Provider]) -> list[tuple[str, str]]:
@@ -757,12 +777,12 @@ def run_cmd(
     )
 
 
-def ensure_prime_providers(
+def _ensure_prime_providers_with_info(
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
-) -> list[tuple[str, str]]:
+) -> tuple[list[Provider], list[tuple[str, str]]]:
     res = runner(["xrandr", "--current", "--listproviders"], check=False)
     if res.returncode != 0:
-        return []
+        return ([], [])
     providers = parse_providers(res.stdout)
     bindings = planned_provider_bindings(providers)
     applied: list[tuple[str, str]] = []
@@ -773,6 +793,13 @@ def ensure_prime_providers(
         )
         if bind_res.returncode == 0:
             applied.append((sink, source))
+    return (providers, applied)
+
+
+def ensure_prime_providers(
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[tuple[str, str]]:
+    _providers, applied = _ensure_prime_providers_with_info(runner=runner)
     return applied
 
 
@@ -1219,9 +1246,11 @@ def sync_nvidia_rtd3_hold(
 ) -> list[tuple[str, str]]:
     """Hold NVIDIA dGPU in D0 ('on') or release to RTD3 ('auto') without waking if unchanged.
 
-    Holding 'on' while an external display is physically attached but disabled
-    (laptop mode) prevents ~12s D3cold<->PME thrashing that causes Turing Xid 79.
-    Releasing to 'auto' when detached or actively driving a CRTC restores ~0W D3cold.
+    Holding 'on' whenever Xorg runs in ServerLayout 'nvidia' (Screen 0 = NVIDIA) or
+    while any external display is physically attached prevents D3cold<->D0 PME
+    thrashing and mid-session D3cold races (on idle, DPMS, hot-unplug, or TB reset)
+    that trigger Turing Xid 79 ('GPU has fallen off the bus'). Releasing to 'auto'
+    in 'intel' layout with no external displays attached restores ~0W D3cold.
     """
     desired = "on" if hold_awake else "auto"
     updated: list[tuple[str, str]] = []
@@ -1334,11 +1363,19 @@ def execute_action(
     if _needs_edid_props(outputs) and get_gpu_health().healthy:
         outputs = _enrich_edid_props(outputs, runner=runner)
 
+    providers: list[Provider] = []
+
     # Short-circuit suppressed topologies before binding providers or issuing a
     # hardware RandR probe so a tripped FailureTracker never wakes the dGPU.
     if should_skip is not None:
         cached_topology = topology_signature(outputs, drm_ext)
         if should_skip(cached_topology):
+            if not dry_run:
+                _early_int, early_ext, _early_ghosts = classify_outputs(outputs, drm_ext)
+                if (
+                    detect_nvidia_primary_layout(providers, outputs) or bool(early_ext)
+                ) and get_gpu_health().healthy:
+                    sync_nvidia_rtd3_hold(True, pci_root=pci_root)
             if force_hooks and not dry_run and not skip_hooks:
                 apply_post_hooks(apply_wallpaper=False, runner=runner)
             saved = load_state(state_path) if action in ("auto", "init") else None
@@ -1362,7 +1399,7 @@ def execute_action(
         or _has_external_activity(outputs)
     )
     if want_providers and get_gpu_health().healthy:
-        bound = ensure_prime_providers(runner=runner)
+        providers, bound = _ensure_prime_providers_with_info(runner=runner)
         checked_providers = True
         did_risky_nvidia_op = True
 
@@ -1378,7 +1415,7 @@ def execute_action(
         if _needs_edid_props(outputs) and get_gpu_health(refresh=True).healthy:
             outputs = _enrich_edid_props(outputs, runner=runner)
         if not checked_providers and _has_external_activity(outputs) and get_gpu_health().healthy:
-            newly_bound = ensure_prime_providers(runner=runner)
+            providers, newly_bound = _ensure_prime_providers_with_info(runner=runner)
             if newly_bound and get_gpu_health(refresh=True).healthy:
                 outputs = _query_outputs(hardware_probe=True, allow_props=False, runner=runner)
                 if _needs_edid_props(outputs) and get_gpu_health(refresh=True).healthy:
@@ -1397,6 +1434,12 @@ def execute_action(
     plan = build_layout_plan(target_mode, outputs, drm_ext)
 
     if should_skip is not None and should_skip(topology):
+        if not dry_run:
+            _skip_int, skip_ext, _skip_ghosts = classify_outputs(outputs, drm_ext)
+            if (
+                detect_nvidia_primary_layout(providers, outputs) or bool(skip_ext)
+            ) and get_gpu_health().healthy:
+                sync_nvidia_rtd3_hold(True, pci_root=pci_root)
         if force_hooks and not dry_run and not skip_hooks:
             apply_post_hooks(apply_wallpaper=False, runner=runner)
         return (plan, False)
@@ -1438,25 +1481,20 @@ def execute_action(
         return (plan, changed)
 
     _internal, externals, _ghosts = classify_outputs(outputs, drm_ext)
-    enabled_names = {t.name for t in plan.enabled}
-    hold_rtd3_awake = bool(externals) and not any(
-        o.name in enabled_names for o in externals
-    )
+    nvidia_primary = detect_nvidia_primary_layout(providers, outputs)
+    # Keep the dGPU out of D3cold whenever NVIDIA is Xorg Screen 0 (even after
+    # unplugging external monitors) OR whenever an external display is physically
+    # attached (whether enabled or disabled). Only 'intel' layout with zero
+    # external displays can safely release RTD3 back to 'auto' (~0W D3cold).
+    hold_rtd3_awake = nvidia_primary or bool(externals)
 
-    pinned_rtd3: list[tuple[str, str]] = []
     if not dry_run and hold_rtd3_awake:
-        pinned_rtd3 = sync_nvidia_rtd3_hold(True, pci_root=pci_root)
+        sync_nvidia_rtd3_hold(True, pci_root=pci_root)
 
     try:
         changed = apply_layout_plan(plan, outputs, dry_run=dry_run, runner=runner)
     except LayoutApplyError as exc:
-        if pinned_rtd3:
-            sync_nvidia_rtd3_hold(False, pci_root=pci_root)
         exc.topology = topology
-        raise
-    except Exception:
-        if pinned_rtd3:
-            sync_nvidia_rtd3_hold(False, pci_root=pci_root)
         raise
 
     if not dry_run:
@@ -1659,8 +1697,10 @@ def _start_system_monitor(
             event = parser.feed(line)
             if event == "resume":
                 token = b"w"
-            elif event in ("vt-active", "unlock"):
+            elif event == "vt-active":
                 token = b"v"
+            elif event == "unlock":
+                token = b"u"
             else:
                 continue
             try:
@@ -1820,6 +1860,168 @@ class FailureTracker:
         return False
 
 
+def read_xorg_lock_pid(
+    display: str | None = None,
+    *,
+    tmp_dir: Path = Path("/tmp"),
+) -> int | None:
+    """Return the Xorg PID from /tmp/.X<N>-lock for a local DISPLAY value."""
+    disp = os.environ.get("DISPLAY", "") if display is None else display
+    match = re.match(r"^(?:localhost)?\:(\d+)(?:\.\d+)?$", disp.strip())
+    if not match:
+        return None
+    lock_path = tmp_dir / f".X{match.group(1)}-lock"
+    try:
+        return int(lock_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def parse_xorg_dbus_names(
+    busctl_output: str,
+    *,
+    target_pid: int | None = None,
+    target_user: str | None = None,
+) -> list[str]:
+    """Extract Xorg's unique system D-Bus connection name(s) from `busctl list`."""
+    exact: list[str] = []
+    fallback: list[str] = []
+    for raw in busctl_output.splitlines():
+        parts = raw.split()
+        if len(parts) < 4:
+            continue
+        name, pid_str, comm, user = parts[0], parts[1], parts[2], parts[3]
+        if not name.startswith(":"):
+            continue
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if target_pid is not None:
+            if pid == target_pid and name not in exact:
+                exact.append(name)
+            continue
+        if comm in ("Xorg", "Xorg.bin") and (target_user is None or user == target_user):
+            if name not in fallback:
+                fallback.append(name)
+    return exact if target_pid is not None else fallback
+
+
+def nudge_xorg_dbus(
+    *,
+    display: str | None = None,
+    tmp_dir: Path = Path("/tmp"),
+    target_user: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[str]:
+    """Send a harmless unicast D-Bus signal to Xorg to flush trapped libdbus messages.
+
+    When input hotplug/unplug races with S3 resume or VT switch, Xorg's
+    synchronous logind ReleaseDevice/TakeDevice calls can pull systemd-logind's
+    ResumeDevice signals out of the kernel socket into libdbus's internal queue,
+    leaving epoll_wait asleep with XFree86_has_VT=0 (black screen / dead input).
+    Delivering any unicast signal makes the bus socket readable so Xorg's
+    socket_handler drains every queued ResumeDevice signal.
+    """
+    busctl = which("busctl")
+    if not busctl:
+        return []
+    try:
+        res = runner(
+            [busctl, "--system", "list", "--no-legend", "--no-pager"],
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+
+    target_pid = read_xorg_lock_pid(display=display, tmp_dir=tmp_dir)
+    if target_pid is None and target_user is None:
+        try:
+            target_user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            target_user = None
+    names = parse_xorg_dbus_names(
+        res.stdout,
+        target_pid=target_pid,
+        target_user=target_user,
+    )
+    nudged: list[str] = []
+    for name in names:
+        try:
+            emit_res = runner(
+                [
+                    busctl,
+                    "--system",
+                    f"--destination={name}",
+                    "emit",
+                    "/",
+                    "com.local.XorgResume",
+                    "Wakeup",
+                ],
+                timeout=2.0,
+                check=False,
+            )
+            if emit_res.returncode == 0:
+                nudged.append(name)
+        except Exception:  # noqa: BLE001
+            continue
+    return nudged
+
+
+def read_xorg_has_vt(dpy: object) -> int | None:
+    """Read XFree86_has_VT root property (1 when Xorg owns VT, 0 if stuck in LeaveVT)."""
+    try:
+        atom = dpy.intern_atom("XFree86_has_VT", only_if_exists=True)  # type: ignore[attr-defined]
+        if not atom:
+            return None
+        prop = dpy.screen().root.get_full_property(atom, 0)  # type: ignore[attr-defined]
+        if prop is None or not prop.value:
+            return None
+        return int(prop.value[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class XorgResumeNudger:
+    """Schedule non-blocking D-Bus wakeup nudges after S3 resume or VT activation."""
+
+    def __init__(self) -> None:
+        self._deadlines: list[float] = []
+        self._retry_until: float = 0.0
+
+    @property
+    def next_deadline(self) -> float | None:
+        return self._deadlines[0] if self._deadlines else None
+
+    def arm(self, reason: str, now: float) -> None:
+        if reason == "resume":
+            offsets = (0.3, 1.0, 2.0)
+            retry_window = 10.0
+        else:
+            offsets = (0.2, 0.8)
+            retry_window = 5.0
+        merged = set(self._deadlines)
+        for off in offsets:
+            merged.add(now + off)
+        self._deadlines = sorted(merged)
+        self._retry_until = max(self._retry_until, now + retry_window)
+
+    def pop_due(self, now: float) -> bool:
+        if not self._deadlines or self._deadlines[0] > now:
+            return False
+        while self._deadlines and self._deadlines[0] <= now:
+            self._deadlines.pop(0)
+        return True
+
+    def record_result(self, has_vt: int | None, now: float) -> None:
+        if has_vt == 0 and now < self._retry_until and not self._deadlines:
+            self._deadlines.append(min(now + 1.0, self._retry_until))
+
+
 def cmd_watch(
     debounce_sec: float = 0.6,
     wake_delay_sec: float = 2.0,
@@ -1860,6 +2062,19 @@ def cmd_watch(
         return count
 
     failure_tracker = FailureTracker()
+    nudger = XorgResumeNudger()
+
+    def run_xorg_nudge(reason: str, now: float) -> None:
+        vt_before = read_xorg_has_vt(dpy)
+        nudged = nudge_xorg_dbus()
+        vt_after = read_xorg_has_vt(dpy)
+        if vt_before == 0 and nudged:
+            print(
+                f"displayctl watch ({reason}): nudged Xorg D-Bus {nudged} "
+                f"(XFree86_has_VT: {vt_before} -> {vt_after})",
+                flush=True,
+            )
+        nudger.record_result(vt_after, now)
 
     def reconcile(
         reason: str,
@@ -1873,6 +2088,9 @@ def cmd_watch(
         mutated = False
         failed = False
         skipped = False
+
+        if reason == "resume" and read_xorg_has_vt(dpy) == 0:
+            run_xorg_nudge("resume-pre", time.monotonic())
 
         def _check_skip(topo: tuple[str, ...]) -> bool:
             nonlocal skipped
@@ -1938,6 +2156,10 @@ def cmd_watch(
     try:
         while not stop_event.is_set():
             now = time.monotonic()
+            if nudger.pop_due(now):
+                run_xorg_nudge("nudge", now)
+                continue
+
             due = scheduler.pop_due(now)
             if due is not None:
                 if due.kind == "redshift":
@@ -1951,8 +2173,11 @@ def cmd_watch(
                 continue
 
             timeout: float = 1.0
-            if scheduler.deadline is not None:
-                timeout = min(max(0.0, scheduler.deadline - now), 1.0)
+            next_deadlines = [
+                dl for dl in (scheduler.deadline, nudger.next_deadline) if dl is not None
+            ]
+            if next_deadlines:
+                timeout = min(max(0.0, min(next_deadlines) - now), 1.0)
 
             readable, _, _ = select.select([dpy.fileno(), event_r], [], [], timeout)
             now = time.monotonic()
@@ -1978,6 +2203,7 @@ def cmd_watch(
                 except BlockingIOError:
                     tokens = b""
                 if b"w" in tokens:
+                    nudger.arm("resume", now)
                     scheduler.schedule(
                         "reconcile",
                         "resume",
@@ -1987,9 +2213,19 @@ def cmd_watch(
                         probe=True,
                     )
                 elif b"v" in tokens:
+                    nudger.arm("vt-active", now)
                     scheduler.schedule(
                         "redshift",
                         "vt-active",
+                        vt_delay_sec,
+                        now,
+                        force_hooks=True,
+                        probe=False,
+                    )
+                elif b"u" in tokens:
+                    scheduler.schedule(
+                        "redshift",
+                        "unlock",
                         vt_delay_sec,
                         now,
                         force_hooks=True,

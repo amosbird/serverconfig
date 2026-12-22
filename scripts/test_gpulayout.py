@@ -245,6 +245,80 @@ class GpuLayoutTest(unittest.TestCase):
                 "intel",
             )
 
+    def test_select_start_layout_syncs_rtd3_hold_before_xorg_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            state_dir = root / "state"
+            drm_connected = _make_drm_with_vendors(root / "drm_conn", nv_dp_status="connected")
+            drm_unplugged = _make_drm_with_vendors(root / "drm_disc", nv_dp_status="disconnected")
+            ctrl_file = self.pci_root / "0000:01:00.0" / "power" / "control"
+
+            healthy_runner = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "")
+            xid79_runner = lambda argv, **kw: subprocess.CompletedProcess(
+                argv,
+                0,
+                "Dec 23 05:28:06 host kernel: NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\n",
+                "",
+            )
+
+            # 1. Selecting nvidia pins power/control='on' before Xorg starts.
+            ctrl_file.write_text("auto\n", encoding="utf-8")
+            self.assertEqual(
+                module.select_start_layout(
+                    drm_root=drm_connected,
+                    pci_root=self.pci_root,
+                    xorg_conf_dir=self.xorg_dual,
+                    state_dir=state_dir,
+                    runner=healthy_runner,
+                ),
+                "nvidia",
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+
+            # 2. Switching back to intel with no external attached releases 'auto'.
+            module._write_next_layout("intel", state_dir=state_dir, now=1000.0)
+            self.assertEqual(
+                module.select_start_layout(
+                    drm_root=drm_unplugged,
+                    pci_root=self.pci_root,
+                    xorg_conf_dir=self.xorg_dual,
+                    state_dir=state_dir,
+                    now=1001.0,
+                    runner=healthy_runner,
+                ),
+                "intel",
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+
+            # 3. Switching to intel while external is still attached keeps 'on'.
+            module._write_next_layout("intel", state_dir=state_dir, now=2000.0)
+            self.assertEqual(
+                module.select_start_layout(
+                    drm_root=drm_connected,
+                    pci_root=self.pci_root,
+                    xorg_conf_dir=self.xorg_dual,
+                    state_dir=state_dir,
+                    now=2001.0,
+                    runner=healthy_runner,
+                ),
+                "intel",
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "on")
+
+            # 4. Faulted GPU (Xid 79) must never touch power/control.
+            ctrl_file.write_text("auto\n", encoding="utf-8")
+            self.assertEqual(
+                module.select_start_layout(
+                    drm_root=drm_connected,
+                    pci_root=self.pci_root,
+                    xorg_conf_dir=self.xorg_dual,
+                    state_dir=state_dir,
+                    runner=xid79_runner,
+                ),
+                "intel",
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "auto")
+
     def test_request_switch_guards_unplugged_and_xid79_and_writes_restart_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
