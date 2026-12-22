@@ -14,10 +14,10 @@ is not running simply leaves a gap.
 
 The same reading keeps the row in order later: when the last slots are not
 `ORDER` they all destroy their icons at that same instant (letting stalonetray
-compact later-docked app icons to the left), wait for the row to settle, and
-dock back in `ORDER` at the right end. If an identical unsorted row persists
-across `MAX_SORT_TRIES` attempts, the tail stops retrying until the row changes
-rather than spinning or restarting the tray.
+compact later-docked app icons to the left), pause briefly for compaction, and
+dock back in `ORDER` within the same check window. If an identical unsorted row
+persists across `MAX_SORT_TRIES` attempts, the tail stops retrying until the
+row changes rather than spinning or restarting the tray.
 """
 
 import time
@@ -40,14 +40,18 @@ ORDER = tuple(SLOTS)
 # The row is read on a wall clock boundary, so every indicator sees the same
 # row and reaches the same verdict; a read is a couple of dozen X round trips
 # over the local socket.
-CHECK_MS = 5000
+CHECK_MS = 2000
 
 # Grace between the reads and the first icon leaving the row, so that every
 # indicator judges the same row rather than one a sort has already started on.
 DECIDE_MS = 100
 
+# Pause after undock so stalonetray finishes compacting remaining app icons left
+# before indicators dock back in ORDER within the same check window.
+SETTLE_MS = 200
+
 # Spacing between the icons coming back, which is what puts them in ORDER.
-STEP_MS = 400
+STEP_MS = 150
 
 # Maximum consecutive sort attempts on the exact same unsorted row before waiting
 # quietly for the row to change (prevents infinite undock/dock loops).
@@ -221,15 +225,25 @@ class Tail:
         self.sort()
         return False
 
-    def sort(self):
-        """Leave the row; the rule for docking brings us back in our place.
+    def _enter_delay_ms(self):
+        """Wall-aligned dock offset shared by initial arrival and sort re-entry."""
+        return DECIDE_MS + SETTLE_MS + STEP_MS * (ORDER.index(self.instance) + 1)
 
-        stalonetray compacts slots as soon as an icon is destroyed, and
-        waiting for the next settled check lets all indicators leave before
-        they dock back in ORDER.
+    def sort(self):
+        """Leave the row and dock back in ORDER within the same check window.
+
+        stalonetray compacts slots as soon as an icon is destroyed, so pausing
+        SETTLE_MS after DECIDE_MS lets every indicator undock and lets the tray
+        compact late apps to the left before indicators re-dock in ORDER.
         """
         self.moving = True
-        GLib.timeout_add(DECIDE_MS, self.leave)
+        GLib.timeout_add(DECIDE_MS, self._leave_for_sort)
+        GLib.timeout_add(self._enter_delay_ms(), self.enter)
+
+    def _leave_for_sort(self):
+        self.undock()
+        self.docked = False
+        return False
 
     def leave(self):
         self.undock()
@@ -240,7 +254,7 @@ class Tail:
     def arrive(self):
         """Take our slots, after those of the indicators before us."""
         self.moving = True
-        GLib.timeout_add(STEP_MS * (ORDER.index(self.instance) + 1), self.enter)
+        GLib.timeout_add(self._enter_delay_ms(), self.enter)
 
     def enter(self):
         self.dock()

@@ -1,0 +1,1506 @@
+#!/usr/bin/env python3
+"""Headless NDJSON state & action backend for the Quickshell tray dock.
+
+Unifies the event-driven domain logic of the repo's system indicators
+(fcitx5, network, bluetooth, gpu, battery) into a single GUI-free GLib/Gio
+process. Emits one JSON line per module update on stdout and accepts JSON
+action commands on stdin. Works identically on X11 (Qtile) and Wayland (Niri).
+"""
+
+from __future__ import annotations
+
+import faulthandler
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+faulthandler.enable()
+
+from gi.repository import Gio, GLib
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# Shared hex colors matching the repo's indicator palette.
+COLOR_GREEN = "#298c59"
+COLOR_TEAL = "#1f9e7a"
+COLOR_BLUE = "#1a78f2"
+COLOR_INTEL = "#1a73d9"
+COLOR_NVIDIA = "#4a9424"
+COLOR_CYAN = "#2e8fc7"
+COLOR_PURPLE = "#7a4de6"
+COLOR_AMBER = "#d99e1a"
+COLOR_ORANGE = "#e6731a"
+COLOR_RED = "#c73838"
+COLOR_SLATE = "#4d525c"
+COLOR_ABSENT = "#737580"
+
+
+def _load_sibling(name: str):
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    path = SCRIPT_DIR / name
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    if spec is None:
+        raise ImportError(f"cannot load sibling script: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def spawn_detached(argv: list[str]) -> bool:
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def copy_to_clipboard(text: str) -> bool:
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        argv = ["wl-copy"]
+    elif shutil.which("xclip"):
+        argv = ["xclip", "-selection", "clipboard"]
+    elif shutil.which("xsel"):
+        argv = ["xsel", "--clipboard", "--input"]
+    else:
+        return False
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Pure formatting & classification helpers (unit-tested offline)
+# ---------------------------------------------------------------------------
+
+def fcitx5_short_name(im: str) -> str:
+    if not im:
+        return "off"
+    if im.startswith("keyboard-"):
+        return im[len("keyboard-") :]
+    return im
+
+
+def format_fcitx5_payload(
+    *,
+    running: bool,
+    state: int,
+    im: str,
+    name: str,
+    ascii_mode: bool,
+    group: str,
+    layout: str,
+    schema: str,
+    schemas: list[str],
+    items: list[dict[str, str]],
+) -> dict:
+    short = fcitx5_short_name(im)
+    if not running:
+        label, sublabel, color = "—", "off", COLOR_ABSENT
+        state_line = "fcitx5 is not running"
+    elif state == 2 and not ascii_mode:
+        label, sublabel, color = "中", short, COLOR_GREEN
+        state_line = "Active · Chinese"
+    elif state == 2 and ascii_mode:
+        label, sublabel, color = "EN", short, COLOR_BLUE
+        state_line = "Active · ASCII mode"
+    elif state == 1:
+        label, sublabel, color = "EN", short, COLOR_SLATE
+        state_line = "Inactive · English"
+    else:
+        label, sublabel, color = "—", short, COLOR_SLATE
+        state_line = "No input context"
+
+    tooltip = [
+        f"Input method  {name or short or 'unknown'}",
+        state_line,
+    ]
+    if group:
+        group_line = f"Group  {group}"
+        if layout:
+            group_line += f"  ·  layout {layout}"
+        tooltip.append(group_line)
+    if schema:
+        tooltip.append(f"Schema  {schema}")
+
+    return {
+        "running": running,
+        "state": state,
+        "im": im,
+        "name": name,
+        "short_name": short,
+        "ascii": ascii_mode,
+        "group": group,
+        "layout": layout,
+        "schema": schema,
+        "schemas": list(schemas),
+        "items": list(items),
+        "label": label,
+        "sublabel": sublabel,
+        "color": color,
+        "tooltip": tooltip,
+    }
+
+
+SIGNAL_THRESHOLDS = (-55, -67, -75, -85)
+HYSTERESIS_DB = 3
+VIRTUAL_PREFIXES = (
+    "lo", "docker", "br-", "veth", "virbr", "wg", "tailscale",
+    "tun", "tap", "zt", "cni", "flannel", "podman", "vxlan",
+)
+
+
+def is_physical_interface(name: str, link_type: str = "") -> bool:
+    if not name or any(name.startswith(p) for p in VIRTUAL_PREFIXES):
+        return False
+    if link_type in ("loopback", "wireguard", "tun", "bridge", "veth"):
+        return False
+    return True
+
+
+def signal_bars(rssi: int | None, previous: int | None = None) -> int | None:
+    if rssi is None:
+        return None
+    raw = 0
+    for idx, floor in enumerate(SIGNAL_THRESHOLDS):
+        if rssi >= floor:
+            raw = 4 - idx
+            break
+    if previous is None or raw == previous:
+        return raw
+    if raw > previous:
+        boundary = SIGNAL_THRESHOLDS[4 - raw]
+        return raw if rssi >= boundary + HYSTERESIS_DB else previous
+    boundary = SIGNAL_THRESHOLDS[4 - previous]
+    return raw if rssi <= boundary - HYSTERESIS_DB else previous
+
+
+def format_speed(mbps: int | None) -> str:
+    if not mbps or mbps <= 0:
+        return ""
+    if mbps >= 1000:
+        g = mbps / 1000
+        return f"{int(g)}G" if g.is_integer() else f"{g:.1f}G"
+    return f"{mbps}M"
+
+
+def format_frequency(mhz: int) -> str:
+    if mhz >= 5925:
+        return f"6 GHz ({mhz} MHz)"
+    if mhz >= 4900:
+        return f"5 GHz ({mhz} MHz)"
+    if mhz >= 2400:
+        return f"2.4 GHz ({mhz} MHz)"
+    return ""
+
+
+def parse_networkd_describe(payload: dict) -> tuple[dict, list]:
+    interfaces = {}
+    default_routes = []
+    for entry in payload.get("Interfaces", []):
+        name = entry.get("Name", "")
+        if not name:
+            continue
+        ipv4 = ""
+        for addr in entry.get("Addresses", []):
+            if addr.get("Family") == 2 and addr.get("ScopeString") == "global":
+                address = addr.get("AddressString", "")
+                prefix = addr.get("PrefixLength")
+                if address:
+                    ipv4 = f"{address}/{prefix}" if prefix is not None else address
+                    break
+        interfaces[name] = {
+            "name": name,
+            "type": entry.get("Type", ""),
+            "operational": entry.get("OperationalState", ""),
+            "carrier": entry.get("CarrierState", ""),
+            "ip": ipv4,
+        }
+        for route in entry.get("Routes", []):
+            if (
+                route.get("Family") == 2
+                and route.get("DestinationPrefixLength") == 0
+                and route.get("TableString", "main") == "main"
+            ):
+                default_routes.append((
+                    route.get("Priority", 0),
+                    name,
+                    route.get("GatewayString", ""),
+                    route.get("PreferredSourceString", ""),
+                ))
+    default_routes.sort(key=lambda item: item[0])
+    return interfaces, default_routes
+
+
+def parse_iwd_objects(objects: dict) -> dict:
+    networks = {}
+    for path, ifaces in objects.items():
+        net = ifaces.get("net.connman.iwd.Network")
+        if net:
+            networks[path] = net.get("Name", "")
+    stations = {}
+    for path, ifaces in objects.items():
+        device = ifaces.get("net.connman.iwd.Device")
+        station = ifaces.get("net.connman.iwd.Station")
+        if not device or not station:
+            continue
+        name = device.get("Name", "")
+        if not name:
+            continue
+        connected_path = station.get("ConnectedNetwork", "")
+        stations[name] = {
+            "path": path,
+            "powered": bool(device.get("Powered", False)),
+            "state": station.get("State", ""),
+            "ssid": networks.get(connected_path, ""),
+            "has_diagnostic": "net.connman.iwd.StationDiagnostic" in ifaces,
+        }
+    return stations
+
+
+def build_network_payload(
+    interfaces: dict,
+    default_routes: list,
+    stations: dict,
+    diagnostics: dict,
+    *,
+    portal_url: str = "",
+    link_speed_fn=None,
+    previous: dict | None = None,
+) -> dict:
+    tailscale_ip = (interfaces.get("tailscale0", {}).get("ip", "") or "").split("/", 1)[0]
+    primary = None
+    gateway = ""
+    for _metric, name, gw, _src in default_routes:
+        info = interfaces.get(name)
+        if info and is_physical_interface(name, info.get("type", "")):
+            primary = info
+            gateway = gw
+            break
+    if primary is None:
+        cands = [
+            info
+            for name, info in interfaces.items()
+            if is_physical_interface(name, info.get("type", ""))
+            and info.get("operational") in ("routable", "degraded")
+        ]
+        cands.sort(key=lambda info: (0 if info.get("type") == "ether" else 1, info["name"]))
+        if cands:
+            primary = cands[0]
+
+    kind = "offline"
+    iface = ""
+    ssid = ""
+    ip = ""
+    rssi = None
+    bars = None
+    freq = 0
+    security = ""
+    speed_mbps = None
+
+    if primary is not None:
+        iface = primary["name"]
+        ip = primary.get("ip", "")
+        if primary.get("type") == "wlan" or iface in stations:
+            kind = "wifi"
+            st = stations.get(iface, {})
+            diag = diagnostics.get(iface, {})
+            ssid = st.get("ssid", "")
+            raw_rssi = diag.get("AverageRSSI", diag.get("RSSI"))
+            rssi = int(raw_rssi) if raw_rssi is not None else None
+            prev_bars = (
+                previous.get("bars")
+                if previous
+                and previous.get("kind") == "wifi"
+                and previous.get("iface") == iface
+                and previous.get("ssid") == ssid
+                else None
+            )
+            bars = signal_bars(rssi, previous=prev_bars)
+            freq = int(diag.get("Frequency", 0) or 0)
+            security = str(diag.get("Security", "") or "")
+        else:
+            kind = "wired"
+            if link_speed_fn is not None:
+                speed_mbps = link_speed_fn(iface)
+            else:
+                try:
+                    val = int(Path(f"/sys/class/net/{iface}/speed").read_text().strip())
+                    speed_mbps = val if val > 0 else None
+                except (OSError, ValueError):
+                    speed_mbps = None
+    else:
+        for name, st in stations.items():
+            if st.get("state") in ("connecting", "connecting (auto)", "roaming", "connected"):
+                kind = "connecting"
+                iface = name
+                ssid = st.get("ssid", "")
+                break
+
+    speed_str = format_speed(speed_mbps)
+    if portal_url:
+        color = COLOR_ORANGE
+        label = "LOGIN"
+    elif kind == "wired":
+        color = COLOR_TEAL
+        label = speed_str or "LAN"
+    elif kind == "wifi":
+        if bars is None or bars >= 3:
+            color = COLOR_BLUE
+        elif bars == 2:
+            color = COLOR_CYAN
+        else:
+            color = COLOR_AMBER
+        label = ssid or "Wi-Fi"
+    elif kind == "connecting":
+        color = COLOR_CYAN
+        label = "···"
+    else:
+        color = COLOR_SLATE
+        label = "OFF"
+
+    tooltip: list[str] = []
+    if kind == "wired":
+        head = f"Wired  {iface}"
+        if speed_str:
+            head += f"  ·  {speed_str}"
+        tooltip.append(head)
+    elif kind == "wifi":
+        tooltip.append(f"Wi-Fi  {ssid or iface}")
+    elif kind == "connecting":
+        tooltip.append(f"Wi-Fi  {ssid}" if ssid else "Wi-Fi")
+        tooltip.append("Connecting…")
+    else:
+        tooltip.append("Network  Disconnected")
+
+    if portal_url:
+        tooltip.append("Captive portal — click to open login")
+    if kind == "wifi":
+        parts = []
+        if rssi is not None:
+            parts.append(f"{rssi} dBm")
+        band = format_frequency(freq)
+        if band:
+            parts.append(band)
+        if security:
+            parts.append(security)
+        if parts:
+            tooltip.append("  ·  ".join(parts))
+        if iface:
+            tooltip.append(f"Interface  {iface}")
+    if ip:
+        tooltip.append(f"IP  {ip}")
+    if gateway:
+        tooltip.append(f"Gateway  {gateway}")
+    if tailscale_ip:
+        tooltip.append(f"Tailscale  {tailscale_ip}")
+
+    return {
+        "kind": kind,
+        "iface": iface,
+        "ssid": ssid,
+        "rssi": rssi,
+        "bars": bars,
+        "freq": freq,
+        "security": security,
+        "ip": ip,
+        "ip_plain": ip.split("/", 1)[0] if ip else "",
+        "gateway": gateway,
+        "speed": speed_str,
+        "tailscale": tailscale_ip,
+        "portal_url": portal_url,
+        "label": label,
+        "color": color,
+        "tooltip": tooltip,
+    }
+
+
+FREECLIP_ADDRESS = "C0:DA:5E:EC:FB:7F"
+BT_PROFILE_STYLES = {
+    "a2dp": ("A2DP", "High-quality audio (output only)", COLOR_BLUE),
+    "hfp": ("HFP", "Headset audio (mic + speaker)", COLOR_PURPLE),
+    "local": ("LOCAL", "Built-in speakers (headset audio idle)", COLOR_ORANGE),
+    "switching": ("···", "Switching audio route…", COLOR_CYAN),
+}
+
+
+def bt_profile_details(name: str, description: str = "") -> tuple[str, str, str]:
+    lower = name.lower()
+    if lower.startswith("a2dp") or "a2dp" in lower:
+        title, purpose, _ = BT_PROFILE_STYLES["a2dp"]
+        return "a2dp", title, description or purpose
+    if "headset" in lower or "hfp" in lower or "hsp" in lower:
+        title, purpose, _ = BT_PROFILE_STYLES["hfp"]
+        return "hfp", title, description or purpose
+    if lower == "off":
+        return "off", "Off", "Audio off"
+    return "link", name, description or "Connected"
+
+
+def format_battery_duration(seconds: int | float) -> str:
+    minutes = int(round(seconds / 60))
+    if minutes <= 0:
+        return ""
+    hours, mins = divmod(minutes, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def format_battery_payload(
+    *,
+    present: bool,
+    percentage: float | None,
+    state: int,
+    rate: float | None,
+    time_to_full: int,
+    time_to_empty: int,
+    health: float | None,
+    cycles: int | None,
+) -> dict:
+    charging = state in (1, 5)
+    if not present or percentage is None:
+        return {
+            "present": False,
+            "percentage": None,
+            "state": state,
+            "charging": False,
+            "label": "--",
+            "color": COLOR_SLATE,
+            "tooltip": ["Battery unavailable"],
+        }
+
+    pct_round = int(round(percentage))
+    if charging:
+        color = COLOR_BLUE
+    elif percentage >= 60:
+        color = COLOR_TEAL
+    elif percentage >= 30:
+        color = COLOR_AMBER
+    elif percentage >= 15:
+        color = COLOR_ORANGE
+    else:
+        color = COLOR_RED
+
+    state_labels = {
+        1: "Charging",
+        2: "Discharging",
+        3: "Empty",
+        4: "Fully charged",
+        5: "Charging",
+        6: "Discharging",
+    }
+    state_text = state_labels.get(state, "Unknown")
+    if rate and rate > 0.05:
+        state_text += f"  ·  {rate:.1f} W"
+
+    tooltip = [f"Battery  {pct_round}%", state_text]
+    if charging and time_to_full > 0:
+        dur = format_battery_duration(time_to_full)
+        if dur:
+            tooltip.append(f"{dur} until full")
+    elif not charging and time_to_empty > 0:
+        dur = format_battery_duration(time_to_empty)
+        if dur:
+            tooltip.append(f"{dur} remaining")
+    if health is not None:
+        hline = f"Health  {int(round(health))}%"
+        if cycles is not None:
+            hline += f"  ·  {cycles} cycles"
+        tooltip.append(hline)
+
+    return {
+        "present": True,
+        "percentage": pct_round,
+        "state": state,
+        "charging": charging,
+        "label": str(pct_round),
+        "color": color,
+        "tooltip": tooltip,
+    }
+
+
+def format_gpu_payload(
+    *,
+    layout: str,
+    rstat: str | None,
+    ctrl: str | None,
+    healthy: bool,
+    health_status: str,
+    health_reason: str,
+) -> dict:
+    if not healthy:
+        label, color = "ERR", COLOR_RED
+    elif layout == "nvidia":
+        label, color = "NV", COLOR_NVIDIA
+    elif layout == "intel":
+        label, color = "INT", COLOR_INTEL
+    else:
+        label, color = "--", COLOR_SLATE
+
+    dgpu_active = (layout == "nvidia") or (rstat == "active")
+    if layout == "nvidia":
+        head = "GPU Layout  NVIDIA Primary"
+        switch_label = "Switch to Intel Primary (restarts X)"
+        shortcut = "Super+Delete  switch to Intel Primary"
+    elif layout == "intel":
+        head = "GPU Layout  Intel Primary (Reverse PRIME)"
+        switch_label = "Switch to NVIDIA Primary (restarts X)"
+        shortcut = "Super+Delete  switch to NVIDIA Primary"
+    else:
+        head = "GPU Layout  unknown"
+        switch_label = "Toggle GPU layout (restarts X)"
+        shortcut = "Super+Delete  toggle GPU layout"
+
+    tooltip = [head]
+    if rstat or ctrl:
+        pm_desc = "suspended (D3cold)" if rstat == "suspended" else (rstat or "unknown")
+        if ctrl:
+            pm_desc += f"  ·  control={ctrl}"
+        tooltip.append(f"dGPU  {pm_desc}")
+    if health_status == "ok":
+        tooltip.append("Health  ok")
+    elif not healthy:
+        tooltip.append(f"Health  FAULTED ({health_reason}) — reboot required")
+    elif health_reason:
+        tooltip.append(f"Health  {health_status} ({health_reason})")
+    tooltip.append(shortcut)
+
+    return {
+        "layout": layout,
+        "rstat": rstat or "",
+        "ctrl": ctrl or "",
+        "healthy": healthy,
+        "fault_reason": health_reason if not healthy else "",
+        "dgpu_active": dgpu_active,
+        "label": label,
+        "color": color,
+        "switch_label": switch_label,
+        "tooltip": tooltip,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Event-driven providers (pure GLib/Gio, zero GUI dependencies)
+# ---------------------------------------------------------------------------
+
+class Emitter:
+    def __init__(self, stream=None) -> None:
+        self._stream = stream or sys.stdout
+        self._last: dict[str, str] = {}
+
+    def send(self, module: str, data: dict, *, force: bool = False) -> bool:
+        encoded = json.dumps({"type": module, "data": data}, ensure_ascii=False, separators=(",", ":"))
+        if not force and self._last.get(module) == encoded:
+            return False
+        self._last[module] = encoded
+        try:
+            self._stream.write(encoded + "\n")
+            self._stream.flush()
+            return True
+        except BrokenPipeError:
+            raise SystemExit(0)
+
+
+class Fcitx5Provider:
+    BUS = "org.fcitx.Fcitx5"
+    CTRL = "/controller"
+    CTRL_IFACE = "org.fcitx.Fcitx.Controller1"
+    RIME = "/rime"
+    RIME_IFACE = "org.fcitx.Fcitx.Rime1"
+
+    def __init__(self, session_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
+        self.bus = session_bus
+        self.emit = emit
+        self.running = False
+        self._group_cache: tuple[str, str, list[dict[str, str]]] = ("", "", [])
+        self._schemas_cache: list[str] = []
+        if self.bus is not None:
+            self.bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                self.BUS,
+                Gio.DBusSignalFlags.NONE,
+                self._on_owner_changed,
+            )
+            self.bus.signal_subscribe(
+                self.BUS,
+                self.CTRL_IFACE,
+                "InputMethodGroupsChanged",
+                self.CTRL,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda *_a: self.refresh(refresh_groups=True),
+            )
+        self.running = self._check_owner()
+        self.refresh(refresh_groups=True)
+        GLib.timeout_add(400, self._tick)
+
+    def _call(self, path: str, iface: str, method: str, params=None):
+        if self.bus is None:
+            return None
+        try:
+            res = self.bus.call_sync(
+                self.BUS,
+                path,
+                iface,
+                method,
+                params,
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                1000,
+                None,
+            )
+            return res.unpack() if res is not None else ()
+        except GLib.Error:
+            return None
+
+    def _check_owner(self) -> bool:
+        if self.bus is None:
+            return False
+        try:
+            res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (self.BUS,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except GLib.Error:
+            return False
+
+    def _on_owner_changed(self, _conn, _sender, _path, _iface, _sig, params) -> None:
+        _name, _old, new = params.unpack()
+        self.running = bool(new)
+        self.refresh(refresh_groups=True)
+
+    def _tick(self) -> bool:
+        if self.running:
+            self.refresh(refresh_groups=False)
+        return True
+
+    def refresh(self, *, refresh_groups: bool = False) -> None:
+        if not self.running:
+            self.emit.send(
+                "fcitx5",
+                format_fcitx5_payload(
+                    running=False, state=0, im="", name="", ascii_mode=False,
+                    group="", layout="", schema="", schemas=[], items=[],
+                ),
+            )
+            return
+
+        st_res = self._call(self.CTRL, self.CTRL_IFACE, "State")
+        if st_res is None:
+            self.running = self._check_owner()
+            if not self.running:
+                self.refresh(refresh_groups=False)
+            return
+        state = int(st_res[0])
+        info = self._call(self.CTRL, self.CTRL_IFACE, "CurrentInputMethodInfo")
+        im = str(info[0]) if info and len(info) >= 1 else ""
+        name = str(info[1]) if info and len(info) >= 2 else ""
+
+        if refresh_groups or not self._group_cache[0]:
+            grp_res = self._call(self.CTRL, self.CTRL_IFACE, "CurrentInputMethodGroup")
+            group = str(grp_res[0]) if grp_res else ""
+            layout = ""
+            items: list[dict[str, str]] = []
+            if group:
+                ginfo = self._call(
+                    self.CTRL,
+                    self.CTRL_IFACE,
+                    "InputMethodGroupInfo",
+                    GLib.Variant("(s)", (group,)),
+                )
+                if ginfo and len(ginfo) >= 2:
+                    layout = str(ginfo[0] or "")
+                    items = [
+                        {"name": str(entry[0]), "label": fcitx5_short_name(str(entry[0]))}
+                        for entry in ginfo[1]
+                    ]
+            self._group_cache = (group, layout, items)
+        group, layout, items = self._group_cache
+
+        ascii_mode = False
+        schema = ""
+        if im == "rime":
+            asc = self._call(self.RIME, self.RIME_IFACE, "IsAsciiMode")
+            if asc is not None:
+                ascii_mode = bool(asc[0])
+            sc = self._call(self.RIME, self.RIME_IFACE, "GetCurrentSchema")
+            if sc is not None:
+                schema = str(sc[0] or "")
+            if refresh_groups or not self._schemas_cache:
+                sl = self._call(self.RIME, self.RIME_IFACE, "ListAllSchemas")
+                if sl is not None:
+                    self._schemas_cache = [str(s) for s in sl[0]]
+        schemas = self._schemas_cache if im == "rime" else []
+
+        self.emit.send(
+            "fcitx5",
+            format_fcitx5_payload(
+                running=True, state=state, im=im, name=name, ascii_mode=ascii_mode,
+                group=group, layout=layout, schema=schema, schemas=schemas, items=items,
+            ),
+        )
+
+    def handle(self, action: str, msg: dict) -> None:
+        if action == "fcitx5.toggle":
+            self._call(self.CTRL, self.CTRL_IFACE, "Toggle")
+            GLib.timeout_add(60, lambda: (self.refresh(), False)[1])
+        elif action == "fcitx5.set_im":
+            im = str(msg.get("im", ""))
+            if im:
+                self._call(self.CTRL, self.CTRL_IFACE, "SetCurrentIM", GLib.Variant("(s)", (im,)))
+                method = "Deactivate" if im.startswith("keyboard-") else "Activate"
+                self._call(self.CTRL, self.CTRL_IFACE, method)
+                GLib.timeout_add(60, lambda: (self.refresh(refresh_groups=True), False)[1])
+        elif action == "fcitx5.set_schema":
+            schema = str(msg.get("schema", ""))
+            if schema:
+                self._call(self.RIME, self.RIME_IFACE, "SetSchema", GLib.Variant("(s)", (schema,)))
+                GLib.timeout_add(60, lambda: (self.refresh(refresh_groups=True), False)[1])
+        elif action == "fcitx5.configure":
+            spawn_detached(["fcitx5-configtool"])
+        elif action == "fcitx5.restart":
+            self._call(self.CTRL, self.CTRL_IFACE, "Restart")
+            GLib.timeout_add(300, lambda: (self.refresh(refresh_groups=True), False)[1])
+
+
+class NetworkProvider:
+    PORTAL_FILE = Path("/run/network-reconfigure/captive-portal-url")
+
+    def __init__(self, system_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
+        self.bus = system_bus
+        self.emit = emit
+        self._pending = False
+        self._previous: dict | None = None
+        self._monitors: list[Gio.FileMonitor] = []
+        if self.bus is not None:
+            for sender in ("org.freedesktop.network1", "net.connman.iwd"):
+                self.bus.signal_subscribe(
+                    sender, None, None, None, None, Gio.DBusSignalFlags.NONE,
+                    lambda *_a: self.schedule_refresh(),
+                )
+                self.bus.signal_subscribe(
+                    "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                    "/org/freedesktop/DBus", sender, Gio.DBusSignalFlags.NONE,
+                    lambda *_a: self.schedule_refresh(),
+                )
+            self.bus.signal_subscribe(
+                "org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
+                "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE,
+                self._on_sleep,
+            )
+        self._watch_portal()
+        self.refresh()
+        GLib.timeout_add_seconds(15, self._tick)
+
+    def _watch_portal(self) -> None:
+        for path in (self.PORTAL_FILE, self.PORTAL_FILE.parent):
+            try:
+                mon = Gio.File.new_for_path(str(path)).monitor(Gio.FileMonitorFlags.NONE, None)
+                mon.connect("changed", lambda *_a: self.schedule_refresh())
+                self._monitors.append(mon)
+            except GLib.Error:
+                pass
+
+    def _on_sleep(self, _conn, _sender, _path, _iface, _sig, params) -> None:
+        if not params.unpack()[0]:
+            self.schedule_refresh()
+
+    def _tick(self) -> bool:
+        self.refresh()
+        return True
+
+    def schedule_refresh(self) -> None:
+        if not self._pending:
+            self._pending = True
+            GLib.timeout_add(200, self._run_refresh)
+
+    def _run_refresh(self) -> bool:
+        self._pending = False
+        self.refresh()
+        return False
+
+    def _load_networkd(self) -> tuple[dict, list]:
+        if self.bus is not None:
+            try:
+                res = self.bus.call_sync(
+                    "org.freedesktop.network1", "/org/freedesktop/network1",
+                    "org.freedesktop.network1.Manager", "Describe",
+                    None, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None,
+                )
+                return parse_networkd_describe(json.loads(res.unpack()[0]))
+            except (GLib.Error, json.JSONDecodeError, IndexError):
+                pass
+        try:
+            a = subprocess.run(
+                ["ip", "-j", "-4", "addr", "show", "scope", "global"],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout
+            r = subprocess.run(
+                ["ip", "-j", "-4", "route", "show", "table", "main", "default"],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout
+            interfaces = {}
+            for item in json.loads(a):
+                name = item.get("ifname", "")
+                if not name:
+                    continue
+                addrs = item.get("addr_info", [])
+                ipv4 = f"{addrs[0]['local']}/{addrs[0]['prefixlen']}" if addrs else ""
+                flags = set(item.get("flags", []))
+                carrier = "LOWER_UP" in flags and item.get("operstate", "") != "DOWN"
+                interfaces[name] = {
+                    "name": name,
+                    "type": "wlan" if os.path.isdir(f"/sys/class/net/{name}/wireless") else "ether",
+                    "operational": "routable" if (ipv4 and carrier) else "no-carrier",
+                    "carrier": "carrier" if carrier else "no-carrier",
+                    "ip": ipv4,
+                }
+            routes = sorted(
+                (rt.get("metric", 0), rt.get("dev", ""), rt.get("gateway", ""), rt.get("prefsrc", ""))
+                for rt in json.loads(r)
+            )
+            return interfaces, routes
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return {}, []
+
+    def _load_iwd(self) -> tuple[dict, dict]:
+        if self.bus is None:
+            return {}, {}
+        try:
+            res = self.bus.call_sync(
+                "net.connman.iwd", "/", "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects", None, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None,
+            )
+            stations = parse_iwd_objects(res.unpack()[0])
+        except GLib.Error:
+            return {}, {}
+        diagnostics = {}
+        for name, st in stations.items():
+            if not st.get("has_diagnostic"):
+                continue
+            try:
+                dres = self.bus.call_sync(
+                    "net.connman.iwd", st["path"], "net.connman.iwd.StationDiagnostic",
+                    "GetDiagnostics", None, None, Gio.DBusCallFlags.NO_AUTO_START, 1500, None,
+                )
+                diagnostics[name] = dres.unpack()[0]
+            except GLib.Error:
+                pass
+        return stations, diagnostics
+
+    def _read_portal(self) -> str:
+        try:
+            return self.PORTAL_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def refresh(self) -> None:
+        interfaces, routes = self._load_networkd()
+        stations, diagnostics = self._load_iwd()
+        payload = build_network_payload(
+            interfaces, routes, stations, diagnostics,
+            portal_url=self._read_portal(),
+            previous=self._previous,
+        )
+        self._previous = payload
+        self.emit.send("network", payload)
+
+    def handle(self, action: str, _msg: dict) -> None:
+        if action == "network.portal":
+            spawn_detached([str(SCRIPT_DIR / "portal-login")])
+        elif action == "network.iwmenu":
+            spawn_detached(["iwmenu", "--launcher", "rofi"])
+        elif action == "network.refresh":
+            self.refresh()
+
+
+class BluetoothProvider:
+    PULSE_EVENT = re.compile(r"Event '\w+' on ([a-z-]+) #")
+
+    def __init__(self, system_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
+        self.bus = system_bus
+        self.emit = emit
+        self.devices: dict[str, dict] = {}
+        self.cards: dict[str, dict] = {}
+        self.session: dict = {}
+        self.adapter_powered = False
+        self.output_muted = False
+        self._pending = False
+        self._last_refresh = 0.0
+        self._last_reconnect = 0.0
+        self._procs: list[subprocess.Popen] = []
+
+        if self.bus is not None:
+            self.bus.signal_subscribe(
+                "org.bluez", None, None, None, None, Gio.DBusSignalFlags.NONE,
+                self._on_bluez_signal,
+            )
+        self._spawn_watcher(["pactl", "subscribe"], self._on_pactl_line)
+        self._spawn_watcher(["pw-metadata", "-n", "default", "-m"], self._on_metadata_line)
+        self.refresh()
+
+    def _spawn_watcher(self, argv: list[str], handler) -> None:
+        if not shutil.which(argv[0]):
+            return
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+            )
+        except OSError:
+            return
+        self._procs.append(proc)
+        assert proc.stdout is not None
+
+        def _watch(source, condition):
+            if condition & GLib.IO_IN:
+                line = source.readline()
+                if line:
+                    handler(line)
+                    return True
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            GLib.timeout_add_seconds(3, lambda: (self._spawn_watcher(argv, handler), False)[1])
+            return False
+
+        GLib.io_add_watch(proc.stdout, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, _watch)
+
+    def _on_bluez_signal(self, _conn, _sender, _path, _iface, signal, params) -> None:
+        if signal == "PropertiesChanged":
+            iface_name, changed, _inv = params.unpack()
+            if iface_name == "org.bluez.Adapter1" and "Powered" in changed:
+                self.schedule_refresh()
+            elif iface_name == "org.bluez.Device1" and any(k in changed for k in ("Connected", "Alias", "Name")):
+                self.schedule_refresh()
+            elif iface_name == "org.bluez.Battery1" and "Percentage" in changed:
+                self.schedule_refresh()
+        elif signal in ("InterfacesAdded", "InterfacesRemoved"):
+            self.schedule_refresh()
+
+    def _on_pactl_line(self, line: str) -> None:
+        m = self.PULSE_EVENT.search(line)
+        if m and m.group(1) in ("card", "server", "sink", "source"):
+            self.schedule_refresh()
+
+    def _on_metadata_line(self, line: str) -> None:
+        if "freeclip.session." not in line:
+            return
+        if "freeclip.session.transport-dead" in line:
+            now = time.monotonic()
+            if now - self._last_reconnect >= 60.0:
+                self._last_reconnect = now
+                threading.Thread(target=self._reconnect_freeclip, daemon=True).start()
+        self.schedule_refresh()
+
+    @staticmethod
+    def _reconnect_freeclip() -> None:
+        try:
+            subprocess.run(["bluetoothctl", "disconnect", FREECLIP_ADDRESS], timeout=5, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.0)
+            subprocess.run(["bluetoothctl", "connect", FREECLIP_ADDRESS], timeout=10, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def schedule_refresh(self) -> None:
+        if not self._pending:
+            self._pending = True
+            wait = max(0.2, self._last_refresh + 1.0 - time.monotonic())
+            GLib.timeout_add(int(wait * 1000), self._run_refresh)
+
+    def _run_refresh(self) -> bool:
+        self._pending = False
+        self.refresh()
+        return False
+
+    def _load_bluez(self) -> None:
+        self.devices = {}
+        self.adapter_powered = False
+        if self.bus is None:
+            return
+        try:
+            res = self.bus.call_sync(
+                "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects", None, None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            objects = res.unpack()[0]
+        except GLib.Error:
+            return
+        for _path, ifaces in objects.items():
+            adapter = ifaces.get("org.bluez.Adapter1")
+            if adapter:
+                self.adapter_powered = self.adapter_powered or bool(adapter.get("Powered", False))
+            dev = ifaces.get("org.bluez.Device1")
+            if not dev:
+                continue
+            addr = str(dev.get("Address", "")).upper()
+            self.devices[addr] = {
+                "name": str(dev.get("Alias") or dev.get("Name") or "Bluetooth device"),
+                "connected": bool(dev.get("Connected", False)),
+                "battery": ifaces.get("org.bluez.Battery1", {}).get("Percentage"),
+            }
+
+    def _load_cards(self) -> None:
+        try:
+            out = subprocess.run(
+                ["pactl", "--format=json", "list", "cards"],
+                capture_output=True, text=True, timeout=4, check=True,
+            ).stdout
+            cards = json.loads(out)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return
+        self.cards = {}
+        for card in cards:
+            props = card.get("properties", {})
+            if props.get("device.bus") == "bluetooth":
+                self.cards[str(props.get("device.string", "")).upper()] = card
+
+    def _load_session(self) -> None:
+        helper = SCRIPT_DIR / "bluetooth-profile"
+        if not helper.exists():
+            return
+        try:
+            out = subprocess.run(
+                [str(helper), "status", "--json"],
+                capture_output=True, text=True, timeout=4, check=True,
+            ).stdout
+            data = json.loads(out)
+            if data and data.get("state"):
+                self.session = data
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+
+    def _load_mute(self) -> None:
+        try:
+            out = subprocess.run(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout
+            self.output_muted = "[MUTED]" in out
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _managed_profile(self) -> tuple[str, str, str]:
+        st = str(self.session.get("state", ""))
+        if st == "A2DP_READY":
+            return ("a2dp", *BT_PROFILE_STYLES["a2dp"][:2])
+        if st == "HFP_READY":
+            return ("hfp", *BT_PROFILE_STYLES["hfp"][:2])
+        if st.endswith("_STARTING") or st in ("HFP_RECOVERING", "HFP_RECONNECTING"):
+            return ("switching", *BT_PROFILE_STYLES["switching"][:2])
+        if st in ("LOCAL_FALLBACK", "DISCONNECTED"):
+            return ("local", *BT_PROFILE_STYLES["local"][:2])
+        return ("", "", "")
+
+    def refresh(self) -> None:
+        self._last_refresh = time.monotonic()
+        self._load_bluez()
+        self._load_cards()
+        self._load_session()
+        self._load_mute()
+
+        connected = [
+            (addr, info) for addr, info in sorted(self.devices.items())
+            if info.get("connected")
+        ]
+        dev_list = []
+        primary_key = ""
+        for addr, info in connected:
+            card = self.cards.get(addr)
+            if addr == FREECLIP_ADDRESS:
+                pkey, plabel, ppurpose = self._managed_profile()
+            else:
+                pkey, plabel, ppurpose = "", "", ""
+            if not pkey and card:
+                active = card.get("active_profile", "off")
+                desc = card.get("profiles", {}).get(active, {}).get("description", "")
+                pkey, plabel, ppurpose = bt_profile_details(active, desc)
+            if not primary_key and pkey and pkey != "off":
+                primary_key = pkey
+
+            profiles = []
+            if addr == FREECLIP_ADDRESS:
+                for target in ("a2dp", "hfp"):
+                    tlabel, tpurp, _ = BT_PROFILE_STYLES[target]
+                    profiles.append({
+                        "name": target,
+                        "label": tlabel,
+                        "purpose": tpurp,
+                        "active": pkey == target,
+                    })
+            elif card:
+                active_name = card.get("active_profile", "")
+                for pname, pinfo in card.get("profiles", {}).items():
+                    if pname == "off" or pinfo.get("available") is False:
+                        continue
+                    _k, tlabel, tpurp = bt_profile_details(pname, pinfo.get("description", ""))
+                    profiles.append({
+                        "name": pname,
+                        "label": tlabel,
+                        "purpose": tpurp,
+                        "active": pname == active_name,
+                    })
+
+            dev_list.append({
+                "address": addr,
+                "name": info["name"],
+                "battery": info["battery"],
+                "card": card.get("name", "") if card else "",
+                "active_key": pkey,
+                "active_label": plabel,
+                "active_purpose": ppurpose,
+                "profiles": profiles,
+            })
+
+        if not self.adapter_powered:
+            label, color = "OFF", COLOR_SLATE
+            tooltip = ["Bluetooth is off"]
+        elif self.output_muted:
+            label, color = "MUTE", COLOR_RED
+            tooltip = []
+        elif not connected:
+            label, color = "ON", COLOR_CYAN
+            tooltip = ["Bluetooth is on", "No devices connected"]
+        elif primary_key in BT_PROFILE_STYLES:
+            label, _, color = BT_PROFILE_STYLES[primary_key]
+            tooltip = []
+        else:
+            label, color = "LINK", COLOR_TEAL
+            tooltip = []
+
+        if self.adapter_powered and connected:
+            tooltip = ["Bluetooth audio"]
+            for d in dev_list:
+                tooltip.append(d["name"])
+                if d["active_label"]:
+                    tooltip.append(f"Profile  {d['active_label']}  ·  {d['active_purpose']}")
+                else:
+                    tooltip.append("Connected")
+                if d["battery"] is not None:
+                    tooltip.append(f"Battery  {d['battery']}%")
+        elif self.adapter_powered and not connected:
+            tooltip = ["Bluetooth is on", "No devices connected"]
+
+        if self.adapter_powered and self.output_muted:
+            tooltip.append("Output muted — Ctrl-F1 to unmute")
+
+        self.emit.send("bluetooth", {
+            "powered": self.adapter_powered,
+            "muted": self.output_muted,
+            "profile": primary_key,
+            "label": label,
+            "color": color,
+            "tooltip": tooltip,
+            "devices": dev_list,
+        })
+
+    def cleanup(self) -> None:
+        for proc in self._procs:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        for proc in self._procs:
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        self._procs.clear()
+
+    def handle(self, action: str, msg: dict) -> None:
+        if action == "bluetooth.set_profile":
+            addr = str(msg.get("address", "")).upper()
+            card = str(msg.get("card", ""))
+            prof = str(msg.get("profile", ""))
+            if addr == FREECLIP_ADDRESS and prof in ("a2dp", "hfp"):
+                spawn_detached([str(SCRIPT_DIR / "bluetooth-profile"), prof])
+            elif card and prof:
+                spawn_detached(["pactl", "set-card-profile", card, prof])
+            GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
+        elif action == "bluetooth.settings":
+            spawn_detached(["bzmenu", "--launcher", "rofi", "--interactive"])
+        elif action == "bluetooth.refresh":
+            self.refresh()
+
+
+class GpuProvider:
+    def __init__(self, emit: Emitter) -> None:
+        self.emit = emit
+        self.gpulayout = _load_sibling("gpulayout")
+        self.displayctl = _load_sibling("displayctl")
+        self.layout = "unknown"
+        self.refresh(refresh_layout=True)
+        GLib.timeout_add_seconds(15, self._tick)
+
+    def _tick(self) -> bool:
+        self.refresh(refresh_layout=False)
+        return True
+
+    def _read_dgpu_pm(self) -> tuple[str | None, str | None]:
+        devices = self.displayctl.find_nvidia_gpu_pci_devices()
+        if not devices:
+            return None, None
+        pm = devices[0] / "power"
+        try:
+            rstat = (pm / "runtime_status").read_text(encoding="utf-8").strip()
+        except OSError:
+            rstat = None
+        try:
+            ctrl = (pm / "control").read_text(encoding="utf-8").strip()
+        except OSError:
+            ctrl = None
+        return rstat, ctrl
+
+    def refresh(self, *, refresh_layout: bool = False) -> None:
+        if refresh_layout or self.layout == "unknown":
+            try:
+                self.layout = self.gpulayout.detect_current_layout()
+            except Exception:
+                self.layout = "unknown"
+        rstat, ctrl = self._read_dgpu_pm()
+        health = self.displayctl.check_nvidia_gpu_health()
+        self.emit.send(
+            "gpu",
+            format_gpu_payload(
+                layout=self.layout,
+                rstat=rstat,
+                ctrl=ctrl,
+                healthy=bool(health.healthy),
+                health_status=str(health.status),
+                health_reason=str(health.reason or ""),
+            ),
+        )
+
+    def handle(self, action: str, _msg: dict) -> None:
+        if action == "gpu.toggle":
+            spawn_detached([str(SCRIPT_DIR / "gpulayout"), "toggle"])
+        elif action == "gpu.refresh":
+            self.refresh(refresh_layout=True)
+
+
+class BatteryProvider:
+    UPOWER = "org.freedesktop.UPower"
+    DEV_IFACE = "org.freedesktop.UPower.Device"
+    DEV_PATH = "/org/freedesktop/UPower/devices/DisplayDevice"
+    SYSFS = Path("/sys/class/power_supply/BAT0")
+    WARN_LEVELS = (15, 5)
+
+    def __init__(self, system_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
+        self.bus = system_bus
+        self.emit = emit
+        self._warned: set[int] = set()
+        if self.bus is not None:
+            self.bus.signal_subscribe(
+                self.UPOWER, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                self.DEV_PATH, self.DEV_IFACE, Gio.DBusSignalFlags.NONE,
+                lambda *_a: GLib.idle_add(self._idle_refresh),
+            )
+        self.refresh()
+        GLib.timeout_add_seconds(60, self._tick)
+
+    def _idle_refresh(self) -> bool:
+        self.refresh()
+        return False
+
+    def _tick(self) -> bool:
+        self.refresh()
+        return True
+
+    def _read_sysfs_int(self, name: str) -> int | None:
+        try:
+            return int((self.SYSFS / name).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def _read_health(self) -> tuple[float | None, int | None]:
+        full = self._read_sysfs_int("energy_full") or self._read_sysfs_int("charge_full")
+        design = self._read_sysfs_int("energy_full_design") or self._read_sysfs_int("charge_full_design")
+        health = (full / design * 100.0) if (full and design and design > 0) else None
+        cycles = self._read_sysfs_int("cycle_count")
+        return health, cycles
+
+    def _check_low_warning(self, pct: float | None, state: int) -> None:
+        if pct is None or state in (1, 4, 5):
+            self._warned.clear()
+            return
+        for level in self.WARN_LEVELS:
+            if pct <= level and level not in self._warned:
+                self._warned.add(level)
+                urgency = "critical" if level <= 5 else "normal"
+                spawn_detached([
+                    "notify-send", "--app-name=battery", "-u", urgency,
+                    f"Battery low ({int(round(pct))}%)",
+                    "Plug in power adapter soon.",
+                ])
+
+    def refresh(self) -> None:
+        present = False
+        pct: float | None = None
+        state = 0
+        rate: float | None = None
+        ttf = 0
+        tte = 0
+        if self.bus is not None:
+            try:
+                res = self.bus.call_sync(
+                    self.UPOWER, self.DEV_PATH, "org.freedesktop.DBus.Properties", "GetAll",
+                    GLib.Variant("(s)", (self.DEV_IFACE,)), None, Gio.DBusCallFlags.NONE, 2000, None,
+                )
+                props = res.unpack()[0]
+                present = bool(props.get("IsPresent", False))
+                pct = float(props.get("Percentage")) if "Percentage" in props else None
+                state = int(props.get("State", 0))
+                rate = float(props.get("EnergyRate", 0.0))
+                ttf = int(props.get("TimeToFull", 0))
+                tte = int(props.get("TimeToEmpty", 0))
+            except GLib.Error:
+                pass
+        if not present and (self.SYSFS / "capacity").exists():
+            cap = self._read_sysfs_int("capacity")
+            if cap is not None:
+                present = True
+                pct = float(cap)
+                try:
+                    st = (self.SYSFS / "status").read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    st = ""
+                state = 1 if st == "charging" else (4 if st == "full" else 2)
+
+        health, cycles = self._read_health()
+        self._check_low_warning(pct, state)
+        self.emit.send(
+            "battery",
+            format_battery_payload(
+                present=present, percentage=pct, state=state, rate=rate,
+                time_to_full=ttf, time_to_empty=tte, health=health, cycles=cycles,
+            ),
+        )
+
+    def handle(self, action: str, _msg: dict) -> None:
+        if action == "battery.refresh":
+            self.refresh()
+
+
+class TrayBackend:
+    def __init__(self) -> None:
+        self.emit = Emitter()
+        try:
+            self.session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            self.session_bus = None
+        try:
+            self.system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error:
+            self.system_bus = None
+
+        self.fcitx5 = Fcitx5Provider(self.session_bus, self.emit)
+        self.network = NetworkProvider(self.system_bus, self.emit)
+        self.bluetooth = BluetoothProvider(self.system_bus, self.emit)
+        self.gpu = GpuProvider(self.emit)
+        self.battery = BatteryProvider(self.system_bus, self.emit)
+
+    def dispatch(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        action = str(msg.get("action", ""))
+        if action == "refresh_all":
+            self.fcitx5.refresh(refresh_groups=True)
+            self.network.refresh()
+            self.bluetooth.refresh()
+            self.gpu.refresh(refresh_layout=False)
+            self.battery.refresh()
+        elif action == "copy":
+            copy_to_clipboard(str(msg.get("text", "")))
+        elif action.startswith("fcitx5."):
+            self.fcitx5.handle(action, msg)
+        elif action.startswith("network."):
+            self.network.handle(action, msg)
+        elif action.startswith("bluetooth."):
+            self.bluetooth.handle(action, msg)
+        elif action.startswith("gpu."):
+            self.gpu.handle(action, msg)
+        elif action.startswith("battery."):
+            self.battery.handle(action, msg)
+
+    def run(self) -> None:
+        loop = GLib.MainLoop()
+
+        def _on_stdin(source, condition):
+            if condition & GLib.IO_IN:
+                line = source.readline()
+                if not line:
+                    loop.quit()
+                    return False
+                self.dispatch(line)
+                return True
+            loop.quit()
+            return False
+
+        GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, _on_stdin)
+        try:
+            loop.run()
+        finally:
+            self.bluetooth.cleanup()
+
+
+def main() -> int:
+    TrayBackend().run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

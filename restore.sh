@@ -322,6 +322,8 @@ if [[ -n $GUI ]]; then
     # tears down the tray or other docked apps.
     install -Dm644 "$DIR/systemd/tray.service" \
         "$HOME/.config/systemd/user/tray.service"
+    install -Dm644 "$DIR/systemd/qs-tray.service" \
+        "$HOME/.config/systemd/user/qs-tray.service"
     # The ngnclient daemon bounces a dead session via
     # `systemctl --user restart ioagui.service`; the unit must exist.
     install -Dm644 "$DIR/systemd/ioagui.service" \

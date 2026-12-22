@@ -169,13 +169,14 @@ class TrayOrderTest(unittest.TestCase):
             ]
         )
         tails = tray.ready(tray.tails())
-        tray.round(tails)  # out of the row
-        self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq"])
-        tray.round(tails)  # the row has moved, so nothing is judged on it
-        delays = tray.round(tails)  # and back, in order, after those before
+        delays = tray.round(tails)  # leaves and docks back in ORDER within one check window
         self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq"] + TAIL)
         self.assertEqual(delays, sorted(delays))
         self.assertEqual(len(delays), len(trayorder.ORDER))
+        leaves_after = tray.leaves
+        self.assertEqual(tray.round(tails), [])  # row changed; settle
+        self.assertEqual(tray.round(tails), [])  # sorted; quiet
+        self.assertEqual(tray.leaves, leaves_after)
 
     def test_indicators_that_are_not_running_leave_a_gap_in_the_order(self):
         running = ["bluetooth-indicator", "clock-indicator"]
@@ -217,26 +218,40 @@ class TrayOrderTest(unittest.TestCase):
     def test_a_late_docking_app_is_moved_before_the_tail_without_restarting_tray(self):
         tray = Tray(["iOALinux", "flameshot", "copyq"] + TAIL + ["Telegram"], compacts=True)
         tails = tray.ready(tray.tails())
-        tray.round(tails)  # all indicators destroy their icons; tray compacts Telegram left
-        self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq", "Telegram"])
-        tray.round(tails)  # row changed; wait for settle
-        tray.round(tails)  # settled; indicators dock back in ORDER at the right end
+        delays = tray.round(tails)  # undock, compact Telegram left, re-dock in ORDER in one round
         self.assertEqual(tray.row, ["iOALinux", "flameshot", "copyq", "Telegram"] + TAIL)
+        self.assertEqual(delays, sorted(delays))
+        self.assertEqual(len(delays), len(trayorder.ORDER))
+        self.assertLess(max(delays), trayorder.CHECK_MS)
         tray.round(tails)  # row changed; wait for settle
         leaves_before = tray.leaves
         self.assertEqual(tray.round(tails), [])
         self.assertEqual(tray.leaves, leaves_before)
 
+    def test_fresh_arrival_during_sort_still_lands_in_order(self):
+        # All indicators except gpu-indicator are already docked when Telegram
+        # docks at the end; gpu-indicator joins on the same check boundary.
+        present = [name for name in trayorder.ORDER if name != "gpu-indicator"]
+        present_tail = []
+        for name in present:
+            present_tail += [name] * trayorder.SLOTS[name]
+        tray = Tray(["copyq"] + present_tail + ["Telegram"], compacts=True)
+        docked_tails = tray.ready(tray.tails(present))
+        newcomer = tray.tail("gpu-indicator")
+        newcomer.before = list(tray.row)
+        delays = tray.round(docked_tails + [newcomer])
+        self.assertEqual(tray.row, ["copyq", "Telegram"] + TAIL)
+        self.assertEqual(len(delays), len(trayorder.ORDER))
+        self.assertEqual(delays, sorted(delays))
+
     def test_a_stubborn_unsorted_row_stops_retrying_instead_of_looping(self):
         stubborn = ["iOALinux"] + TAIL + ["copyq"]
         tray = Tray(stubborn, compacts=False)
         tails = tray.ready(tray.tails())
-        # Each attempt takes 3 rounds (leave, dock back into same slots, settle);
+        # Each attempt undocks and re-docks into the same slots in one round;
         # after MAX_SORT_TRIES attempts on the identical row, it goes quiet.
         for _ in range(trayorder.MAX_SORT_TRIES):
-            tray.round(tails)  # leave
-            tray.round(tails)  # dock back into same slots
-            tray.round(tails)  # settle on identical row
+            tray.round(tails)
         leaves_after_cap = tray.leaves
         for _ in range(5):
             tray.round(tails)
@@ -329,8 +344,12 @@ class TrayOrderTest(unittest.TestCase):
         self.assertGreater(trayorder.ms_to_next_check(), 0)
         source = (ROOT / "scripts/trayorder.py").read_text()
         self.assertIn("int(time.time() * 1000) % CHECK_MS", source)
-        # The whole sort has to be over before the next check comes round.
-        self.assertLess(len(trayorder.ORDER) * trayorder.STEP_MS, trayorder.CHECK_MS)
+        # The whole sort (decide + settle + every indicator docking) has to
+        # finish well before the next check comes round.
+        self.assertLess(
+            trayorder.DECIDE_MS + trayorder.SETTLE_MS + len(trayorder.ORDER) * trayorder.STEP_MS,
+            trayorder.CHECK_MS,
+        )
 
     def test_the_row_query_survives_a_tray_that_is_gone(self):
         row = trayorder.TrayRow()

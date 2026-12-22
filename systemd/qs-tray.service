@@ -1,0 +1,8 @@
+[Unit]
+Description=Quickshell modern system tray & status dock
+
+[Service]
+ExecStart=/home/amos/scripts/qs-tray run
+Environment=LANG=en_US.UTF-8 PATH=/home/amos/scripts:/usr/local/bin:/usr/bin DISPLAY=:0 XAUTHORITY=/home/amos/.Xauthority QT_AUTO_SCREEN_SCALE_FACTOR=1 PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2

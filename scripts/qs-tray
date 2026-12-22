@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Launch or control the Quickshell tray dock.
+# Usage:
+#   qs-tray            # run foreground daemon (for systemd/qs-tray.service)
+#   qs-tray toggle     # toggle centered tray dock via IPC
+#   qs-tray show|hide|status
+
+set -euo pipefail
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/tray/shell.qml"
+if [[ ! -f "$CONFIG" ]]; then
+    CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.config/quickshell/tray/shell.qml"
+fi
+
+case "${1:-run}" in
+    run)
+        exec quickshell -p "$CONFIG"
+        ;;
+    toggle|show|hide|status)
+        exec qs -p "$CONFIG" ipc call tray "$1"
+        ;;
+    *)
+        echo "usage: qs-tray [run|toggle|show|hide|status]" >&2
+        exit 2
+        ;;
+esac
