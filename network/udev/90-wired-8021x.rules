@@ -2,3 +2,12 @@
 # ACTION!="remove" reapplies SYSTEMD_WANTS on the rename/move event; matching the physical USB
 # identity works before and after the .link MAC change and leaves other computers untouched.
 SUBSYSTEM=="net", ACTION!="remove", ATTRS{idVendor}=="0b95", ATTRS{idProduct}=="1790", ATTRS{serial}=="00000EC65DE788", TAG+="systemd", ENV{SYSTEMD_WANTS}="wpa_supplicant@enp9s0u2u1u2.service"
+
+# Disable USB-persist for this ASIX AX88179 adapter. Across S3 suspend the USB bus loses power and
+# the chip reloads its factory EEPROM MAC into AX_NODE_ID; with power/persist=1, usb_port_resume()
+# runs ax88179_resume() -> ax88179_reset() -> ax88179_get_mac_addr() in place, overwriting
+# netdev->dev_addr back to 00:0e:c6:5d:e7:88 without emitting a udev add event. That silently undoes
+# 10-tencent-wired.link and leaves wpa_supplicant@ running with the stale MAC, failing EAP-TLS into
+# the quarantine VLAN. With power/persist=0, resume cleanly disconnects (stopping wpa_supplicant@
+# via BindsTo=) and re-enumerates so udev add reapplies 10-tencent-wired.link before IFF_UP.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ACTION!="remove", ATTR{idVendor}=="0b95", ATTR{idProduct}=="1790", ATTR{serial}=="00000EC65DE788", TEST=="power/persist", ATTR{power/persist}="0"

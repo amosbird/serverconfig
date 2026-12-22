@@ -748,6 +748,16 @@ if [ "$(grep -Fxc 'SUBSYSTEM=="net", ACTION!="remove", ATTRS{idVendor}=="0b95", 
     echo 'FAIL wired 802.1X hot-plug rule does not survive the registered USB adapter rename' >&2
     fail=1
 fi
+# Across S3 suspend the AX88179 loses USB power and reloads its factory EEPROM MAC; with
+# power/persist=1 the kernel runs ax88179_reset() in place and overwrites netdev->dev_addr back to
+# 00:0e:c6:5d:e7:88 without a udev add event, silently undoing 10-tencent-wired.link. Disabling
+# USB-persist forces a clean disconnect + re-enumeration on power-loss resume so 10-tencent-wired.link
+# is reapplied before IFF_UP and wpa_supplicant@ restarts cleanly via BindsTo=.
+if [ "$(grep -Fxc 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ACTION!="remove", ATTR{idVendor}=="0b95", ATTR{idProduct}=="1790", ATTR{serial}=="00000EC65DE788", TEST=="power/persist", ATTR{power/persist}="0"' \
+        network/udev/90-wired-8021x.rules)" -ne 1 ]; then
+    echo 'FAIL wired 802.1X udev rule does not disable USB-persist for the AX88179 adapter' >&2
+    fail=1
+fi
 reject 'wired 802.1X hot-plug is not limited to add or the post-link MAC' \
     'ACTION=="add"|ATTR\{address\}=="08:3a:88:5a:b5:37"' \
     network/udev/90-wired-8021x.rules

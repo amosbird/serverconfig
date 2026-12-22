@@ -393,6 +393,17 @@ adapters do not start Tencent EAP-TLS. `BindsTo=` stops the supplicant when the 
 removed, and reinsertion triggers a fresh authentication session. `restore.sh` installs this policy
 but never enables or starts a machine-specific instance.
 
+The same udev file sets `power/persist=0` on the USB device (`0b95:1790:00000EC65DE788`). Across S3
+suspend the USB bus loses power and the AX88179 chip reloads its factory EEPROM address
+(`00:0e:c6:5d:e7:88`) into `AX_NODE_ID`. With Linux's default `power/persist=1`, `usb_port_resume()`
+invokes `ax88179_resume()` -> `ax88179_reset()` -> `ax88179_get_mac_addr()` in place, which
+overwrites `netdev->dev_addr` back to `00:0e:c6:5d:e7:88` without firing a udev `add` event —
+silently undoing `10-tencent-wired.link` while `wpa_supplicant@` stays running with its cached
+address, causing EAP-TLS to fail into the `10.76.76.0/26` quarantine VLAN and leaving iOA on Wi-Fi.
+Setting `power/persist=0` forces a clean logical disconnect and re-enumeration on power-loss resume,
+stopping the stale supplicant via `BindsTo=`, reapplying `10-tencent-wired.link` before `IFF_UP`,
+and starting a fresh 802.1X session.
+
 ### iOA bootstrap follows office authorization
 
 The base SmartDNS configuration maps `smartgate.oa.tencent.com`, `sgw.woa.com` and
