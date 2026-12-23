@@ -36,8 +36,12 @@ tinyproxy 标记、源地址保护、tun0/underlay 的 MASQUERADE）、SmartDNS 
 - 宿主机对 veth 出来的流量做 MASQUERADE 到当前物理网卡，并强制走物理路径（不进 Tailscale 出口节点）。
   同网漫游（同 SSID 与网关）只改变出口地址，命名空间内地址和路由不变，iOA 收不到地址事件；
   跨网切换（如公司内网 ↔ 外网热点，或有线 802.1X 切换）时，`network-reconfigure` 在更新完路由和 SmartDNS 后
-  调用 `ioa-netns notify`，对 `veth-ioa-ns` 执行一次幂等的 `ip addr replace` 发出单条 `RTM_NEWADDR`，
-  唤醒 SmartGateAgent 的 `watchAddress` 立即清缓存并重拉 `INTRA`/`EXTRA` 场景（避免最长 5 分钟黑窗）。
+  调用 `ioa-netns notify`，对 `veth-ioa-ns` 和宿主机侧 `veth-ioa` 各执行一次幂等的 `ip addr replace` 发出单条
+  `RTM_NEWADDR`：命名空间内唤醒 SmartGateAgent 的 `watchAddress` 立即清缓存并重拉 `INTRA`/`EXTRA` 场景
+  （避免最长 5 分钟黑窗）；宿主机侧唤醒 `iOALinux` GUI 在 SmartDNS 切换完成后重新探测内外网位置（避免 GUI
+  在有线刚拿到 DHCP、SmartDNS 尚未切回内网解析的那 1–2 秒内抢跑解析到外网 IP，从而卡在外网状态长达 15 分钟）。
+  由于 `10-ignore-virtual.network` 对 `veth*` 设了 `Unmanaged=yes`，宿主机侧替换地址不会触碰
+  `/run/systemd/netif/links`，也不会反向触发 `network-reconfigure.path`。
 
 ## 流量
 

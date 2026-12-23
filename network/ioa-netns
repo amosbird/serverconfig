@@ -199,14 +199,24 @@ status() {
 
 notify() {
     # Wake SmartGateAgent's netlink watcher (watchAddress, RTMGRP_IPV4_IFADDR) inside the namespace
-    # when the host switches to a different physical network. Replacing the existing address emits
-    # one idempotent RTM_NEWADDR without dropping routes or removing NS_ADDR, so SmartGateAgent
-    # clears stale DNS/bad-proxy caches and re-fetches INTRA/EXTRA scene immediately instead of
-    # waiting up to five minutes for its periodic poll.
+    # and the iOALinux GUI's netlink watcher on the host when the host switches to a different
+    # physical network. Replacing the existing address on both ends of the veth pair emits one
+    # idempotent RTM_NEWADDR in each namespace without dropping routes or removing addresses:
+    #   - inside netns ioa, SmartGateAgent clears stale DNS/bad-proxy caches and re-fetches
+    #     INTRA/EXTRA immediately instead of waiting up to five minutes;
+    #   - on the host, iOALinux re-runs its network-location probe after network-reconfigure has
+    #     switched SmartDNS, recovering from the DHCP-vs-SmartDNS race where the GUI probes on the
+    #     wired address event before SmartDNS reloads and otherwise stays stuck on "outer net" until
+    #     its ~15-minute periodic poll.
+    # veth* is Unmanaged=yes in 10-ignore-virtual.network, so replacing HOST_ADDR does not touch
+    # /run/systemd/netif/links or re-trigger network-reconfigure.path.
     ns_exists || return 0
     in_ns "$IP" link show "$NS_IF" >/dev/null 2>&1 || return 0
     in_ns "$IP" addr replace "$NS_ADDR/$PREFIX" dev "$NS_IF"
-    log "notify: $NS ($NS_ADDR on $NS_IF)"
+    if "$IP" link show "$HOST_IF" >/dev/null 2>&1; then
+        "$IP" addr replace "$HOST_ADDR/$PREFIX" dev "$HOST_IF"
+    fi
+    log "notify: $NS ($NS_ADDR on $NS_IF, $HOST_ADDR on $HOST_IF)"
 }
 
 case ${1:-} in

@@ -311,8 +311,10 @@ if ! grep -Fq 'IOA_ENV_STATE="${IOA_ENV_STATE_OVERRIDE:-/run/network-reconfigure
     fail=1
 fi
 # Inside netns ioa, veth-ioa-ns has a fixed address so host link changes do not reach
-# SmartGateAgent's netlink watcher on their own. Cross-network switches must notify the namespace
-# after routes and SmartDNS are reconciled so SmartGateAgent refreshes INTRA/EXTRA immediately.
+# SmartGateAgent's netlink watcher on their own; meanwhile iOALinux GUI runs on the host and can
+# race DHCP before SmartDNS reloads, caching "outer net" for ~15 minutes. Cross-network switches
+# must notify both ends of the veth pair after routes and SmartDNS are reconciled, while veth*
+# stays Unmanaged=yes so the host-side RTM_NEWADDR never re-triggers network-reconfigure.path.
 if ! grep -Fq 'notify) notify ;;' network/ioa-netns ||
    ! grep -Fq 'notify_ioa_netns_if_uplink_changed' scripts/network-reconfigure ||
    ! awk '
@@ -323,6 +325,29 @@ if ! grep -Fq 'notify) notify ;;' network/ioa-netns ||
     echo 'FAIL cross-network uplink changes do not notify netns ioa after SmartDNS reconciliation' >&2
     fail=1
 fi
+if ! grep -Eq '^Name=.*\bveth\*' network/systemd-network/10-ignore-virtual.network ||
+   ! grep -Fxq 'Unmanaged=yes' network/systemd-network/10-ignore-virtual.network; then
+    echo 'FAIL veth* is not unmanaged in 10-ignore-virtual.network (host notify would loop networkd)' >&2
+    fail=1
+fi
+(
+    sandbox=$(mktemp -d)
+    trap 'rm -rf "$sandbox"' EXIT
+    cat >"$sandbox/ip" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$IP_LOG"
+case "$*" in
+    'netns list') printf 'ioa (id: 0)\n' ;;
+esac
+EOF
+    chmod 755 "$sandbox/ip"
+    IP_LOG="$sandbox/ip.log" IP_OVERRIDE="$sandbox/ip" bash network/ioa-netns notify >/dev/null
+    grep -Fxq 'netns exec ioa '"$sandbox/ip"' addr replace 198.18.170.2/30 dev veth-ioa-ns' "$sandbox/ip.log" &&
+        grep -Fxq 'addr replace 198.18.170.1/30 dev veth-ioa' "$sandbox/ip.log"
+) || {
+    echo 'FAIL ioa-netns notify does not emit idempotent RTM_NEWADDR on both veth-ioa-ns and host veth-ioa' >&2
+    fail=1
+}
 # An exit node is a default route, so a destination that is only meaningful on the current
 # link left for the far end of the tunnel. Nothing in an address says it is link-local: on
 # 2026-09-24 a hotel portal's own address was 1.1.1.5, which is Cloudflare anycast
