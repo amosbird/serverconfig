@@ -9,7 +9,7 @@ from libqtile.core.state import QtileState
 from libqtile.log_utils import logger
 from libqtile.utils import send_notification
 
-from . import bindings, browser, patches, scratchpads
+from . import bindings, browser, desktop, patches, scratchpads
 
 
 SCHEMA = 1
@@ -22,12 +22,13 @@ def get_state(manager):
             "schema": SCHEMA, "shell": None, "previous_focused": [], "hooks": [],
             "input_generation": 0, "input_timer": None, "pending_inputstr": None,
             "super_r_keycodes": [], "reload_snapshot": None, "reload_active": False,
-            "installed": False, "unmanaged_tooltips": {},
+            "installed": False, "unmanaged_tooltips": {}, "esc_close_key": None,
         }
         manager._amos_runtime = state
     if not isinstance(state, dict) or state.get("schema") != SCHEMA:
         raise RuntimeError("Unsupported Qtile runtime state; explicit restart migration required")
     state.setdefault("unmanaged_tooltips", {})
+    state.setdefault("esc_close_key", None)
     return state
 
 
@@ -45,6 +46,7 @@ def screen_work_area(screen):
 
 def capture_reload(manager):
     state = get_state(manager)
+    state["esc_close_key"] = None
     state["initializing"] = False
     state["native_snapshot"] = QtileState(manager, restart=False)
     state["reload_snapshot"] = scratchpads.snapshot(manager)
@@ -195,6 +197,10 @@ def install_hooks(manager):
         ("screens_reconfigured", on_screens_reconfigured),
         ("client_new", before_window_created), ("client_managed", after_window_created),
         ("client_killed", window_killed), ("client_focus", client_focused),
+        ("focus_change", sync_esc_close_hook),
+        ("float_change", sync_esc_close_hook),
+        ("setgroup", sync_esc_close_hook),
+        ("current_screen_change", sync_esc_close_hook),
     ):
         _subscribe(manager, event, callback)
 
@@ -266,6 +272,7 @@ def finish_reload(manager):
             scratchpads.arm_dropdown(dropdown)
     holder = scratchpads.shell_holder(manager)
     holder.recover(manager.windows_map.values())
+    sync_esc_close(manager)
 
 
 def startup_once():
@@ -312,12 +319,79 @@ def after_window_created(client):
         client.set_size_floating(int(screen.width * 0.7), int(screen.height * 0.8))
         client.set_position_floating(int(screen.x + screen.width * 0.15),
                                      int(screen.y + screen.height * 0.1))
+    elif desktop.SHARED_WMPF_CLASS in classes and getattr(client, "floating", False):
+        group = getattr(client, "group", None)
+        group_screen = getattr(group, "screen", None) if group is not None else None
+        screen = group_screen or getattr(manager, "current_screen", None)
+        geom = desktop.clamp_wmpf_popup_geometry(
+            getattr(client, "width", 0),
+            getattr(client, "height", 0),
+            screen,
+            getattr(client, "hints", None),
+        )
+        if geom is not None:
+            target_x, target_y, target_w, target_h = geom
+            if group_screen is not None:
+                client.set_position_floating(target_x, target_y)
+                client.set_size_floating(target_w, target_h)
+            else:
+                client.float_x = target_x - screen.x
+                client.float_y = target_y - screen.y
+                client._float_width = target_w
+                client._float_height = target_h
+                client.width = target_w
+                client.height = target_h
     elif "chatgpt" in classes:
         client.keep_above()
 
 
+def sync_esc_close(manager, window=None, *, excluding=None):
+    """Dynamically grab bare Escape while focused on WeCom/WeChat popups or WeChat main."""
+    if manager is None:
+        return
+    grab_key = getattr(manager, "grab_key", None)
+    ungrab_key = getattr(manager, "ungrab_key", None)
+    keys_map = getattr(manager, "keys_map", None)
+    if not callable(grab_key) or not callable(ungrab_key) or not isinstance(keys_map, dict):
+        return
+    if window is None:
+        window = getattr(manager, "current_window", None)
+    if excluding is not None and window is excluding:
+        window = None
+    state = get_state(manager)
+    grabbed = state.get("esc_close_key")
+    is_grabbed = grabbed is not None and any(key is grabbed for key in keys_map.values())
+    if grabbed is not None and not is_grabbed:
+        state["esc_close_key"] = None
+        grabbed = None
+
+    should_grab = (
+        not getattr(manager, "chord_stack", None)
+        and desktop.esc_action_for_window(window) is not None
+    )
+    if should_grab:
+        if is_grabbed:
+            return
+        if any(
+            getattr(key, "key", None) == "Escape" and not getattr(key, "modifiers", ())
+            for key in keys_map.values()
+        ):
+            return
+        key = bindings.build_esc_close_key()
+        grab_key(key)
+        state["esc_close_key"] = key
+    elif is_grabbed:
+        ungrab_key(grabbed)
+        state["esc_close_key"] = None
+
+
+def sync_esc_close_hook():
+    sync_esc_close(qtile)
+
+
 def window_killed(client):
     manager = client.qtile
+    sync_esc_close(manager, excluding=client)
     scratchpads.shell_holder(manager).on_client_killed(client)
     state = get_state(manager)
     state["previous_focused"] = [
@@ -339,3 +413,4 @@ def client_focused(window):
     if not history or history[-1] is not window:
         history.append(window)
         del history[:-2]
+    sync_esc_close(window.qtile, window=window)

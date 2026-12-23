@@ -911,6 +911,207 @@ class QtileConfigTest(unittest.TestCase):
                 self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
             self.assertEqual(desktop.WECHAT_GROUP, "3")
 
+    def test_esc_closes_focused_wecom_wechat_floating_popups_without_global_grab(self):
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            fixture.manager.rebuild()
+            desktop = fixture.module("desktop")
+            runtime = fixture.module("runtime")
+            mgr = fixture.manager
+
+            # Bare Escape must never be statically grabbed in config.keys.
+            self.assertFalse(any(
+                key.key == "Escape" and not key.modifiers for key in config.keys
+            ))
+
+            # Wire minimal grab_key/ungrab_key/keys_map onto FakeQtile.
+            mgr.keys_map = {}
+            grab_log = []
+
+            def fake_grab_key(key):
+                grab_log.append(("grab", key.key, tuple(key.modifiers)))
+                mgr.keys_map[(key.key, tuple(key.modifiers))] = key
+
+            def fake_ungrab_key(key):
+                grab_log.append(("ungrab", key.key, tuple(key.modifiers)))
+                mgr.keys_map.pop((key.key, tuple(key.modifiers)))
+
+            mgr.grab_key = fake_grab_key
+            mgr.ungrab_key = fake_ungrab_key
+            mgr.chord_stack = []
+
+            def make_win(wid, name, classes, *, floating=False, hints=None, wm_type="normal",
+                         fixed=False, transient=None, net_wm_state=()):
+                win = FakeWindow(mgr, wid=wid, group="2", name=name)
+                win.floating = floating
+                win.get_wm_class = lambda: classes
+                win.hints = dict(hints or {"input": 1})
+                win.get_wm_type = lambda: wm_type
+                win.has_fixed_size = lambda: fixed
+                win.is_transient_for = lambda: transient
+                win.window.get_net_wm_state = lambda: list(net_wm_state)
+                win.kill = mock.Mock()
+                return win
+
+            main_wecom = make_win(401, "企业微信", ("WeCom", "wecom"), floating=False)
+            main_wecom_floated = make_win(402, "企业微信", ("WeCom", "wecom"), floating=True)
+            meeting_floated = make_win(
+                403, "会议", ("libwemeet.so", "libwemeet.so"), floating=True, fixed=True,
+            )
+            copyq_floated = make_win(404, "copyq", ("copyq", "copyq"), floating=True, fixed=True)
+            announcement = make_win(
+                405, "群公告", ("WeCom", "wecom"), floating=True,
+                # Qtile's floats_kept_above=True adds _NET_WM_STATE_ABOVE once floated;
+                # Escape close must still recognize bounded dialogs after that.
+                net_wm_state=["_NET_WM_STATE_ABOVE"],
+                hints={
+                    "input": 1, "flags": {"PMinSize", "PMaxSize"},
+                    "min_width": 804, "min_height": 1204,
+                    "max_width": 1120, "max_height": 1760,
+                },
+            )
+            miniprogram = make_win(
+                406, "小程序", ("com.tencent.wechatappex", "WeChatAppEx"), floating=True,
+            )
+            transient_dlg = make_win(
+                407, "转发", ("wechat", "wechat"), floating=True, transient=401,
+            )
+
+            # Negative cases never grab Escape.
+            mgr.current_screen.set_group(mgr.groups_map["2"])
+            for win in (main_wecom, main_wecom_floated, meeting_floated, copyq_floated):
+                self.assertFalse(desktop.is_esc_closable_popup(win), win.name)
+                win.focus()
+                runtime.client_focused(win)
+                self.assertEqual(mgr.keys_map, {})
+
+            # Focusing a bounded WeCom popup grabs Escape; firing it calls kill() cleanly.
+            announcement.focus()
+            runtime.client_focused(announcement)
+            self.assertEqual(grab_log, [("grab", "Escape", ())])
+            esc_key = mgr.keys_map[("Escape", ())]
+            esc_key.commands[0].args[0](mgr)
+            announcement.kill.assert_called_once_with()
+
+            # Killing the focused popup ungrabs Escape immediately even while current_window
+            # still points to it (matching Qtile.unmanage hook order).
+            runtime.window_killed(announcement)
+            self.assertEqual(mgr.keys_map, {})
+            self.assertEqual(grab_log[-1], ("ungrab", "Escape", ()))
+
+            # Floating WeChatAppEx & transient WeChat dialogs also grab Escape, and tiling
+            # (float_change) or switching to an empty group (setgroup) ungrabs immediately.
+            miniprogram.focus()
+            runtime.client_focused(miniprogram)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+            miniprogram.floating = False
+            runtime.sync_esc_close(mgr)
+            self.assertEqual(mgr.keys_map, {})
+
+            transient_dlg.focus()
+            runtime.client_focused(transient_dlg)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+            mgr.current_screen.set_group(mgr.groups_map["h"])
+            runtime.sync_esc_close(mgr)
+            self.assertEqual(mgr.keys_map, {})
+
+            # Reload clears stale grab state and finish_reload re-grabs if popup stays focused.
+            mgr.current_screen.set_group(mgr.groups_map["2"])
+            announcement.focus()
+            runtime.client_focused(announcement)
+            runtime.capture_reload(mgr)
+            mgr.keys_map.clear()
+            runtime.finish_reload(mgr)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+
+            # WeChat main window grabs Escape and swallows it (never closes/hides main window),
+            # while WeChat non-main sub-windows (e.g. tiled image preview) do not grab Escape.
+            wechat_main = make_win(408, "微信", ("wechat", "wechat"), floating=False)
+            wechat_preview = make_win(409, "图片和视频", ("wechat", "wechat"), floating=False)
+            wechat_toast = make_win(
+                410, "微信", ("wechat", "wechat"), floating=True,
+                hints={"input": 0},
+                net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
+            )
+            self.assertEqual(desktop.esc_action_for_window(wechat_main), "swallow")
+            self.assertIsNone(desktop.esc_action_for_window(wechat_preview))
+            self.assertIsNone(desktop.esc_action_for_window(wechat_toast))
+
+            wechat_main.focus()
+            runtime.client_focused(wechat_main)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+            esc_key = mgr.keys_map[("Escape", ())]
+            self.assertTrue(esc_key.swallow)
+            esc_key.commands[0].args[0](mgr)
+            wechat_main.kill.assert_not_called()
+
+            # Switching from WeChat main to WeChat preview or WeCom main releases Escape.
+            wechat_preview.focus()
+            runtime.client_focused(wechat_preview)
+            self.assertEqual(mgr.keys_map, {})
+            wechat_main.focus()
+            runtime.client_focused(wechat_main)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+            main_wecom.focus()
+            runtime.client_focused(main_wecom)
+            self.assertEqual(mgr.keys_map, {})
+
+    def test_oversized_wmpf_popup_is_clamped_and_centered_while_portrait_applet_kept(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            fixture.manager.rebuild()
+            desktop = fixture.module("desktop")
+            runtime = fixture.module("runtime")
+            mgr = fixture.manager
+            screen = SimpleNamespace(x=0, y=0, width=3840, height=2160)
+
+            # 1. Oversized flue_browser popup (3840x2160, min 880x1120) shrinks to 70%x85% centered.
+            self.assertEqual(
+                desktop.clamp_wmpf_popup_geometry(
+                    3840, 2160, screen, {"min_width": 880, "min_height": 1120},
+                ),
+                (576, 162, 2688, 1836),
+            )
+            # 2. Natural portrait mini-program (1436x1638) is untouched.
+            self.assertIsNone(
+                desktop.clamp_wmpf_popup_geometry(
+                    1436, 1638, screen, {"min_width": 1436, "min_height": 1638},
+                )
+            )
+
+            # 3. On-screen after_window_created uses public floating geometry API.
+            mgr.screens[0].width = 3840
+            mgr.screens[0].height = 2160
+            mgr.current_screen.set_group(mgr.groups_map["3"])
+            flue = FakeWindow(mgr, wid=501, group="3", name="微信")
+            flue.floating = True
+            flue.width = 3840
+            flue.height = 2160
+            flue.hints = {"min_width": 880, "min_height": 1120}
+            flue.get_wm_class = lambda: ("com.tencent.wechatappex", "WeChatAppEx")
+            flue.set_position_floating = mock.Mock()
+            flue.set_size_floating = mock.Mock()
+            runtime.after_window_created(flue)
+            flue.set_position_floating.assert_called_once_with(576, 162)
+            flue.set_size_floating.assert_called_once_with(2688, 1836)
+
+            # 4. Off-screen background group updates float geometry without calling tweak_float.
+            mgr.current_screen.set_group(mgr.groups_map["h"])
+            bg_flue = FakeWindow(mgr, wid=502, group="3", name="微信")
+            bg_flue.floating = True
+            bg_flue.width = 3840
+            bg_flue.height = 2160
+            bg_flue.hints = {"min_width": 880, "min_height": 1120}
+            bg_flue.get_wm_class = lambda: ("com.tencent.wechatappex", "WeChatAppEx")
+            bg_flue.set_position_floating = mock.Mock()
+            bg_flue.set_size_floating = mock.Mock()
+            runtime.after_window_created(bg_flue)
+            bg_flue.set_position_floating.assert_not_called()
+            bg_flue.set_size_floating.assert_not_called()
+            self.assertEqual((bg_flue.float_x, bg_flue.float_y), (576, 162))
+            self.assertEqual((bg_flue.width, bg_flue.height), (2688, 1836))
+            self.assertEqual(bg_flue.group.name, "3")
+
 
 if __name__ == "__main__":
     unittest.main()

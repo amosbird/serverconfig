@@ -813,6 +813,10 @@ class ReloadLifecycleTest(unittest.TestCase):
             "client_managed": [runtime.after_window_created],
             "client_killed": [runtime.window_killed],
             "client_focus": [runtime.client_focused],
+            "focus_change": [runtime.sync_esc_close_hook],
+            "float_change": [runtime.sync_esc_close_hook],
+            "setgroup": [runtime.sync_esc_close_hook],
+            "current_screen_change": [runtime.sync_esc_close_hook],
         })
 
     def test_rebuild_failure_is_observable_and_next_reload_recovers_original_bindings(self):

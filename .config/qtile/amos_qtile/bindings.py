@@ -144,6 +144,25 @@ def focus_or_spawn_wechat():
     )
 
 
+def close_focused_popup():
+    @lazy.function
+    def handle(manager):
+        window = getattr(manager, "current_window", None)
+        action = desktop.esc_action_for_window(window)
+        if action == "close":
+            window.kill()
+        elif action == "swallow":
+            return
+        else:
+            runtime.sync_esc_close(manager, window=window)
+
+    return handle()
+
+
+def build_esc_close_key():
+    return Key([], "Escape", close_focused_popup())
+
+
 def build_keys():
     keys = [
         Key([super_r], "e", lazy.spawn("rofi -show emoji -modi emoji")),

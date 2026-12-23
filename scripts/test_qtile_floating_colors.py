@@ -96,27 +96,38 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.assertFalse(self.layout.match(main_wecom))
         self.assertFalse(self.layout.match(main_wechat))
 
-        # Notification toast (input=0 and/or _NET_WM_STATE_ABOVE/STAYS_ON_TOP) floats
+        # Notification toast (input=0 and/or _NET_WM_STATE_STAYS_ON_TOP) floats
         # and keeps its client-specified position via no_reposition_rules.
+        # _NET_WM_STATE_ABOVE alone (which Qtile writes on every float when
+        # floats_kept_above=True) must NOT classify normal popups as overlays.
         toast = make_app_win(
             ("WeCom", "wecom"),
             input_hint=0,
             net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
         )
-        above_only = make_app_win(
+        stays_on_top = make_app_win(
             ("wechat", "wechat"),
+            input_hint=1,
+            net_wm_state=["_NET_WM_STATE_STAYS_ON_TOP"],
+        )
+        qtile_floated_above = make_app_win(
+            ("WeCom", "wecom"),
             input_hint=1,
             net_wm_state=["_NET_WM_STATE_ABOVE"],
         )
         other_app = make_app_win(
             ("kitty", "kitty"),
             input_hint=0,
-            net_wm_state=["_NET_WM_STATE_ABOVE"],
+            net_wm_state=["_NET_WM_STATE_STAYS_ON_TOP"],
         )
-        for overlay in (toast, above_only):
+        for overlay in (toast, stays_on_top):
             self.assertTrue(self.layout.match(overlay))
             self.assertTrue(any(m.compare(overlay) for m in self.layout.no_reposition_rules))
             self.assertEqual(self.layout.border_width.get_border_for_window(overlay), 0)
+        self.assertFalse(self.layout.match(qtile_floated_above))
+        self.assertFalse(
+            any(m.compare(qtile_floated_above) for m in self.layout.no_reposition_rules)
+        )
         self.assertFalse(self.layout.match(other_app))
 
         # no_reposition_rules calls paint_borders() directly; verify ConditionalBorderWidth unwraps.
@@ -135,6 +146,36 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.assertTrue(self.layout.match(miniprogram))
         self.assertFalse(any(m.compare(miniprogram) for m in self.layout.no_reposition_rules))
         self.assertEqual(self.layout.border_width.get_border_for_window(miniprogram), 0)
+
+        # Resizable WeCom/WeChat sub-dialogs with PMaxSize smaller than screen (e.g. 群公告:
+        # min 804x1204, max 1120x1760 on a 1920x1080 fixture screen) float borderless, while
+        # full-screen PMaxSize (WeChat main window) and unrelated apps stay tiled.
+        announcement = make_app_win(("WeCom", "wecom"), input_hint=1, net_wm_state=[])
+        announcement.name = "群公告"
+        announcement.hints.update({
+            "flags": {"PMinSize", "PMaxSize"},
+            "min_width": 804, "min_height": 1204,
+            "max_width": 1120, "max_height": 1760,
+        })
+        self.assertTrue(self.layout.match(announcement))
+        self.assertFalse(any(m.compare(announcement) for m in self.layout.no_reposition_rules))
+        self.assertEqual(self.layout.border_width.get_border_for_window(announcement), 0)
+
+        main_wechat_max = make_app_win(("wechat", "wechat"), input_hint=1, net_wm_state=[])
+        main_wechat_max.hints.update({
+            "flags": {"PMinSize", "PMaxSize"},
+            "min_width": 984, "min_height": 980,
+            "max_width": 1920, "max_height": 1080,
+        })
+        self.assertFalse(self.layout.match(main_wechat_max))
+
+        other_bounded = make_app_win(("kitty", "kitty"), input_hint=1, net_wm_state=[])
+        other_bounded.hints.update({
+            "flags": {"PMinSize", "PMaxSize"},
+            "min_width": 400, "min_height": 400,
+            "max_width": 800, "max_height": 800,
+        })
+        self.assertFalse(self.layout.match(other_bounded))
 
     def test_undesigned_floating_windows_keep_original_yellow(self):
         for window in (self.window(), self.window("dtpick", ("kitty",))):
