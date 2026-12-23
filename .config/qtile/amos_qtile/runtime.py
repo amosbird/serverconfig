@@ -319,11 +319,11 @@ def after_window_created(client):
         client.set_size_floating(int(screen.width * 0.7), int(screen.height * 0.8))
         client.set_position_floating(int(screen.x + screen.width * 0.15),
                                      int(screen.y + screen.height * 0.1))
-    elif desktop.SHARED_WMPF_CLASS in classes and getattr(client, "floating", False):
+    elif desktop.is_esc_closable_popup(client):
         group = getattr(client, "group", None)
         group_screen = getattr(group, "screen", None) if group is not None else None
         screen = group_screen or getattr(manager, "current_screen", None)
-        geom = desktop.clamp_wmpf_popup_geometry(
+        geom = desktop.clamp_app_popup_geometry(
             getattr(client, "width", 0),
             getattr(client, "height", 0),
             screen,

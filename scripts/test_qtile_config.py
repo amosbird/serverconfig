@@ -954,7 +954,8 @@ class QtileConfigTest(unittest.TestCase):
                 return win
 
             main_wecom = make_win(401, "企业微信", ("WeCom", "wecom"), floating=False)
-            main_wecom_floated = make_win(402, "企业微信", ("WeCom", "wecom"), floating=True)
+            second_wecom_popup = make_win(402, "企业微信", ("WeCom", "wecom"), floating=True)
+            blank_wecom_popup = make_win(411, " ", ("WeCom", "wecom"), floating=True)
             meeting_floated = make_win(
                 403, "会议", ("libwemeet.so", "libwemeet.so"), floating=True, fixed=True,
             )
@@ -977,13 +978,28 @@ class QtileConfigTest(unittest.TestCase):
                 407, "转发", ("wechat", "wechat"), floating=True, transient=401,
             )
 
-            # Negative cases never grab Escape.
+            # Negative cases never grab Escape (including sole main_wecom if floated via Super+f).
             mgr.current_screen.set_group(mgr.groups_map["2"])
-            for win in (main_wecom, main_wecom_floated, meeting_floated, copyq_floated):
+            for win in (main_wecom, meeting_floated, copyq_floated):
                 self.assertFalse(desktop.is_esc_closable_popup(win), win.name)
                 win.focus()
                 runtime.client_focused(win)
                 self.assertEqual(mgr.keys_map, {})
+            main_wecom.floating = True
+            self.assertFalse(desktop.is_esc_closable_popup(main_wecom))
+            main_wecom.floating = False
+
+            # Unbounded WeCom sub-windows (secondary "企业微信" and blank " ") are Esc-closable.
+            for subwin in (second_wecom_popup, blank_wecom_popup):
+                self.assertTrue(desktop.is_esc_closable_popup(subwin), subwin.name)
+                subwin.focus()
+                runtime.client_focused(subwin)
+                self.assertIn(("Escape", ()), mgr.keys_map)
+                mgr.keys_map[("Escape", ())].commands[0].args[0](mgr)
+                subwin.kill.assert_called_once_with()
+                runtime.window_killed(subwin)
+                self.assertEqual(mgr.keys_map, {})
+            grab_log.clear()
 
             # Focusing a bounded WeCom popup grabs Escape; firing it calls kill() cleanly.
             announcement.focus()
@@ -1067,17 +1083,32 @@ class QtileConfigTest(unittest.TestCase):
 
             # 1. Oversized flue_browser popup (3840x2160, min 880x1120) shrinks to 70%x85% centered.
             self.assertEqual(
-                desktop.clamp_wmpf_popup_geometry(
+                desktop.clamp_app_popup_geometry(
                     3840, 2160, screen, {"min_width": 880, "min_height": 1120},
                 ),
                 (576, 162, 2688, 1836),
             )
             # 2. Natural portrait mini-program (1436x1638) is untouched.
             self.assertIsNone(
-                desktop.clamp_wmpf_popup_geometry(
+                desktop.clamp_app_popup_geometry(
                     1436, 1638, screen, {"min_width": 1436, "min_height": 1638},
                 )
             )
+            # 3. Oversized WeCom blank-titled popup (persisted 3840x2160) also gets clamped.
+            mgr.screens[0].width = 3840
+            mgr.screens[0].height = 2160
+            mgr.current_screen.set_group(mgr.groups_map["2"])
+            wecom_oversized = FakeWindow(mgr, wid=500, group="2", name=" ")
+            wecom_oversized.floating = True
+            wecom_oversized.width = 3840
+            wecom_oversized.height = 2160
+            wecom_oversized.hints = {"min_width": 600, "min_height": 340}
+            wecom_oversized.get_wm_class = lambda: ("WeCom", "wecom")
+            wecom_oversized.set_position_floating = mock.Mock()
+            wecom_oversized.set_size_floating = mock.Mock()
+            runtime.after_window_created(wecom_oversized)
+            wecom_oversized.set_position_floating.assert_called_once_with(576, 162)
+            wecom_oversized.set_size_floating.assert_called_once_with(2688, 1836)
 
             # 3. On-screen after_window_created uses public floating geometry API.
             mgr.screens[0].width = 3840
@@ -1111,6 +1142,84 @@ class QtileConfigTest(unittest.TestCase):
             self.assertEqual((bg_flue.float_x, bg_flue.float_y), (576, 162))
             self.assertEqual((bg_flue.width, bg_flue.height), (2688, 1836))
             self.assertEqual(bg_flue.group.name, "3")
+
+    def test_app_overlays_cannot_steal_or_hold_focus(self):
+        with OfflineQtile() as fixture:
+            from libqtile.backend.x11.window import Window as X11Window, _Window
+            from libqtile.group import _Group
+
+            fixture.load()
+            fixture.manager.rebuild()
+            patches = fixture.module("patches")
+            bindings = fixture.module("bindings")
+            mgr = fixture.manager
+
+            main = FakeWindow(mgr, wid=601, group="2", name="企业微信")
+            main.get_wm_class = lambda: ("WeCom", "wecom")
+            main.hints = {"input": 1}
+            main.window.get_net_wm_state = lambda: []
+            main.window.get_wm_type = lambda: "normal"
+            main._can_steal_focus = True
+
+            toast = FakeWindow(mgr, wid=602, group="2", name="企业微信")
+            toast.floating = True
+            toast.get_wm_class = lambda: ("WeCom", "wecom")
+            toast.hints = {"input": 0}
+            toast.window.get_net_wm_state = lambda: ["_NET_WM_STATE_STAYS_ON_TOP"]
+            toast.window.get_wm_type = lambda: "utility"
+            toast._can_steal_focus = True
+
+            # 1. new_can_steal_focus rejects overlays but preserves normal windows & setter.
+            _Window._amos_can_steal_focus = _Window.can_steal_focus
+            x11_main = X11Window.__new__(X11Window)
+            x11_main._can_steal_focus = True
+            x11_main.hints = {"input": 1}
+            x11_main.get_wm_class = lambda: ("WeCom", "wecom")
+            x11_main.window = SimpleNamespace(
+                get_net_wm_state=lambda: [],
+                get_wm_type=lambda: "normal",
+            )
+            x11_toast = X11Window.__new__(X11Window)
+            x11_toast._can_steal_focus = True
+            x11_toast.hints = {"input": 0}
+            x11_toast.get_wm_class = lambda: ("WeCom", "wecom")
+            x11_toast.window = SimpleNamespace(
+                get_net_wm_state=lambda: ["_NET_WM_STATE_STAYS_ON_TOP"],
+                get_wm_type=lambda: "utility",
+            )
+            self.assertFalse(patches.new_can_steal_focus_get(x11_toast))
+            self.assertTrue(patches.new_can_steal_focus_get(x11_main))
+            patches.new_can_steal_focus_set(x11_main, False)
+            self.assertFalse(patches.new_can_steal_focus_get(x11_main))
+            patches.new_can_steal_focus_set(x11_main, True)
+            self.assertTrue(patches.new_can_steal_focus_get(x11_main))
+
+            # 2. new_focus never sends focus/WM_TAKE_FOCUS to an overlay.
+            toast._amos_focus = mock.Mock()
+            patches.new_focus(toast)
+            toast._amos_focus.assert_not_called()
+
+            # 3. group_focus keeps current non-overlay window when overlay requests focus,
+            #    and falls back to primary window if current_window was removed.
+            group_2 = mgr.groups_map["2"]
+            group_2.current_window = main
+            called = []
+            _Group._amos_focus = lambda self, win=None, *a, **kw: called.append(win)
+            group_2.qtile = mgr
+            patches.group_focus(group_2, toast)
+            self.assertEqual(called, [])
+
+            group_2.current_window = toast
+            patches.group_focus(group_2, toast)
+            self.assertEqual(called, [main])
+
+            # 4. Ctrl+Alt+2 repairs stale overlay current_window BEFORE group.toscreen().
+            group_2.current_window = toast
+            seen_before_toscreen = []
+            group_2.toscreen = lambda: seen_before_toscreen.append(group_2.current_window)
+            activate = bindings.focus_or_spawn_wecom().args[0]
+            activate(mgr)
+            self.assertEqual(seen_before_toscreen, [main])
 
 
 if __name__ == "__main__":

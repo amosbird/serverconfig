@@ -90,7 +90,7 @@ _APP_OVERLAY_STATES = frozenset({"_NET_WM_STATE_STAYS_ON_TOP"})
 
 def is_app_overlay(window):
     """Identify WeCom/WeChat non-focusable or stays-on-top notification/toast popups."""
-    if not BORDERLESS_APP_MATCH.compare(window):
+    if not any(cls in BORDERLESS_APP_CLASSES for cls in _window_classes(window)):
         return False
     hints = getattr(window, "hints", None)
     if isinstance(hints, dict) and hints.get("input") is not None and not hints.get("input"):
@@ -112,7 +112,7 @@ APP_OVERLAY_MATCH = Match(func=is_app_overlay)
 
 def is_bounded_app_dialog(window):
     """Identify WeCom/WeChat resizable sub-dialogs whose PMaxSize cannot fill the screen."""
-    if not BORDERLESS_APP_MATCH.compare(window):
+    if not any(cls in BORDERLESS_APP_CLASSES for cls in _window_classes(window)):
         return False
     hints = getattr(window, "hints", None)
     if not isinstance(hints, dict):
@@ -135,74 +135,108 @@ def is_bounded_app_dialog(window):
 
 
 BOUNDED_APP_DIALOG_MATCH = Match(func=is_bounded_app_dialog)
-_ESC_CLOSE_EXCLUDED_CLASSES = frozenset({"libwemeet.so"})
-_ESC_CLOSE_POPUP_WM_TYPES = frozenset({"dialog", "utility"})
+WECOM_PRIMARY_CLASSES = frozenset({"wecom", "WeCom"})
+WECHAT_PRIMARY_CLASSES = frozenset({"wechat", "WeChat"})
+WECOM_MAIN_TITLES = frozenset({"企业微信", "WeCom"})
 WECHAT_MAIN_TITLES = frozenset({"微信", "WeChat"})
+_NON_PRIMARY_WM_TYPES = frozenset({
+    "dialog",
+    "utility",
+    "splash",
+    "toolbar",
+    *BORDERLESS_POPUP_WM_TYPES,
+})
 
 
-def is_esc_closable_popup(window):
-    """Identify focusable WeCom/WeChat floating popups/dialogs that Escape should close."""
-    if window is None or not getattr(window, "floating", False):
+def _primary_app_family(window):
+    """Return (primary_classes, main_titles) for WeCom/WeChat core windows, else None."""
+    classes = _window_classes(window)
+    if any(cls in WECOM_PRIMARY_CLASSES for cls in classes):
+        return (WECOM_PRIMARY_CLASSES, WECOM_MAIN_TITLES)
+    if any(cls in WECHAT_PRIMARY_CLASSES for cls in classes):
+        return (WECHAT_PRIMARY_CLASSES, WECHAT_MAIN_TITLES)
+    return None
+
+
+def _is_primary_candidate(window, main_titles):
+    if getattr(window, "name", None) not in main_titles:
         return False
-    if not BORDERLESS_APP_MATCH.compare(window):
+    if is_app_overlay(window) or is_bounded_app_dialog(window):
         return False
-    get_wm_class = getattr(window, "get_wm_class", None)
-    if callable(get_wm_class):
-        try:
-            classes = get_wm_class() or ()
-        except Exception:
-            classes = ()
-        if any(cls in _ESC_CLOSE_EXCLUDED_CLASSES for cls in classes):
-            return False
-        if SHARED_WMPF_CLASS in classes:
-            return True
-    if is_app_overlay(window):
-        return False
-    if is_bounded_app_dialog(window):
-        return True
     get_wm_type = getattr(window, "get_wm_type", None)
     if callable(get_wm_type):
         try:
-            wm_type = get_wm_type()
+            if get_wm_type() in _NON_PRIMARY_WM_TYPES:
+                return False
         except Exception:
-            wm_type = None
-        if wm_type in _ESC_CLOSE_POPUP_WM_TYPES:
-            return True
+            pass
     has_fixed_size = getattr(window, "has_fixed_size", None)
     if callable(has_fixed_size):
         try:
             if has_fixed_size():
-                return True
+                return False
         except Exception:
             pass
     is_transient_for = getattr(window, "is_transient_for", None)
     if callable(is_transient_for):
         try:
             if is_transient_for() is not None:
-                return True
+                return False
         except Exception:
             pass
-    return False
+    return True
+
+
+def is_app_primary_window(window):
+    """Return True only for the single tiled primary main window of WeCom or WeChat."""
+    if window is None:
+        return False
+    family = _primary_app_family(window)
+    if family is None:
+        return False
+    primary_classes, main_titles = family
+    if not _is_primary_candidate(window, main_titles):
+        return False
+    manager = getattr(window, "qtile", None)
+    windows_map = getattr(manager, "windows_map", None)
+    if isinstance(windows_map, dict):
+        for other in windows_map.values():
+            if other is window or getattr(other, "floating", False):
+                continue
+            other_classes = _window_classes(other)
+            if not any(cls in primary_classes for cls in other_classes):
+                continue
+            if _is_primary_candidate(other, main_titles):
+                return False
+    return True
+
+
+def is_app_subwindow(window):
+    """Float every non-primary WeCom/WeChat sub-window and WeChatAppEx, keeping main tiled."""
+    if window is None or is_app_overlay(window):
+        return False
+    if SHARED_WMPF_CLASS in _window_classes(window):
+        return True
+    if _primary_app_family(window) is None:
+        return False
+    return not is_app_primary_window(window)
+
+
+APP_SUBWINDOW_MATCH = Match(func=is_app_subwindow)
+
+
+def is_esc_closable_popup(window):
+    """Identify focusable WeCom/WeChat floating sub-windows/popups that Escape should close."""
+    if window is None or not getattr(window, "floating", False):
+        return False
+    return is_app_subwindow(window)
 
 
 def is_wechat_main_window(window):
     """Identify the WeChat main window where bare Escape should be swallowed."""
-    if window is None:
+    if not is_app_primary_window(window):
         return False
-    get_wm_class = getattr(window, "get_wm_class", None)
-    if not callable(get_wm_class):
-        return False
-    try:
-        classes = get_wm_class() or ()
-    except Exception:
-        return False
-    if not any(cls in WECHAT_CLASSES for cls in classes):
-        return False
-    if getattr(window, "name", None) not in WECHAT_MAIN_TITLES:
-        return False
-    if is_app_overlay(window) or is_esc_closable_popup(window):
-        return False
-    return True
+    return any(cls in WECHAT_PRIMARY_CLASSES for cls in _window_classes(window))
 
 
 def esc_action_for_window(window):
@@ -214,8 +248,8 @@ def esc_action_for_window(window):
     return None
 
 
-def clamp_wmpf_popup_geometry(width, height, screen, hints=None):
-    """Return centered (x, y, w, h) if a WeChatAppEx popup opened near full-screen, else None."""
+def clamp_app_popup_geometry(width, height, screen, hints=None):
+    """Return centered (x, y, w, h) if an app popup opened near full-screen, else None."""
     if screen is None or width <= 0 or height <= 0:
         return None
     sw = getattr(screen, "width", 0)
@@ -307,7 +341,7 @@ def build_desktop(snapshot):
             BORDERLESS_POPUP_MATCH,
             APP_OVERLAY_MATCH,
             BOUNDED_APP_DIALOG_MATCH,
-            Match(wm_class=SHARED_WMPF_CLASS),
+            APP_SUBWINDOW_MATCH,
             Match(wm_class="Google-chrome", role="pop-up"),
             Match(wm_class="copyq"),
             Match(wm_class="TelegramDesktop"),

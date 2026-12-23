@@ -84,15 +84,15 @@ class FloatingBorderColorsTest(unittest.TestCase):
     def test_wecom_and_wechat_notification_overlays_float_without_repositioning_or_border(self):
         patches = self.fixture.module("patches")
 
-        def make_app_win(classes, *, input_hint=1, net_wm_state=()):
-            win = self.window("企业微信", classes)
+        def make_app_win(classes, *, title="企业微信", input_hint=1, net_wm_state=()):
+            win = self.window(title, classes)
             win.hints = {"input": input_hint}
             win.window.get_net_wm_state = lambda: list(net_wm_state)
             return win
 
-        # Main WeCom/WeChat windows (input=1, no ABOVE state) stay tiled.
-        main_wecom = make_app_win(("WeCom", "wecom"), input_hint=1, net_wm_state=[])
-        main_wechat = make_app_win(("wechat", "wechat"), input_hint=1, net_wm_state=[])
+        # Main WeCom/WeChat windows (input=1, no STAYS_ON_TOP) stay tiled.
+        main_wecom = make_app_win(("WeCom", "wecom"), title="企业微信")
+        main_wechat = make_app_win(("wechat", "wechat"), title="微信")
         self.assertFalse(self.layout.match(main_wecom))
         self.assertFalse(self.layout.match(main_wechat))
 
@@ -161,13 +161,33 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.assertFalse(any(m.compare(announcement) for m in self.layout.no_reposition_rules))
         self.assertEqual(self.layout.border_width.get_border_for_window(announcement), 0)
 
-        main_wechat_max = make_app_win(("wechat", "wechat"), input_hint=1, net_wm_state=[])
+        main_wechat_max = make_app_win(("wechat", "wechat"), title="微信")
         main_wechat_max.hints.update({
             "flags": {"PMinSize", "PMaxSize"},
             "min_width": 984, "min_height": 980,
             "max_width": 1920, "max_height": 1080,
         })
         self.assertFalse(self.layout.match(main_wechat_max))
+
+        # Unbounded WeCom sub-windows (no PMaxSize, no WM_TRANSIENT_FOR):
+        # 1) blank-titled popup (" "), and
+        # 2) secondary "企业微信" window when the primary main window is already tiled.
+        blank_popup = make_app_win(("WeCom", "wecom"), title=" ")
+        self.assertTrue(self.layout.match(blank_popup))
+        self.assertFalse(any(m.compare(blank_popup) for m in self.layout.no_reposition_rules))
+        self.assertEqual(self.layout.border_width.get_border_for_window(blank_popup), 0)
+
+        self.fixture.manager.windows_map[1001] = main_wecom
+        main_wecom.floating = False
+        second_wecom = make_app_win(("WeCom", "wecom"), title="企业微信")
+        self.assertFalse(self.layout.match(main_wecom))
+        self.assertTrue(self.layout.match(second_wecom))
+        self.assertFalse(any(m.compare(second_wecom) for m in self.layout.no_reposition_rules))
+        self.assertEqual(self.layout.border_width.get_border_for_window(second_wecom), 0)
+
+        # Embedded meeting room (libwemeet.so) stays tiled unless bounded/dialog.
+        meeting_room = make_app_win(("libwemeet.so", "libwemeet.so"), title="会议")
+        self.assertFalse(self.layout.match(meeting_room))
 
         other_bounded = make_app_win(("kitty", "kitty"), input_hint=1, net_wm_state=[])
         other_bounded.hints.update({

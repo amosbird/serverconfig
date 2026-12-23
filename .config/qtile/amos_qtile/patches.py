@@ -145,7 +145,22 @@ def clear_focused_state(win):
         pass
 
 
+def new_can_steal_focus_get(self):
+    if runtime.desktop.is_app_overlay(self):
+        return False
+    return _Window._amos_can_steal_focus.fget(self)
+
+
+def new_can_steal_focus_set(self, value):
+    return _Window._amos_can_steal_focus.fset(self, value)
+
+
+new_can_steal_focus = property(new_can_steal_focus_get, new_can_steal_focus_set)
+
+
 def new_focus(self, warp=True):
+    if runtime.desktop.is_app_overlay(self):
+        return
     manager = getattr(self, "qtile", None)
     root = getattr(getattr(manager, "core", None), "_root", None)
     old_wid = None
@@ -634,6 +649,20 @@ def group_focus(self, *args, **kwargs):
     state = runtime.get_state(self.qtile)
     if "window_snapshot" in state and getattr(self.qtile, "_state", None):
         return
+    win = args[0] if args else kwargs.get("win")
+    if win is not None and runtime.desktop.is_app_overlay(win):
+        current = getattr(self, "current_window", None)
+        if current in self.windows and not runtime.desktop.is_app_overlay(current):
+            return
+        candidates = [w for w in self.windows if not runtime.desktop.is_app_overlay(w)]
+        fallback = next(
+            (w for w in candidates if runtime.desktop.is_app_primary_window(w)),
+            candidates[0] if candidates else None,
+        )
+        if args:
+            args = (fallback, *args[1:])
+        else:
+            kwargs["win"] = fallback
     return _Group._amos_focus(self, *args, **kwargs)
 
 
@@ -770,6 +799,9 @@ def install(manager):
         if not hasattr(_Window, "_amos_focus"):
             _Window._amos_focus = _Window.focus
         _Window.focus = new_focus
+        if not hasattr(_Window, "_amos_can_steal_focus"):
+            _Window._amos_can_steal_focus = _Window.can_steal_focus
+        _Window.can_steal_focus = new_can_steal_focus
         if not hasattr(Qtile, "_process_screens_unpatched"):
             Qtile._process_screens_unpatched = Qtile._process_screens
         Qtile._process_screens = process_screens

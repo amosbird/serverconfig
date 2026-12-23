@@ -90,12 +90,20 @@ def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, pr
     @lazy.function
     def activate(manager):
         group = manager.groups_map.get(group_name)
-        if group is not None:
-            group.toscreen()
         app_windows = [
             window for window in manager.windows_map.values()
             if _matches_app_window(window, classes, exe_prefix)
         ]
+        if group is not None:
+            current = getattr(group, "current_window", None)
+            if current is not None and desktop.is_app_overlay(current):
+                in_group = [window for window in app_windows if window.group is group]
+                if in_group:
+                    group.current_window = next(
+                        (window for window in in_group if desktop.is_app_primary_window(window)),
+                        in_group[0],
+                    )
+            group.toscreen()
         if app_windows:
             in_group = [window for window in app_windows if window.group is group]
             if not in_group and group is not None:
@@ -104,12 +112,17 @@ def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, pr
                 in_group = app_windows
             if group is not None and group.current_window not in in_group:
                 target = next(
-                    (
-                        window for window in in_group
-                        if getattr(window, "name", None) in preferred_names
-                    ),
-                    in_group[0],
+                    (window for window in in_group if desktop.is_app_primary_window(window)),
+                    None,
                 )
+                if target is None:
+                    target = next(
+                        (
+                            window for window in in_group
+                            if getattr(window, "name", None) in preferred_names
+                        ),
+                        in_group[0],
+                    )
                 target.focus(warp=False)
             return
         state = runtime.get_state(manager)
