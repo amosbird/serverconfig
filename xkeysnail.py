@@ -156,6 +156,12 @@ define_keymap(
     "WeCom/WeChat up/down keys",
 )
 
+define_keymap(
+    re.compile(r"^(wecom|WeCom)$"),
+    {K(f"C-key_{n}"): [] for n in range(1, 10)},
+    "WeCom disable sidebar Ctrl+1..9 tab shortcuts",
+)
+
 # Zoom reset/out/in: LSuper-F1/F2/F3 mirrors Emacs' bare F1/F2/F3 in every other app.
 define_keymap(
     None,
