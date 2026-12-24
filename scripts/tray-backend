@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -606,6 +607,356 @@ def format_gpu_payload(
         "label": label,
         "color": color,
         "switch_label": switch_label,
+        "tooltip": tooltip,
+    }
+
+
+_WHOLE_DISK_RE = re.compile(
+    r"^(?:nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|mmcblk\d+)$"
+)
+_REAL_DISK_FSTYPES = frozenset({
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs",
+    "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
+})
+_SAFE_CPU_HWMON_NAMES = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz")
+
+
+def parse_proc_stat(text: str) -> dict[str, tuple[int, int]]:
+    """Parse /proc/stat into {cpu_name: (active_jiffies, total_jiffies)}."""
+    result: dict[str, tuple[int, int]] = {}
+    for line in text.splitlines():
+        if not line.startswith("cpu"):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        name = parts[0]
+        if name != "cpu" and not name[3:].isdigit():
+            continue
+        try:
+            vals = [int(x) for x in parts[1:]]
+        except ValueError:
+            continue
+        total = sum(vals)
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        active = max(0, total - idle)
+        result[name] = (active, total)
+    return result
+
+
+def compute_cpu_percentages(
+    prev: dict[str, tuple[int, int]] | None,
+    curr: dict[str, tuple[int, int]],
+) -> tuple[float, list[int]]:
+    """Compute (total_pct, per_core_pcts) from two /proc/stat snapshots."""
+    if not prev or "cpu" not in prev or "cpu" not in curr:
+        return 0.0, []
+
+    def _pct(a: tuple[int, int], b: tuple[int, int]) -> float:
+        da = max(0, b[0] - a[0])
+        dt = max(0, b[1] - a[1])
+        if dt <= 0:
+            return 0.0
+        return max(0.0, min(100.0, da * 100.0 / dt))
+
+    total_pct = _pct(prev["cpu"], curr["cpu"])
+    core_keys = sorted(
+        (k for k in curr if k != "cpu" and k in prev),
+        key=lambda k: int(k[3:]),
+    )
+    cores = [int(round(_pct(prev[k], curr[k]))) for k in core_keys]
+    return total_pct, cores
+
+
+def parse_proc_meminfo(text: str) -> dict[str, int | float]:
+    """Parse /proc/meminfo using Linux's real MemTotal - MemAvailable semantics."""
+    raw: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            val = int(parts[0])
+        except ValueError:
+            continue
+        unit = parts[1].lower() if len(parts) > 1 else ""
+        raw[key.strip()] = val * 1024 if unit == "kb" else val
+
+    total = raw.get("MemTotal", 0)
+    mem_free = raw.get("MemFree", 0)
+    buffers = raw.get("Buffers", 0)
+    cached = raw.get("Cached", 0)
+    sreclaim = raw.get("SReclaimable", 0)
+    shmem = raw.get("Shmem", 0)
+    if "MemAvailable" in raw:
+        available = min(total, max(0, raw["MemAvailable"]))
+    else:
+        available = min(total, max(0, mem_free + buffers + cached))
+    used = max(0, total - available)
+    cache = max(0, buffers + cached + sreclaim - shmem)
+    if used + cache > total:
+        cache = max(0, total - used)
+    pct = (used * 100.0 / total) if total > 0 else 0.0
+
+    swap_total = raw.get("SwapTotal", 0)
+    swap_free = raw.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    swap_pct = (swap_used * 100.0 / swap_total) if swap_total > 0 else 0.0
+
+    return {
+        "total": total,
+        "used": used,
+        "available": available,
+        "cache": cache,
+        "free": max(0, total - used - cache),
+        "pct": pct,
+        "swap_total": swap_total,
+        "swap_used": swap_used,
+        "swap_pct": swap_pct,
+    }
+
+
+def parse_proc_pressure(text: str) -> tuple[float, float]:
+    """Parse /proc/pressure/{cpu,memory,io} into (some_avg10, full_avg10)."""
+    some_avg10 = 0.0
+    full_avg10 = 0.0
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        kind = parts[0]
+        for token in parts[1:]:
+            if token.startswith("avg10="):
+                try:
+                    val = float(token.split("=", 1)[1])
+                except ValueError:
+                    val = 0.0
+                if kind == "some":
+                    some_avg10 = val
+                elif kind == "full":
+                    full_avg10 = val
+                break
+    return some_avg10, full_avg10
+
+
+def parse_proc_diskstats(text: str) -> tuple[int, int]:
+    """Sum (sectors_read, sectors_written) across whole physical block devices."""
+    read_sec = 0
+    write_sec = 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        dev = parts[2]
+        if not _WHOLE_DISK_RE.match(dev):
+            continue
+        try:
+            read_sec += int(parts[5])
+            write_sec += int(parts[9])
+        except ValueError:
+            continue
+    return read_sec, write_sec
+
+
+def compute_disk_io_rates(
+    prev: tuple[int, int] | None,
+    curr: tuple[int, int],
+    dt_secs: float,
+) -> tuple[float, float]:
+    """Compute (read_bytes_per_sec, write_bytes_per_sec) from /proc/diskstats snapshots."""
+    if not prev or dt_secs <= 0.05:
+        return 0.0, 0.0
+    dr = max(0, curr[0] - prev[0]) * 512.0
+    dw = max(0, curr[1] - prev[1]) * 512.0
+    return dr / dt_secs, dw / dt_secs
+
+
+def format_bytes_compact(num_bytes: float) -> str:
+    n = max(0.0, float(num_bytes))
+    gib = 1024.0 ** 3
+    mib = 1024.0 ** 2
+    tib = 1024.0 ** 4
+    if n >= tib:
+        return f"{n / tib:.2f}T"
+    if n >= 100.0 * gib:
+        return f"{n / gib:.0f}G"
+    if n >= gib:
+        return f"{n / gib:.1f}G"
+    if n >= mib:
+        return f"{n / mib:.0f}M"
+    return f"{n / 1024.0:.0f}K"
+
+
+def format_rate_compact(bps: float) -> str:
+    n = max(0.0, float(bps))
+    if n >= 1024.0 ** 2:
+        return f"{n / (1024.0 ** 2):.1f} MB/s"
+    if n >= 1024.0:
+        return f"{n / 1024.0:.0f} KB/s"
+    return "0 KB/s"
+
+
+def format_uptime_compact(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins}m"
+
+
+def _classify_cpu_level(cpu_pct: float, temp_c: int | None, psi_some: float) -> str:
+    if cpu_pct >= 90.0 or (temp_c is not None and temp_c >= 95):
+        return "danger"
+    if cpu_pct >= 75.0 or (temp_c is not None and temp_c >= 85) or psi_some >= 25.0:
+        return "warn"
+    return "normal"
+
+
+def _classify_mem_level(mem_pct: float, avail_bytes: int, total_bytes: int, psi_some: float) -> str:
+    gib = 1024 ** 3
+    if mem_pct >= 92.0 or psi_some >= 15.0 or (total_bytes > 0 and avail_bytes < int(1.5 * gib)):
+        return "danger"
+    if mem_pct >= 82.0 or psi_some >= 5.0 or (total_bytes > 0 and avail_bytes < int(3.0 * gib)):
+        return "warn"
+    return "normal"
+
+
+def _classify_disk_level(disk_pct: float, avail_bytes: int, total_bytes: int, psi_some: float) -> str:
+    gib = 1024 ** 3
+    large_vol = total_bytes >= 64 * gib
+    if disk_pct >= 92.0 or (large_vol and avail_bytes < 15 * gib):
+        return "danger"
+    if disk_pct >= 85.0 or (large_vol and avail_bytes < 30 * gib) or psi_some >= 15.0:
+        return "warn"
+    return "normal"
+
+
+def format_sysmon_payload(
+    *,
+    cpu_pct: float,
+    cpu_cores: list[int],
+    cpu_history: list[int],
+    cpu_temp_c: int | None,
+    load_avg: tuple[float, float, float],
+    uptime_secs: float,
+    mem: dict[str, int | float],
+    mounts: list[dict],
+    disk_read_bps: float,
+    disk_write_bps: float,
+    psi_cpu: tuple[float, float],
+    psi_mem: tuple[float, float],
+    psi_io: tuple[float, float],
+    top_cpu: list[dict] | None = None,
+    top_mem: list[dict] | None = None,
+) -> dict:
+    cpu_round = int(round(max(0.0, min(100.0, cpu_pct))))
+    mem_pct_f = float(mem.get("pct", 0.0))
+    mem_round = int(round(max(0.0, min(100.0, mem_pct_f))))
+    mem_total = int(mem.get("total", 0))
+    mem_used = int(mem.get("used", 0))
+    mem_avail = int(mem.get("available", 0))
+    mem_cache = int(mem.get("cache", 0))
+    swap_total = int(mem.get("swap_total", 0))
+    swap_used = int(mem.get("swap_used", 0))
+    swap_round = int(round(float(mem.get("swap_pct", 0.0))))
+
+    primary_mount = None
+    for m in mounts:
+        if m.get("mount") == "/":
+            primary_mount = m
+            break
+    if primary_mount is None and mounts:
+        primary_mount = mounts[0]
+
+    disk_round = int(round(float(primary_mount.get("pct", 0.0)))) if primary_mount else 0
+    disk_total = int(primary_mount.get("total", 0)) if primary_mount else 0
+    disk_used = int(primary_mount.get("used", 0)) if primary_mount else 0
+    disk_avail = int(primary_mount.get("avail", 0)) if primary_mount else 0
+    disk_path = str(primary_mount.get("mount", "/")) if primary_mount else "/"
+
+    cpu_level = _classify_cpu_level(cpu_pct, cpu_temp_c, psi_cpu[0])
+    mem_level = _classify_mem_level(mem_pct_f, mem_avail, mem_total, psi_mem[0])
+    disk_level = _classify_disk_level(float(disk_round), disk_avail, disk_total, psi_io[0])
+
+    formatted_mounts: list[dict] = []
+    for m in mounts:
+        mpct = float(m.get("pct", 0.0))
+        mtot = int(m.get("total", 0))
+        mused = int(m.get("used", 0))
+        mavail = int(m.get("avail", 0))
+        mlevel = _classify_disk_level(mpct, mavail, mtot, 0.0)
+        formatted_mounts.append({
+            "mount": str(m.get("mount", "")),
+            "device": str(m.get("device", "")),
+            "fstype": str(m.get("fstype", "")),
+            "pct": int(round(mpct)),
+            "used_text": format_bytes_compact(mused),
+            "total_text": format_bytes_compact(mtot),
+            "avail_text": format_bytes_compact(mavail),
+            "level": mlevel,
+        })
+
+    temp_seg = f"  ·  {cpu_temp_c}°C" if cpu_temp_c is not None else ""
+    load_str = f"{load_avg[0]:.2f} {load_avg[1]:.2f} {load_avg[2]:.2f}"
+    mem_used_text = format_bytes_compact(mem_used)
+    mem_total_text = format_bytes_compact(mem_total)
+    mem_avail_text = format_bytes_compact(mem_avail)
+    mem_cache_text = format_bytes_compact(mem_cache)
+    disk_used_text = format_bytes_compact(disk_used)
+    disk_total_text = format_bytes_compact(disk_total)
+    disk_avail_text = format_bytes_compact(disk_avail)
+    read_text = format_rate_compact(disk_read_bps)
+    write_text = format_rate_compact(disk_write_bps)
+
+    tooltip = [
+        f"CPU  {cpu_round}%{temp_seg}  ·  load {load_str}",
+        f"内存  {mem_used_text} / {mem_total_text} ({mem_round}%)  ·  可用 {mem_avail_text}",
+        f"磁盘 {disk_path}  {disk_used_text} / {disk_total_text} ({disk_round}%)  ·  剩 {disk_avail_text}",
+        f"I/O  读 {read_text}  ·  写 {write_text}  ·  点击查看详情",
+    ]
+
+    cache_pct = int(round(mem_cache * 100.0 / mem_total)) if mem_total > 0 else 0
+    return {
+        "cpu_pct": cpu_round,
+        "cpu_level": cpu_level,
+        "cpu_temp": cpu_temp_c,
+        "cpu_cores": cpu_cores,
+        "cpu_history": cpu_history[-30:],
+        "load_text": load_str,
+        "uptime_text": format_uptime_compact(uptime_secs),
+        "psi_cpu": round(psi_cpu[0], 1),
+        "mem_pct": mem_round,
+        "mem_cache_pct": max(0, min(100 - mem_round, cache_pct)),
+        "mem_level": mem_level,
+        "mem_used_text": mem_used_text,
+        "mem_total_text": mem_total_text,
+        "mem_avail_text": mem_avail_text,
+        "mem_cache_text": mem_cache_text,
+        "swap_present": swap_total > 0,
+        "swap_pct": swap_round,
+        "swap_used_text": format_bytes_compact(swap_used),
+        "swap_total_text": format_bytes_compact(swap_total),
+        "psi_mem": round(psi_mem[0], 1),
+        "disk_pct": disk_round,
+        "disk_level": disk_level,
+        "disk_mount": disk_path,
+        "disk_used_text": disk_used_text,
+        "disk_total_text": disk_total_text,
+        "disk_avail_text": disk_avail_text,
+        "disk_read_text": read_text,
+        "disk_write_text": write_text,
+        "disk_io_active": (disk_read_bps + disk_write_bps) >= 512.0 * 1024.0,
+        "psi_io": round(psi_io[0], 1),
+        "mounts": formatted_mounts,
+        "top_cpu": list(top_cpu or []),
+        "top_mem": list(top_mem or []),
         "tooltip": tooltip,
     }
 
@@ -1430,6 +1781,470 @@ class BatteryProvider:
             self.refresh()
 
 
+def parse_desktop_dock_payload(raw_text: str) -> dict:
+    """Parse and normalize Qtile's desktop dock state JSON."""
+    empty = {"screens": []}
+    if not raw_text:
+        return empty
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    raw_screens = data.get("screens")
+    if not isinstance(raw_screens, list):
+        return empty
+    screens: list[dict] = []
+    for idx, entry in enumerate(raw_screens):
+        if not isinstance(entry, dict):
+            continue
+        raw_windows = entry.get("windows")
+        windows: list[dict] = []
+        if isinstance(raw_windows, list):
+            for item in raw_windows:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    wid = int(item.get("wid", 0))
+                except (TypeError, ValueError):
+                    continue
+                if wid <= 0:
+                    continue
+                windows.append({
+                    "wid": wid,
+                    "title": str(item.get("title") or item.get("app") or "Window"),
+                    "app": str(item.get("app") or ""),
+                    "icon": str(item.get("icon") or ""),
+                    "focused": bool(item.get("focused", False)),
+                    "minimized": bool(item.get("minimized", False)),
+                    "maximized": bool(item.get("maximized", False)),
+                    "urgent": bool(item.get("urgent", False)),
+                })
+        group_str = str(entry.get("group") or "")
+        group_name = str(entry.get("group_name") or entry.get("group_label") or group_str)
+        screens.append({
+            "index": int(entry.get("index", idx) or 0),
+            "x": int(entry.get("x", 0) or 0),
+            "y": int(entry.get("y", 0) or 0),
+            "width": int(entry.get("width", 0) or 0),
+            "height": int(entry.get("height", 0) or 0),
+            "visible": bool(entry.get("visible", False)),
+            "group": group_str,
+            "group_name": group_name,
+            "group_label": group_name,
+            "group_icon_kind": str(entry.get("group_icon_kind") or "home"),
+            "group_icon_path": str(entry.get("group_icon_path") or ""),
+            "group_color": str(entry.get("group_color") or "#94a3b8"),
+            "mode": str(entry.get("mode") or "tiling"),
+            "bottom_reserve": int(entry.get("bottom_reserve", 0) or 0),
+            "windows": windows,
+        })
+    return {"screens": screens}
+
+
+def _invoke_qtile_dock_action(sub_action: str, wid: int) -> None:
+    try:
+        from libqtile.command.client import InteractiveCommandClient
+
+        res = InteractiveCommandClient().desktop_dock_action(sub_action, wid)
+        if isinstance(res, dict) and not res.get("ok"):
+            print(f"dock action {sub_action}({wid}) -> {res}", file=sys.stderr, flush=True)
+        return
+    except Exception as exc:
+        print(f"dock IPC error ({sub_action}, {wid}): {exc}", file=sys.stderr, flush=True)
+    spawn_detached([
+        "qtile", "cmd-obj", "-o", "cmd", "-f", "desktop_dock_action",
+        "-a", sub_action, str(wid),
+    ])
+
+
+class WindowDockProvider:
+    """Receives sub-millisecond Qtile desktop-mode dock updates over AF_UNIX SOCK_DGRAM."""
+
+    def __init__(
+        self,
+        emit: Emitter,
+        *,
+        state_path: Path | None = None,
+        socket_path: Path | None = None,
+        action_runner=None,
+    ) -> None:
+        self.emit = emit
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        self.path = state_path or (Path(runtime_dir) / "qtile-desktop-dock.json")
+        self.socket_path = socket_path or (Path(runtime_dir) / "qtile-desktop-dock.sock")
+        self._action_runner = action_runner or _invoke_qtile_dock_action
+        self._sock: socket.socket | None = None
+        self._watch_id: int | None = None
+        self._bind_socket()
+        self.refresh()
+
+    def _bind_socket(self) -> None:
+        try:
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.socket_path.unlink()
+            except FileNotFoundError:
+                pass
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.bind(str(self.socket_path))
+            os.chmod(self.socket_path, 0o600)
+            self._sock = sock
+            self._watch_id = GLib.io_add_watch(
+                sock.fileno(),
+                GLib.PRIORITY_HIGH,
+                GLib.IOCondition.IN,
+                self._on_datagram,
+            )
+        except OSError:
+            self.close()
+
+    def close(self) -> None:
+        if self._watch_id is not None:
+            GLib.source_remove(self._watch_id)
+            self._watch_id = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _on_datagram(self, _fd: int, _cond) -> bool:
+        if self._sock is None:
+            return False
+        latest: bytes | None = None
+        while True:
+            try:
+                chunk = self._sock.recv(65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if chunk:
+                latest = chunk
+        if latest is None:
+            return True
+        if latest == b"@reload":
+            self.refresh()
+        else:
+            raw = latest.decode("utf-8", errors="replace")
+            self.emit.send("dock", parse_desktop_dock_payload(raw))
+        return True
+
+    def refresh(self) -> None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError:
+            raw = ""
+        self.emit.send("dock", parse_desktop_dock_payload(raw))
+
+    def handle(self, action: str, msg: dict) -> None:
+        if action == "dock.refresh":
+            self.refresh()
+            return
+        sub = action.removeprefix("dock.")
+        if sub not in ("activate", "toggle_maximize", "close"):
+            return
+        try:
+            wid = int(msg.get("wid", 0))
+        except (TypeError, ValueError):
+            return
+        if wid <= 0:
+            return
+        if self._action_runner is _invoke_qtile_dock_action:
+            threading.Thread(
+                target=self._action_runner, args=(sub, wid), daemon=True
+            ).start()
+        else:
+            self._action_runner(sub, wid)
+
+
+class SysmonProvider:
+    """Pure /proc + /sys + statvfs CPU / Memory / Disk telemetry provider.
+
+    Zero subprocesses on the polling path, and strictly ignores GPU hwmon
+    nodes so the NVIDIA dGPU is never woken from D3cold.
+    """
+
+    HISTORY_LEN = 30
+    DISK_CACHE_SECS = 20.0
+
+    def __init__(self, emit: Emitter) -> None:
+        self.emit = emit
+        self._prev_cpu: dict[str, tuple[int, int]] | None = None
+        self._prev_disk: tuple[int, int] | None = None
+        self._prev_ts: float = 0.0
+        self._history: list[int] = []
+        self._mounts_cache: list[dict] = []
+        self._mounts_ts: float = 0.0
+        self._cpu_temp_path: Path | None = self._find_cpu_temp_path()
+        self._detail_open: bool = False
+        self._prev_proc_ticks: dict[int, int] = {}
+        self._prev_proc_total: int = 0
+        self._page_size: int = os.sysconf("SC_PAGE_SIZE")
+        self._ncpu: int = max(1, os.cpu_count() or 1)
+        self.refresh(force_mounts=True)
+        GLib.timeout_add_seconds(2, self._tick)
+
+    @staticmethod
+    def _find_cpu_temp_path() -> Path | None:
+        hwmon_root = Path("/sys/class/hwmon")
+        if not hwmon_root.is_dir():
+            return None
+        by_name: dict[str, Path] = {}
+        for entry in sorted(hwmon_root.iterdir()):
+            try:
+                name = (entry / "name").read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            if name in _SAFE_CPU_HWMON_NAMES and name not in by_name:
+                temp1 = entry / "temp1_input"
+                if temp1.is_file():
+                    by_name[name] = temp1
+        for preferred in _SAFE_CPU_HWMON_NAMES:
+            if preferred in by_name:
+                return by_name[preferred]
+        return None
+
+    def _read_cpu_temp(self) -> int | None:
+        if self._cpu_temp_path is None:
+            return None
+        try:
+            raw = int(self._cpu_temp_path.read_text(encoding="utf-8").strip())
+            if raw > 1000:
+                return int(round(raw / 1000.0))
+            return raw
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _read_loadavg() -> tuple[float, float, float]:
+        try:
+            parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
+            return (float(parts[0]), float(parts[1]), float(parts[2]))
+        except (OSError, ValueError, IndexError):
+            return (0.0, 0.0, 0.0)
+
+    @staticmethod
+    def _read_uptime() -> float:
+        try:
+            return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            return 0.0
+
+    @staticmethod
+    def _read_psi(name: str) -> tuple[float, float]:
+        try:
+            return parse_proc_pressure(Path(f"/proc/pressure/{name}").read_text(encoding="utf-8"))
+        except OSError:
+            return (0.0, 0.0)
+
+    @staticmethod
+    def _scan_mounts() -> list[dict]:
+        try:
+            raw = Path("/proc/mounts").read_text(encoding="utf-8")
+        except OSError:
+            return []
+        by_dev: dict[int, tuple[str, str, str]] = {}
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, mnt, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
+            if fstype not in _REAL_DISK_FSTYPES:
+                continue
+            if not dev.startswith("/dev/") or dev.startswith("/dev/loop"):
+                continue
+            if mnt.startswith(("/snap/", "/var/lib/docker/", "/run/docker/")):
+                continue
+            try:
+                st = os.stat(mnt)
+            except OSError:
+                continue
+            prev = by_dev.get(st.st_dev)
+            if prev is None or len(mnt) < len(prev[1]):
+                by_dev[st.st_dev] = (dev, mnt, fstype)
+
+        mounts: list[dict] = []
+        for dev, mnt, fstype in sorted(by_dev.values(), key=lambda x: (0 if x[1] == "/" else 1, x[1])):
+            try:
+                vfs = os.statvfs(mnt)
+            except OSError:
+                continue
+            total = vfs.f_frsize * vfs.f_blocks
+            if total <= 0:
+                continue
+            avail = vfs.f_frsize * vfs.f_bavail
+            free_root = vfs.f_frsize * vfs.f_bfree
+            used = max(0, total - free_root)
+            non_root_total = used + avail
+            pct = (used * 100.0 / non_root_total) if non_root_total > 0 else (used * 100.0 / total)
+            mounts.append({
+                "mount": mnt,
+                "device": Path(dev).name,
+                "fstype": fstype,
+                "total": total,
+                "used": used,
+                "avail": avail,
+                "pct": pct,
+            })
+        return mounts
+
+    def _scan_top_processes(self, total_cpu_jiffies: int) -> tuple[list[dict], list[dict]]:
+        proc_dir = Path("/proc")
+        curr_ticks: dict[int, int] = {}
+        cpu_entries: list[tuple[float, int, str]] = []
+        mem_entries: list[tuple[int, int, str]] = []
+        dt_jiffies = max(0, total_cpu_jiffies - self._prev_proc_total)
+        has_prev = bool(self._prev_proc_ticks) and dt_jiffies > 0
+
+        try:
+            entries = os.scandir(proc_dir)
+        except OSError:
+            return [], []
+
+        with entries:
+            for de in entries:
+                if not de.name.isdigit():
+                    continue
+                pid = int(de.name)
+                try:
+                    stat_txt = Path(de.path, "stat").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                lp = stat_txt.find("(")
+                rp = stat_txt.rfind(")")
+                if lp < 0 or rp <= lp:
+                    continue
+                name = stat_txt[lp + 1 : rp]
+                rest = stat_txt[rp + 2 :].split()
+                if len(rest) < 22:
+                    continue
+                try:
+                    utime = int(rest[11])
+                    stime = int(rest[12])
+                    rss_pages = int(rest[21])
+                except ValueError:
+                    continue
+                pticks = utime + stime
+                curr_ticks[pid] = pticks
+                rss_bytes = max(0, rss_pages) * self._page_size
+                if rss_bytes > 0:
+                    mem_entries.append((rss_bytes, pid, name))
+                if has_prev and pid in self._prev_proc_ticks:
+                    dp = max(0, pticks - self._prev_proc_ticks[pid])
+                    if dp > 0:
+                        pct = min(100.0 * self._ncpu, dp * 100.0 * self._ncpu / dt_jiffies)
+                        cpu_entries.append((pct, pid, name))
+
+        self._prev_proc_ticks = curr_ticks
+        self._prev_proc_total = total_cpu_jiffies
+
+        cpu_entries.sort(key=lambda x: x[0], reverse=True)
+        mem_entries.sort(key=lambda x: x[0], reverse=True)
+        top_cpu = [
+            {"pid": pid, "name": name, "value": f"{pct:.1f}%"}
+            for pct, pid, name in cpu_entries[:4]
+        ]
+        top_mem = [
+            {"pid": pid, "name": name, "value": format_bytes_compact(rss)}
+            for rss, pid, name in mem_entries[:4]
+        ]
+        return top_cpu, top_mem
+
+    def _tick(self) -> bool:
+        self.refresh(force_mounts=False)
+        return True
+
+    def refresh(self, *, force_mounts: bool = False) -> None:
+        now = time.monotonic()
+        try:
+            stat_txt = Path("/proc/stat").read_text(encoding="utf-8")
+        except OSError:
+            stat_txt = ""
+        curr_cpu = parse_proc_stat(stat_txt)
+        cpu_pct, cpu_cores = compute_cpu_percentages(self._prev_cpu, curr_cpu)
+        self._prev_cpu = curr_cpu
+        self._history.append(int(round(cpu_pct)))
+        if len(self._history) > self.HISTORY_LEN:
+            self._history = self._history[-self.HISTORY_LEN :]
+
+        try:
+            mem_txt = Path("/proc/meminfo").read_text(encoding="utf-8")
+        except OSError:
+            mem_txt = ""
+        mem = parse_proc_meminfo(mem_txt)
+
+        try:
+            dstat_txt = Path("/proc/diskstats").read_text(encoding="utf-8")
+        except OSError:
+            dstat_txt = ""
+        curr_disk = parse_proc_diskstats(dstat_txt)
+        dt = (now - self._prev_ts) if self._prev_ts > 0 else 0.0
+        read_bps, write_bps = compute_disk_io_rates(self._prev_disk, curr_disk, dt)
+        self._prev_disk = curr_disk
+        self._prev_ts = now
+
+        if force_mounts or not self._mounts_cache or (now - self._mounts_ts) >= self.DISK_CACHE_SECS:
+            self._mounts_cache = self._scan_mounts()
+            self._mounts_ts = now
+
+        top_cpu: list[dict] = []
+        top_mem: list[dict] = []
+        total_jiffies = curr_cpu.get("cpu", (0, 0))[1]
+        if self._detail_open:
+            top_cpu, top_mem = self._scan_top_processes(total_jiffies)
+
+        payload = format_sysmon_payload(
+            cpu_pct=cpu_pct,
+            cpu_cores=cpu_cores,
+            cpu_history=self._history,
+            cpu_temp_c=self._read_cpu_temp(),
+            load_avg=self._read_loadavg(),
+            uptime_secs=self._read_uptime(),
+            mem=mem,
+            mounts=self._mounts_cache,
+            disk_read_bps=read_bps,
+            disk_write_bps=write_bps,
+            psi_cpu=self._read_psi("cpu"),
+            psi_mem=self._read_psi("memory"),
+            psi_io=self._read_psi("io"),
+            top_cpu=top_cpu,
+            top_mem=top_mem,
+        )
+        self.emit.send("sysmon", payload)
+
+    def handle(self, action: str, msg: dict) -> None:
+        if action == "sysmon.detail":
+            want = bool(msg.get("open", False))
+            self._detail_open = want
+            if want:
+                # Defer /proc/<pid> scan to idle so dock.focus_popup executes immediately.
+                GLib.idle_add(self._idle_detail_refresh)
+            else:
+                self._prev_proc_ticks = {}
+                self._prev_proc_total = 0
+        elif action == "sysmon.refresh":
+            self.refresh(force_mounts=True)
+        elif action == "sysmon.open_monitor":
+            mon = shutil.which("btop") or shutil.which("htop") or "top"
+            term = shutil.which("kitty") or "xterm"
+            spawn_detached([term, mon])
+        elif action == "sysmon.open_disk_analyzer":
+            tool = shutil.which("ncdu")
+            term = shutil.which("kitty") or "xterm"
+            if tool:
+                spawn_detached([term, tool, "/"])
+
+    def _idle_detail_refresh(self) -> bool:
+        if self._detail_open:
+            self.refresh(force_mounts=False)
+        return False
+
+
 class TrayBackend:
     def __init__(self) -> None:
         self.emit = Emitter()
@@ -1447,6 +2262,8 @@ class TrayBackend:
         self.bluetooth = BluetoothProvider(self.system_bus, self.emit)
         self.gpu = GpuProvider(self.emit)
         self.battery = BatteryProvider(self.system_bus, self.emit)
+        self.sysmon = SysmonProvider(self.emit)
+        self.dock = WindowDockProvider(self.emit)
 
     def dispatch(self, line: str) -> None:
         line = line.strip()
@@ -1463,6 +2280,8 @@ class TrayBackend:
             self.bluetooth.refresh()
             self.gpu.refresh(refresh_layout=False)
             self.battery.refresh()
+            self.sysmon.refresh(force_mounts=True)
+            self.dock.refresh()
         elif action == "copy":
             copy_to_clipboard(str(msg.get("text", "")))
         elif action.startswith("fcitx5."):
@@ -1475,6 +2294,10 @@ class TrayBackend:
             self.gpu.handle(action, msg)
         elif action.startswith("battery."):
             self.battery.handle(action, msg)
+        elif action.startswith("sysmon."):
+            self.sysmon.handle(action, msg)
+        elif action.startswith("dock."):
+            self.dock.handle(action, msg)
 
     def run(self) -> None:
         loop = GLib.MainLoop()
@@ -1494,6 +2317,7 @@ class TrayBackend:
         try:
             loop.run()
         finally:
+            self.dock.close()
             self.bluetooth.cleanup()
 
 

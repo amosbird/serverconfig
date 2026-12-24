@@ -37,6 +37,26 @@ Scope {
         tooltip: ["Battery  loading…"]
     })
 
+    property var sysmon: ({
+        cpu_pct: 0, cpu_level: "normal", cpu_temp: null, cpu_cores: [],
+        cpu_history: [], load_text: "0.00 0.00 0.00", uptime_text: "",
+        psi_cpu: 0.0,
+        mem_pct: 0, mem_cache_pct: 0, mem_level: "normal",
+        mem_used_text: "--", mem_total_text: "--", mem_avail_text: "--",
+        mem_cache_text: "--", swap_present: false, swap_pct: 0,
+        swap_used_text: "0M", swap_total_text: "0M", psi_mem: 0.0,
+        disk_pct: 0, disk_level: "normal", disk_mount: "/",
+        disk_used_text: "--", disk_total_text: "--", disk_avail_text: "--",
+        disk_read_text: "0 KB/s", disk_write_text: "0 KB/s",
+        disk_io_active: false, psi_io: 0.0,
+        mounts: [], top_cpu: [], top_mem: [],
+        tooltip: ["System telemetry  loading…"]
+    })
+
+    property var dock: ({
+        screens: []
+    })
+
     property string toastText: ""
 
     function showToast(msg) {
@@ -82,6 +102,8 @@ Scope {
                     else if (msg.type === "bluetooth") root.bluetooth = msg.data
                     else if (msg.type === "gpu") root.gpu = msg.data
                     else if (msg.type === "battery") root.battery = msg.data
+                    else if (msg.type === "sysmon") root.sysmon = msg.data
+                    else if (msg.type === "dock") root.dock = msg.data
                 } catch (e) {
                     console.warn("tray-backend parse error:", e)
                 }
