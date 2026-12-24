@@ -4,7 +4,7 @@
             "sites": ["chatgpt.com", "claude.ai", "gemini.google.com"],
             "suffixes": [],
             "launcher": "runai",
-            "debug_port": 9223,
+            "debug_port": 29223,
             "scratchpad": "chatgpt"
         },
         "chat": {
@@ -16,7 +16,7 @@
             ],
             "suffixes": [".slack.com"],
             "launcher": "runchat",
-            "debug_port": 9224,
+            "debug_port": 29224,
             "scratchpad": "webchat"
         }
     },

@@ -133,7 +133,7 @@ for (const [page, link, expected] of cases) {{
 
     def test_shared_route_config_drives_host_and_extension(self):
         routes = json.loads(ROUTES.read_text())
-        self.assertEqual(routes["groups"]["chat"]["debug_port"], 9224)
+        self.assertEqual(routes["groups"]["chat"]["debug_port"], 29224)
         self.assertIn(".slack.com", routes["groups"]["chat"]["suffixes"])
         content = CONTENT.read_text()
         routes_js = CONTENT.with_name("routes.js").read_text()
@@ -369,7 +369,7 @@ const {{assert, fixture}} = require({json.dumps(str(ROOT / 'scripts/browser_tab_
         # Non-kiosk allows Chromium X11 to honor _NET_WM_STATE_HIDDEN when tucked away.
         self.assertNotIn("--kiosk", launcher)
         self.assertNotIn("--start-fullscreen", launcher)
-        self.assertIn("--remote-debugging-port=9223", launcher)
+        self.assertIn("--remote-debugging-port=29223", launcher)
         self.assertIn("profile=/home/amos/.config/chrome-chatgpt", launcher)
         self.assertIn(
             'host="$profile/NativeMessagingHosts/io.github.amosbird.browser_router.json"',
@@ -942,6 +942,74 @@ class NativeHostTest(unittest.TestCase):
                 {"ok": False},
             )
         scroll_page.assert_called_once_with("invalid", url=None)
+
+    def test_scroll_page_only_queries_spawning_browser_debug_port(self):
+        url = "https://example.com/long-page"
+        ws_url = "ws://127.0.0.1:9222/devtools/page/TAB1"
+        queried = []
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self._payload = json.dumps(payload).encode()
+
+            def read(self):
+                return self._payload
+
+        def fake_urlopen(target_url, timeout=None):
+            queried.append((target_url, timeout))
+            if target_url == "http://127.0.0.1:9222/json":
+                return FakeResponse([
+                    {"type": "page", "url": url, "webSocketDebuggerUrl": ws_url}
+                ])
+            raise AssertionError(f"unexpected debug port scan: {target_url}")
+
+        fake_ws = mock.MagicMock()
+        fake_ws.__enter__.return_value = fake_ws
+
+        with (
+            mock.patch.object(self.host, "native_host_debug_port", return_value=9222),
+            mock.patch.object(self.host.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(self.host, "connect", return_value=fake_ws),
+            mock.patch.object(
+                self.host,
+                "scroll_fallback",
+                return_value={"handled": True, "moved": True, "atBoundary": True, "source": "hover"},
+            ),
+        ):
+            self.assertTrue(self.host.scroll_page("scrollToTop", url=url))
+
+        self.assertEqual(
+            queried,
+            [("http://127.0.0.1:9222/json", self.host.SCROLL_SCAN_TIMEOUT)],
+        )
+
+    def test_native_host_debug_port_reads_parent_chrome_flag_and_profile_fallback(self):
+        self.assertEqual(
+            self.host.command_debug_port([b"/opt/google/chrome/chrome", b"--remote-debugging-port=9222"]),
+            9222,
+        )
+        self.assertEqual(
+            self.host.command_debug_port([b"/opt/google/chrome/chrome", b"--remote-debugging-port", b"29223"]),
+            29223,
+        )
+        self.assertEqual(
+            self.host.command_debug_port([b"/opt/google/chrome/chrome --remote-debugging-port=29224"]),
+            29224,
+        )
+        self.assertIsNone(
+            self.host.command_debug_port([b"/opt/google/chrome/chrome", b"--remote-debugging-port=0"]),
+        )
+        with tempfile.TemporaryDirectory() as proc_root:
+            proc = pathlib.Path(proc_root)
+            (proc / "100").mkdir()
+            (proc / "100" / "stat").write_text("100 (chrome) S 1 " + "0 " * 20)
+            (proc / "100" / "cmdline").write_bytes(
+                b"/opt/google/chrome/chrome\0--user-data-dir=/home/amos/.config/chrome-chatgpt\0"
+            )
+            self.assertEqual(
+                self.host.native_host_debug_port(pid=100, proc_root=proc_root),
+                29223,
+            )
 
     def test_rejects_non_http_url(self):
         with mock.patch.object(self.host.subprocess, "run") as run:

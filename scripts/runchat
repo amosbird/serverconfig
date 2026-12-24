@@ -54,6 +54,6 @@ exec /usr/bin/google-chrome-stable \
     --user-data-dir="$profile" \
     --no-default-browser-check \
     --disable-smooth-scrolling \
-    --remote-debugging-port=9224 \
+    --remote-debugging-port=29224 \
     --class=webchat \
     "${urls[@]}"

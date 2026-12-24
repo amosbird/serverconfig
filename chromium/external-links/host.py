@@ -67,9 +67,10 @@ ROUTES_PATH = pathlib.Path(__file__).with_name("routes.json")
 ROUTES = json.loads(ROUTES_PATH.read_text())
 DEBUG_PORTS = {
     9222: "google-chrome-main",
-    9223: "chrome-chatgpt",
-    9224: "chrome-chat",
+    29223: "chrome-chatgpt",
+    29224: "chrome-chat",
 }
+SCROLL_SCAN_TIMEOUT = 0.2
 ORDINARY_STAGING_ORIGIN = "chrome-extension://ahonjbfnmpjgjgaabbppofphidfomgcj"
 LOG = pathlib.Path.home() / ".cache/browser-router.log"
 logging.basicConfig(
@@ -467,11 +468,15 @@ def scroll_page(direction, url=None):
         logging.info("scroll invalid direction=%s", direction)
         return False
 
+    own_port = native_host_debug_port()
+    ports = (own_port,) if own_port is not None else tuple(DEBUG_PORTS)
     candidates = []
-    for port in DEBUG_PORTS:
+    for port in ports:
         try:
             pages = json.load(
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1)
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/json", timeout=SCROLL_SCAN_TIMEOUT
+                )
             )
         except (OSError, ValueError):
             continue
@@ -717,6 +722,26 @@ def command_profile(arguments):
     return os.fsdecode(packed) if packed is not None else None
 
 
+def command_debug_port(arguments):
+    prefix = b"--remote-debugging-port="
+    raw = None
+    for index, argument in enumerate(arguments):
+        if argument.startswith(prefix):
+            raw = os.fsdecode(argument[len(prefix):])
+            break
+        if argument == b"--remote-debugging-port" and index + 1 < len(arguments):
+            raw = os.fsdecode(arguments[index + 1])
+            break
+    if raw is None:
+        packed = packed_command_value(arguments, b"--remote-debugging-port")
+        raw = os.fsdecode(packed) if packed is not None else None
+    if raw is not None and raw.isdigit():
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
 def process_starttime(pid, proc_root="/proc"):
     try:
         stat_line = (pathlib.Path(proc_root) / str(pid) / "stat").read_text()
@@ -775,6 +800,27 @@ def native_host_profile(pid=None, proc_root="/proc", max_depth=32):
         profile = command_profile(command_line(current, proc_root))
         if profile is not None:
             return pathlib.Path(profile).expanduser().resolve()
+        current = parent_pid(current, proc_root)
+    return None
+
+
+def native_host_debug_port(pid=None, proc_root="/proc", max_depth=32):
+    current = os.getppid() if pid is None else pid
+    seen = set()
+    profile_ports = {name: port for port, name in DEBUG_PORTS.items()}
+    for _ in range(max_depth):
+        if current <= 1 or current in seen:
+            break
+        seen.add(current)
+        arguments = command_line(current, proc_root)
+        port = command_debug_port(arguments)
+        if port is not None:
+            return port
+        profile = command_profile(arguments)
+        if profile is not None:
+            matched = profile_ports.get(pathlib.Path(profile).name)
+            if matched is not None:
+                return matched
         current = parent_pid(current, proc_root)
     return None
 

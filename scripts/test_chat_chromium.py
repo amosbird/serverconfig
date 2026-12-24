@@ -24,7 +24,7 @@ class ChatChromiumTest(unittest.TestCase):
         self.assertNotIn("exec /usr/bin/chromium", launcher)
         self.assertIn('--user-data-dir="$profile"', launcher)
         self.assertIn("--class=webchat", launcher)
-        self.assertIn("--remote-debugging-port=9224", launcher)
+        self.assertIn("--remote-debugging-port=29224", launcher)
         self.assertNotIn("--kiosk", launcher)
         urls = (
             "https://web.whatsapp.com/",
