@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""D-Bus org.freedesktop.FileManager1 handler that copies file paths via CopyQ.
+
+When desktop apps (Telegram Desktop, Chromium, WeCom, etc.) invoke
+"Show in Folder", they call org.freedesktop.FileManager1.ShowItems over the
+session bus.  Without a GUI file manager installed, this lightweight D-Bus
+activated service copies the resolved file paths and URI list into CopyQ
+(both CLIPBOARD and PRIMARY) and shows a brief desktop notification.
+"""
+
+import os
+import subprocess
+import urllib.parse
+
+
+BUS_NAME = "org.freedesktop.FileManager1"
+OBJECT_PATH = "/org/freedesktop/FileManager1"
+IFACE_NAME = "org.freedesktop.FileManager1"
+IDLE_TIMEOUT_SECS = 30
+
+
+def uri_to_path(uri, exists=os.path.exists):
+    """Convert a file:// URI (or absolute path) into a local path if it exists."""
+    raw_uri = str(uri).strip()
+    if not raw_uri:
+        return None
+    if raw_uri.startswith("file://"):
+        parsed = urllib.parse.urlparse(raw_uri)
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        raw_path = parsed.path
+        decoded = urllib.parse.unquote(raw_path)
+        if exists(decoded):
+            path = decoded
+        elif exists(raw_path):
+            path = raw_path
+        else:
+            return None
+    elif os.path.isabs(raw_uri):
+        if not exists(raw_uri):
+            return None
+        path = raw_uri
+    else:
+        return None
+    if "\n" in path or "\r" in path:
+        return None
+    return path
+
+
+def uris_to_paths(uris, exists=os.path.exists):
+    """Resolve and deduplicate a sequence of URIs into existing local paths."""
+    paths = []
+    seen = set()
+    for uri in uris:
+        path = uri_to_path(uri, exists=exists)
+        if path and path not in seen:
+            seen.add(path)
+            paths.append(path)
+    return paths
+
+
+def copy_env(base_env=None):
+    """Ensure UTF-8 locale and ~/scripts on PATH for D-Bus-activated invocations."""
+    env = dict(os.environ if base_env is None else base_env)
+    lang = env.get("LANG", "")
+    if not lang or lang in ("C", "POSIX"):
+        env["LANG"] = "en_US.UTF-8"
+    scripts_dir = os.path.expanduser("~/scripts")
+    path_parts = [p for p in env.get("PATH", "").split(":") if p]
+    if scripts_dir not in path_parts:
+        path_parts.insert(0, scripts_dir)
+    for fallback in ("/usr/local/bin", "/usr/bin"):
+        if fallback not in path_parts:
+            path_parts.append(fallback)
+    env["PATH"] = ":".join(path_parts)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
+    return env
+
+
+def format_notification(paths):
+    if len(paths) == 1:
+        return "Copied file path", paths[0]
+    summary = f"Copied {len(paths)} file paths"
+    body = "\n".join(paths[:5])
+    if len(paths) > 5:
+        body += f"\n... (+{len(paths) - 5} more)"
+    return summary, body
+
+
+def handle_uris(uris, run=subprocess.run, exists=os.path.exists, env=None):
+    """Copy resolved paths via `copyq copyUriList` and send a notification."""
+    paths = uris_to_paths(uris, exists=exists)
+    if not paths:
+        return []
+    proc_env = copy_env(env)
+    run(
+        ["copyq", "copyUriList", "\n".join(paths)],
+        env=proc_env,
+        check=False,
+        timeout=5,
+    )
+    summary, body = format_notification(paths)
+    run(
+        ["notify-send", "-a", "FileManager1", summary, body],
+        env=proc_env,
+        check=False,
+        timeout=5,
+    )
+    return paths
+
+
+def main():
+    import dbus
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    bus_name = dbus.service.BusName(BUS_NAME, bus)
+    loop = GLib.MainLoop()
+
+    class FileManager1(dbus.service.Object):
+        def __init__(self):
+            super().__init__(bus_name, OBJECT_PATH)
+            self._timeout_id = None
+            self._arm_idle_exit()
+
+        def _arm_idle_exit(self):
+            if self._timeout_id is not None:
+                GLib.source_remove(self._timeout_id)
+            self._timeout_id = GLib.timeout_add_seconds(IDLE_TIMEOUT_SECS, self._on_idle)
+
+        def _on_idle(self):
+            self._timeout_id = None
+            loop.quit()
+            return False
+
+        @dbus.service.method(IFACE_NAME, in_signature="ass", out_signature="")
+        def ShowFolders(self, uris, startup_id):
+            self._arm_idle_exit()
+            handle_uris(uris)
+
+        @dbus.service.method(IFACE_NAME, in_signature="ass", out_signature="")
+        def ShowItems(self, uris, startup_id):
+            self._arm_idle_exit()
+            handle_uris(uris)
+
+        @dbus.service.method(IFACE_NAME, in_signature="ass", out_signature="")
+        def ShowItemProperties(self, uris, startup_id):
+            self._arm_idle_exit()
+            handle_uris(uris)
+
+    FileManager1()
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

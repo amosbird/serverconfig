@@ -1,0 +1,9 @@
+[Unit]
+Description=Flameshot screenshot daemon
+After=qs-tray.service
+
+[Service]
+ExecStart=/usr/bin/flameshot
+Environment=LANG=en_US.UTF-8 PATH=/home/amos/scripts:/usr/local/bin:/usr/bin DISPLAY=:0 XAUTHORITY=%h/.Xauthority QT_AUTO_SCREEN_SCALE_FACTOR=1 QT_QPA_PLATFORMTHEME=xdgdesktopportal
+Restart=on-failure
+RestartSec=1

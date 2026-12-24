@@ -154,6 +154,9 @@ if [[ -n $GUI ]]; then
     install -Dm644 \
         "$DIR/portal-app-chooser/org.freedesktop.impl.portal.desktop.amos.service" \
         "$HOME/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.amos.service"
+    install -Dm644 \
+        "$DIR/portal-app-chooser/org.freedesktop.FileManager1.service" \
+        "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
     systemctl --user restart xdg-desktop-portal.service
     update-desktop-database "$HOME/.local/share/applications"
     sudo cp "$DIR"/xkb/symbols/{us,pc,inet} /usr/share/X11/xkb/symbols/
@@ -307,6 +310,10 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/display-watcher.service"
     install -Dm644 "$DIR/systemd/qs-tray.service" \
         "$HOME/.config/systemd/user/qs-tray.service"
+    install -Dm644 "$DIR/systemd/copyq.service" \
+        "$HOME/.config/systemd/user/copyq.service"
+    install -Dm644 "$DIR/systemd/flameshot.service" \
+        "$HOME/.config/systemd/user/flameshot.service"
     # The ngnclient daemon bounces a dead session via
     # `systemctl --user restart ioagui.service`; the unit must exist.
     install -Dm644 "$DIR/systemd/ioagui.service" \

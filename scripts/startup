@@ -59,7 +59,7 @@ run_bg "xsettingsd" xsettingsd
 # /home/amos/scripts/moveend
 
 run_fish_bg "dunst" "dunst &> /tmp/dunst.log &"
-run_fish_bg "copyq" "copyq &> /tmp/copyq.log &"
+run "copyq" systemctl --user start copyq.service
 # fish -c "runscrcpy  &> /dev/null &"
 # fish -c "rungnirehtet &"
 run_fish_bg "udiskie" "udiskie &> /tmp/udiskie.log &"
@@ -74,7 +74,7 @@ run_fish_bg "v2raysocks" "pass show v2raysocks | v2ray -c /dev/stdin &> /tmp/v2r
 run_fish_bg "miniserve" "miniserve -i 127.0.0.1 -p 8099 /home/amos/git/serverconfig/amos.pac &"
 # use to sync selection and clipboard. copyq sometimes fails to do that.
 # fish -c "parcellite &> /tmp/parcellite.log &"
-run_fish_bg "flameshot" "/usr/bin/flameshot &> /tmp/flameshot.log &"
+run "flameshot" systemctl --user start flameshot.service
 # fcitx
 run_fish_bg "fcitx5" "fcitx5 -d"
 # autocutsel -fork -selection PRIMARY
