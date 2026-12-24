@@ -380,42 +380,53 @@ Scope {
             readonly property bool isDesktopMode: wsMode === "desktop"
             readonly property bool showCenterWindows: isDesktopMode || dockWindows.length >= 2
 
-            // Separate dynamic SNI icons: workspace-specific icons sit directly on the bar,
-            // while global tray icons (iOA, Telegram, CopyQ, Flameshot, ...) tuck into the ^ popover.
+            // Separate dynamic SNI icons:
+            // - Always pin WeCom & WeChat directly on the bar across every workspace so
+            //   unread message tray-icon flashing is always visible at a glance.
+            // - Also surface any SNI icon belonging to an app currently open on this workspace.
+            // - Remaining background tray icons (iOA, Telegram, CopyQ, Flameshot, ...) tuck into ^.
             readonly property var splitTrayItems: {
                 const items = dockRoot.thirdPartyItems || []
-                const g = groupName
-                const direct = []
+                const pinnedWecom = []
+                const pinnedWechat = []
+                const wsDirect = []
                 const overflow = []
                 for (let i = 0; i < items.length; i++) {
                     const it = items[i]
                     if (!it) continue
                     const hay = ((it.id || "") + " " + (it.title || "") + " " + (it.tooltipTitle || "")).toLowerCase()
+                    const isWecom = hay.indexOf("wecom") !== -1
+                        || hay.indexOf("wxwork") !== -1
+                        || hay.indexOf("wemeet") !== -1
+                        || hay.indexOf("txmeet") !== -1
+                        || hay.indexOf("wwmpapp") !== -1
+                        || hay.indexOf("企业微信") !== -1
+                    const isWechat = !isWecom && (hay.indexOf("wechat") !== -1 || hay.indexOf("微信") !== -1)
+
+                    if (isWecom) {
+                        pinnedWecom.push(it)
+                        continue
+                    }
+                    if (isWechat) {
+                        pinnedWechat.push(it)
+                        continue
+                    }
+
                     let matched = false
-                    if (g === "2") {
-                        matched = hay.indexOf("wecom") !== -1
-                            || hay.indexOf("wxwork") !== -1
-                            || hay.indexOf("wemeet") !== -1
-                            || hay.indexOf("txmeet") !== -1
-                            || hay.indexOf("wwmpapp") !== -1
-                            || hay.indexOf("企业微信") !== -1
-                    } else if (g === "3") {
-                        matched = (hay.indexOf("wechat") !== -1 || hay.indexOf("微信") !== -1)
-                            && hay.indexOf("wecom") === -1
-                            && hay.indexOf("企业微信") === -1
-                    } else {
-                        for (let j = 0; j < dockWindows.length; j++) {
-                            const app = (dockWindows[j].app || "").toLowerCase()
-                            if (app.length >= 3 && hay.indexOf(app) !== -1) {
-                                matched = true
-                                break
-                            }
+                    for (let j = 0; j < dockWindows.length; j++) {
+                        const app = (dockWindows[j].app || "").toLowerCase()
+                        if (app.length >= 3 && hay.indexOf(app) !== -1) {
+                            matched = true
+                            break
                         }
                     }
-                    if (matched) direct.push(it)
+                    if (matched) wsDirect.push(it)
                     else overflow.push(it)
                 }
-                return { direct: direct, overflow: overflow }
+                return {
+                    direct: pinnedWecom.concat(pinnedWechat, wsDirect),
+                    overflow: overflow
+                }
             }
 
             readonly property var workspaceTrayItems: splitTrayItems.direct
@@ -1067,6 +1078,7 @@ Scope {
                                     panelWin.showTipFor(wsSniTile, lines, 0)
                                 }
                                 onExited: panelWin.leaveTipFor(wsSniTile)
+                                onPressed: panelWin.dismissTooltip()
                                 onClicked: mouse => {
                                     panelWin.dismissTooltip()
                                     if (mouse.button === Qt.MiddleButton) {
