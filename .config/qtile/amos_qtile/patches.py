@@ -6,8 +6,10 @@ import copy
 import xcffib.xproto
 from libqtile import hook
 from libqtile.backend.base import Internal as QtileInternal, Window as QtileWindow
+from libqtile.backend.base.window import FloatStates
 from libqtile.backend.x11 import core as x11_core
-from libqtile.backend.x11.window import IconicState, NormalState, Window, XWindow, _Window
+from libqtile.backend.x11.window import IconicState, NormalState, Static as _X11Static, Window, XWindow, _Window
+from libqtile.config import ScreenRect
 from libqtile.group import _Group
 from libqtile.layout.floating import Floating
 from libqtile.core.manager import Qtile
@@ -145,6 +147,58 @@ def clear_focused_state(win):
         pass
 
 
+def clear_demands_attention_state(win):
+    """Strip _NET_WM_STATE_DEMANDS_ATTENTION from win's X11 _NET_WM_STATE if present."""
+    xwin = getattr(win, "window", None)
+    conn = getattr(getattr(getattr(win, "qtile", None), "core", None), "conn", None)
+    atom = _atom(conn, "_NET_WM_STATE_DEMANDS_ATTENTION")
+    if xwin is None or atom is None:
+        return
+    try:
+        state = list(xwin.get_property("_NET_WM_STATE", "ATOM", unpack=int) or ())
+        if atom not in state:
+            return
+        xwin.set_property("_NET_WM_STATE", [value for value in state if value != atom])
+    except Exception:
+        pass
+
+
+def _is_actively_focused(win) -> bool:
+    manager = getattr(win, "qtile", None)
+    if manager is None or getattr(manager, "current_window", None) is not win:
+        return False
+    return not getattr(win, "minimized", False) and not getattr(win, "hidden", False)
+
+
+def new_urgent_get(self):
+    return _Window._amos_urgent.fget(self)
+
+
+def new_urgent_set(self, value):
+    want = bool(value)
+    if want and _is_actively_focused(self):
+        want = False
+        clear_demands_attention_state(self)
+    was_urgent = bool(_Window._amos_urgent.fget(self))
+    _Window._amos_urgent.fset(self, want)
+    now_urgent = bool(_Window._amos_urgent.fget(self))
+    if now_urgent != was_urgent:
+        hook.fire("client_urgent_hint_changed", self)
+
+
+new_urgent = property(new_urgent_get, new_urgent_set)
+
+
+def new_update_hints(self):
+    was_hint_urgent = bool((getattr(self, "hints", None) or {}).get("urgent", False))
+    result = self._amos_update_hints()
+    now_hint_urgent = bool((getattr(self, "hints", None) or {}).get("urgent", False))
+    if was_hint_urgent and not now_hint_urgent and bool(getattr(self, "urgent", False)):
+        clear_demands_attention_state(self)
+        self.urgent = False
+    return result
+
+
 def new_can_steal_focus_get(self):
     if runtime.desktop.is_app_overlay(self):
         return False
@@ -156,6 +210,382 @@ def new_can_steal_focus_set(self, value):
 
 
 new_can_steal_focus = property(new_can_steal_focus_get, new_can_steal_focus_set)
+
+
+_MAXIMIZED_STATES = ("_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
+
+# EWMH _NET_WM_MOVERESIZE direction constants
+_MOVERESIZE_SIZE_TOPLEFT = 0
+_MOVERESIZE_SIZE_TOP = 1
+_MOVERESIZE_SIZE_TOPRIGHT = 2
+_MOVERESIZE_SIZE_RIGHT = 3
+_MOVERESIZE_SIZE_BOTTOMRIGHT = 4
+_MOVERESIZE_SIZE_BOTTOM = 5
+_MOVERESIZE_SIZE_BOTTOMLEFT = 6
+_MOVERESIZE_SIZE_LEFT = 7
+_MOVERESIZE_MOVE = 8
+_MOVERESIZE_CANCEL = 11
+
+
+def ensure_moveresize_supported(manager) -> None:
+    """Advertise _NET_WM_MOVERESIZE in _NET_SUPPORTED so Qt/CEF CSD apps use WM resize/move."""
+    core = getattr(manager, "core", None)
+    conn = getattr(core, "conn", None)
+    root = getattr(core, "_root", None)
+    atoms = getattr(conn, "atoms", None)
+    if root is None or atoms is None:
+        return
+    try:
+        atom = atoms["_NET_WM_MOVERESIZE"]
+        current = list(root.get_property("_NET_SUPPORTED", "ATOM", unpack=int) or ())
+        if atom not in current:
+            current.append(atom)
+            root.set_property("_NET_SUPPORTED", current)
+            flush = getattr(conn, "flush", None)
+            if callable(flush):
+                flush()
+    except Exception:
+        pass
+
+
+def _desktop_work_area_for_window(window):
+    dl = runtime.desktop.get_desktop_layout(window)
+    if dl is None:
+        return None
+    group = getattr(window, "group", None)
+    screen = getattr(group, "screen", None) if group is not None else None
+    if screen is None:
+        finder = getattr(getattr(window, "qtile", None), "find_closest_screen", None)
+        if callable(finder):
+            screen = finder(getattr(window, "x", 0), getattr(window, "y", 0))
+    if screen is None:
+        return None
+    rect = ScreenRect(
+        getattr(screen, "dx", getattr(screen, "x", 0)),
+        getattr(screen, "dy", getattr(screen, "y", 0)),
+        getattr(screen, "dwidth", getattr(screen, "width", 0)),
+        getattr(screen, "dheight", getattr(screen, "height", 0)),
+    )
+    return dl.work_area(rect)
+
+
+def new_reconfigure_floating(
+    self, x=None, y=None, w=None, h=None, new_float_state=FloatStates.FLOATING
+):
+    dl = runtime.desktop.get_desktop_layout(self)
+    if dl is not None and new_float_state == FloatStates.MAXIMIZED and h is not None:
+        area = _desktop_work_area_for_window(self)
+        if area is not None:
+            group = getattr(self, "group", None)
+            bw = getattr(getattr(group, "floating_layout", None), "max_border_width", 0)
+            max_h = max(1, area.height - 2 * bw)
+            h = min(h, max_h)
+    result = self._amos_reconfigure_floating(
+        x=x, y=y, w=w, h=h, new_float_state=new_float_state
+    )
+    if dl is not None:
+        if new_float_state == FloatStates.MAXIMIZED:
+            runtime.desktop.sync_ewmh_maximized_state(self, True)
+            runtime.desktop.sync_ewmh_hidden_state(self, False)
+        elif new_float_state == FloatStates.MINIMIZED:
+            runtime.desktop.sync_ewmh_hidden_state(self, True)
+        elif new_float_state == FloatStates.FLOATING:
+            runtime.desktop.sync_ewmh_maximized_state(self, False)
+            runtime.desktop.sync_ewmh_hidden_state(self, False)
+    return result
+
+
+def new_restore_float_state(self):
+    if runtime.desktop.get_desktop_layout(self) is None:
+        return self._amos_restore_float_state()
+    area = _desktop_work_area_for_window(self)
+    if area is not None:
+        x, y, w, h = runtime.desktop.compute_desktop_restore_geometry(self, area)
+        self.x, self.y, self.width, self.height = x, y, w, h
+        self.base_x, self.base_y, self.base_width, self.base_height = x, y, w, h
+        self.saved_float_state = FloatStates.FLOATING
+        self._reconfigure_floating(x=x, y=y, w=w, h=h, new_float_state=FloatStates.FLOATING)
+        return
+    if self.saved_float_state == FloatStates.NOT_FLOATING:
+        self.saved_float_state = FloatStates.FLOATING
+    return self._amos_restore_float_state()
+
+
+def new_update_state(self):
+    self._amos_update_state()
+    if getattr(self, "_amos_syncing_ewmh_state", False):
+        return
+    if runtime.desktop.get_desktop_layout(self) is None:
+        return
+    if (
+        not getattr(self, "floating", False)
+        or getattr(self, "fullscreen", False)
+        or getattr(self, "minimized", False)
+    ):
+        return
+    xwin = getattr(self, "window", None)
+    get_state = getattr(xwin, "get_net_wm_state", None)
+    if not callable(get_state):
+        return
+    try:
+        states = get_state() or ()
+    except Exception:
+        return
+    want_max = all(atom in states for atom in _MAXIMIZED_STATES)
+    if bool(getattr(self, "maximized", False)) != want_max:
+        self.maximized = want_max
+
+
+def _cancel_desktop_moveresize(manager) -> bool:
+    if manager is None or getattr(manager, "_amos_moveresize", None) is None:
+        return False
+    session = manager._amos_moveresize
+    manager._amos_moveresize = None
+    core = getattr(manager, "core", None)
+    ungrab = getattr(core, "ungrab_pointer", None)
+    if callable(ungrab):
+        try:
+            ungrab()
+        except Exception:
+            pass
+    win = session.get("window")
+    if win is not None and getattr(win, "_float_state", None) == FloatStates.FLOATING:
+        win.base_x = win.x
+        win.base_y = win.y
+        win.base_width = win.width
+        win.base_height = win.height
+        win.saved_float_state = FloatStates.FLOATING
+    runtime.desktop.publish_desktop_dock(manager)
+    return True
+
+
+def _start_desktop_moveresize(window, x_root: int, y_root: int, direction: int) -> bool:
+    manager = getattr(window, "qtile", None)
+    if manager is None or getattr(window, "fullscreen", False):
+        return False
+    if direction == _MOVERESIZE_CANCEL:
+        return _cancel_desktop_moveresize(manager)
+    if direction not in (
+        _MOVERESIZE_SIZE_TOPLEFT,
+        _MOVERESIZE_SIZE_TOP,
+        _MOVERESIZE_SIZE_TOPRIGHT,
+        _MOVERESIZE_SIZE_RIGHT,
+        _MOVERESIZE_SIZE_BOTTOMRIGHT,
+        _MOVERESIZE_SIZE_BOTTOM,
+        _MOVERESIZE_SIZE_BOTTOMLEFT,
+        _MOVERESIZE_SIZE_LEFT,
+        _MOVERESIZE_MOVE,
+    ):
+        return False
+
+    area = _desktop_work_area_for_window(window)
+    if getattr(window, "maximized", False):
+        old_w = max(1, int(getattr(window, "width", 1) or 1))
+        old_x = int(getattr(window, "x", 0) or 0)
+        ratio = max(0.05, min(0.95, (x_root - old_x) / old_w))
+        window.maximized = False
+        if direction == _MOVERESIZE_MOVE and area is not None:
+            new_w = int(getattr(window, "width", old_w) or old_w)
+            new_x = int(x_root - ratio * new_w)
+            new_x = max(area.x - new_w + 80, min(new_x, area.x + area.width - 80))
+            new_y = max(area.y, min(y_root - 24, area.y + area.height - 60))
+            window.tweak_float(x=new_x, y=new_y)
+    elif not getattr(window, "floating", False):
+        window.enable_floating()
+
+    group = getattr(window, "group", None)
+    if group is not None and callable(getattr(group, "focus", None)):
+        group.focus(window, warp=False)
+    if callable(getattr(window, "bring_to_front", None)):
+        window.bring_to_front()
+    runtime.desktop.raise_static_docks(manager)
+
+    manager._amos_moveresize = {
+        "window": window,
+        "direction": direction,
+        "start_x": int(x_root),
+        "start_y": int(y_root),
+        "orig_x": int(getattr(window, "x", 0) or 0),
+        "orig_y": int(getattr(window, "y", 0) or 0),
+        "orig_w": max(1, int(getattr(window, "width", 1) or 1)),
+        "orig_h": max(1, int(getattr(window, "height", 1) or 1)),
+        "area": area,
+    }
+    core = getattr(manager, "core", None)
+    grab = getattr(core, "grab_pointer", None)
+    if callable(grab):
+        grab()
+    return True
+
+
+def _apply_desktop_moveresize_motion(manager, x: int, y: int) -> bool:
+    session = getattr(manager, "_amos_moveresize", None)
+    if session is None:
+        return False
+    win = session["window"]
+    if win is None or getattr(win, "wid", None) not in (getattr(manager, "windows_map", None) or {}):
+        _cancel_desktop_moveresize(manager)
+        return True
+    direction = session["direction"]
+    dx = int(x) - session["start_x"]
+    dy = int(y) - session["start_y"]
+    ox, oy, ow, oh = session["orig_x"], session["orig_y"], session["orig_w"], session["orig_h"]
+    area = session.get("area")
+
+    if direction == _MOVERESIZE_MOVE:
+        nx = ox + dx
+        ny = oy + dy
+        if area is not None:
+            ny = max(area.y, min(ny, area.y + area.height - 48))
+        win.tweak_float(x=nx, y=ny)
+        return True
+
+    hints = getattr(win, "hints", None) or {}
+    min_w = max(160, int(hints.get("min_width") or 0)) if isinstance(hints, dict) else 160
+    min_h = max(120, int(hints.get("min_height") or 0)) if isinstance(hints, dict) else 120
+    max_w = int(hints.get("max_width") or 0) if isinstance(hints, dict) else 0
+    max_h = int(hints.get("max_height") or 0) if isinstance(hints, dict) else 0
+
+    nx, ny, nw, nh = ox, oy, ow, oh
+    from_left = direction in (_MOVERESIZE_SIZE_TOPLEFT, _MOVERESIZE_SIZE_LEFT, _MOVERESIZE_SIZE_BOTTOMLEFT)
+    from_right = direction in (_MOVERESIZE_SIZE_TOPRIGHT, _MOVERESIZE_SIZE_RIGHT, _MOVERESIZE_SIZE_BOTTOMRIGHT)
+    from_top = direction in (_MOVERESIZE_SIZE_TOPLEFT, _MOVERESIZE_SIZE_TOP, _MOVERESIZE_SIZE_TOPRIGHT)
+    from_bottom = direction in (_MOVERESIZE_SIZE_BOTTOMLEFT, _MOVERESIZE_SIZE_BOTTOM, _MOVERESIZE_SIZE_BOTTOMRIGHT)
+
+    if from_right:
+        nw = ow + dx
+        if max_w > 0:
+            nw = min(nw, max_w)
+        nw = max(min_w, nw)
+    elif from_left:
+        nw = ow - dx
+        if max_w > 0:
+            nw = min(nw, max_w)
+        nw = max(min_w, nw)
+        nx = ox + (ow - nw)
+
+    if from_bottom:
+        nh = oh + dy
+        if max_h > 0:
+            nh = min(nh, max_h)
+        if area is not None:
+            nh = min(nh, max(min_h, area.y + area.height - ny))
+        nh = max(min_h, nh)
+    elif from_top:
+        nh = oh - dy
+        if max_h > 0:
+            nh = min(nh, max_h)
+        nh = max(min_h, nh)
+        ny = oy + (oh - nh)
+        if area is not None and ny < area.y:
+            nh = max(min_h, (oy + oh) - area.y)
+            ny = (oy + oh) - nh
+
+    win.tweak_float(x=nx, y=ny, w=nw, h=nh)
+    return True
+
+
+def new_static_grab_click(self):
+    if getattr(self, "name", None) == "quickshell":
+        return
+    return self._amos_static_grab_click()
+
+
+def new_process_button_motion(self, x: int, y: int) -> None:
+    if _apply_desktop_moveresize_motion(self, x, y):
+        return
+    return self._amos_process_button_motion(x, y)
+
+
+def new_process_button_release(self, button_code: int, modmask: int) -> bool:
+    if _cancel_desktop_moveresize(self):
+        return True
+    return self._amos_process_button_release(button_code, modmask)
+
+
+def new_handle_ClientMessage(self, event):
+    dl = runtime.desktop.get_desktop_layout(self)
+    if dl is not None:
+        conn = getattr(getattr(getattr(self, "qtile", None), "core", None), "conn", None)
+        atoms = getattr(conn, "atoms", None)
+        if atoms is not None:
+            opcode = event.type
+            data32 = event.data.data32
+            if atoms["_NET_WM_MOVERESIZE"] == opcode:
+                _start_desktop_moveresize(self, data32[0], data32[1], data32[2])
+                return
+            if atoms["WM_CHANGE_STATE"] == opcode:
+                req = data32[0]
+                if req == IconicState:
+                    runtime.desktop.minimize_desktop_window(self)
+                    runtime.desktop.publish_desktop_dock(self.qtile)
+                    return
+                if req == NormalState:
+                    if getattr(self, "minimized", False):
+                        runtime.desktop.restore_desktop_window(self)
+                        if self.group is not None:
+                            self.group.focus(self, False)
+                        if getattr(self, "floating", False):
+                            self.bring_to_front()
+                        runtime.desktop.raise_static_docks(self.qtile)
+                        runtime.desktop.publish_desktop_dock(self.qtile)
+                    return
+            if atoms["_NET_WM_STATE"] == opcode:
+                result = self._amos_handle_ClientMessage(event)
+                self.update_state()
+                runtime.desktop.publish_desktop_dock(self.qtile)
+                return result
+    return self._amos_handle_ClientMessage(event)
+
+
+def new_handle_ConfigureRequest(self, event):
+    if runtime.desktop.get_desktop_layout(self) is None or not getattr(self, "floating", False):
+        return self._amos_handle_ConfigureRequest(event)
+    if getattr(self, "minimized", False):
+        return False
+    if (
+        getattr(self.qtile, "_drag", None) and self.qtile.current_window == self
+    ) or (
+        getattr(self.qtile, "_amos_moveresize", None)
+        and self.qtile._amos_moveresize.get("window") is self
+    ):
+        return
+    cw = xcffib.xproto.ConfigWindow
+    width = event.width if event.value_mask & cw.Width else self.width
+    height = event.height if event.value_mask & cw.Height else self.height
+    x = event.x if event.value_mask & cw.X else self.x
+    y = event.y if event.value_mask & cw.Y else self.y
+
+    area = _desktop_work_area_for_window(self)
+    if area is not None:
+        if getattr(self, "maximized", False):
+            # Client resized itself smaller than the work area -> cleanly exit maximized state.
+            if width < area.width - 16 or height < area.height - 16:
+                self._float_state = FloatStates.FLOATING
+                runtime.desktop.sync_ewmh_maximized_state(self, False)
+                x, y, width, height = runtime.desktop.clamp_desktop_window_geometry(
+                    x, y, width, height, area
+                )
+            else:
+                x, y = area.x, area.y
+                width = min(width, area.width)
+                height = min(height, area.height)
+        elif (
+            y < area.y
+            or y + height > area.y + area.height
+            or (width >= area.width - 4 and height >= area.height - 4)
+        ):
+            x, y, width, height = runtime.desktop.clamp_desktop_window_geometry(
+                x, y, width, height, area
+            )
+
+    if self.group and self.group.screen:
+        self.place(x, y, width, height, self.borderwidth, self.bordercolor)
+    if getattr(self, "_float_state", None) == FloatStates.FLOATING:
+        self.base_x, self.base_y, self.base_width, self.base_height = x, y, width, height
+        self.saved_float_state = FloatStates.FLOATING
+    self.update_state()
+    return False
 
 
 def new_focus(self, warp=True):
@@ -172,6 +602,14 @@ def new_focus(self, warp=True):
         except Exception:
             old_wid = None
     result = self._amos_focus(warp)
+    if (
+        runtime.desktop.get_desktop_layout(self) is not None
+        and getattr(self, "floating", False)
+        and not getattr(self, "fullscreen", False)
+        and callable(getattr(self, "bring_to_front", None))
+    ):
+        self.bring_to_front()
+        runtime.desktop.raise_static_docks(manager)
     dedup_focused_state(self)
     current_wid = getattr(getattr(self, "window", None), "wid", getattr(self, "wid", None))
     if old_wid is not None and old_wid != current_wid and root is not None:
@@ -538,12 +976,17 @@ def reconcile_floating(window, group, state):
             window.hide()
         state["preserve_floating"].add(window.wid)
         return
+    dl = runtime.desktop.get_desktop_layout(window)
+    work_tuple = runtime.screen_work_area(screen)
+    if dl is not None:
+        wa = dl.work_area(ScreenRect(*work_tuple))
+        work_tuple = (wa.x, wa.y, wa.width, wa.height)
     if window.fullscreen or window.maximized:
         if window.fullscreen:
             rectangle, previous = runtime.screen_rect(screen), saved["screen"]
             border = group.floating_layout.fullscreen_border_width
         else:
-            rectangle, previous = runtime.screen_work_area(screen), saved["work_area"]
+            rectangle, previous = work_tuple, saved["work_area"]
             border = group.floating_layout.max_border_width
         if rectangle == previous and not hidden:
             state["preserve_floating"].add(window.wid)
@@ -552,7 +995,7 @@ def reconcile_floating(window, group, state):
         # Keep the float mode, saved base geometry and stacking unchanged.
         window.x, window.y = x, y
         window.width, window.height = max(1, width - 2 * border), max(1, height - 2 * border)
-    elif runtime.screen_rect(screen) == saved["screen"] and not hidden:
+    elif runtime.screen_rect(screen) == saved["screen"] and not hidden and dl is None:
         state["preserve_floating"].add(window.wid)
         return
     else:
@@ -561,8 +1004,16 @@ def reconcile_floating(window, group, state):
         if previous is not None:
             x += screen.x - previous[0]
             y += screen.y - previous[1]
-        window.x = max(screen.dx, min(x, screen.dx + screen.dwidth - width))
-        window.y = max(screen.dy, min(y, screen.dy + screen.dheight - height))
+        if dl is not None:
+            wx, wy, ww, wh = work_tuple
+            window.x, window.y, window.width, window.height = (
+                runtime.desktop.clamp_desktop_window_geometry(
+                    x, y, width, height, ScreenRect(wx, wy, ww, wh)
+                )
+            )
+        else:
+            window.x = max(screen.dx, min(x, screen.dx + screen.dwidth - width))
+            window.y = max(screen.dy, min(y, screen.dy + screen.dheight - height))
     window.float_x = window.x - screen.x
     window.float_y = window.y - screen.y
 
@@ -675,6 +1126,29 @@ def floating_configure(self, window, screen_rect):
             and getattr(manager, "_state", None)):
         # Membership was reattached without unmapping; native final layout may observe it.
         return
+    dl = runtime.desktop.get_desktop_layout(window)
+    if dl is not None:
+        screen_rect = dl.work_area(screen_rect)
+        dragging = (
+            (getattr(manager, "_drag", None) and getattr(manager, "current_window", None) is window)
+            or (
+                getattr(manager, "_amos_moveresize", None)
+                and manager._amos_moveresize.get("window") is window
+            )
+        )
+        if (
+            not dragging
+            and not getattr(window, "maximized", False)
+            and not getattr(window, "fullscreen", False)
+            and not getattr(window, "minimized", False)
+            and not any(m.compare(window) for m in getattr(self, "no_reposition_rules", ()))
+            and getattr(window, "float_x", None) is not None
+            and getattr(window, "float_y", None) is not None
+        ):
+            cx, cy, cw, ch = runtime.desktop.clamp_desktop_window_geometry(
+                window.x, window.y, window.width, window.height, screen_rect
+            )
+            window.x, window.y, window.width, window.height = cx, cy, cw, ch
     return Floating._amos_configure(self, window, screen_rect)
 
 
@@ -802,6 +1276,36 @@ def install(manager):
         if not hasattr(_Window, "_amos_can_steal_focus"):
             _Window._amos_can_steal_focus = _Window.can_steal_focus
         _Window.can_steal_focus = new_can_steal_focus
+        if not hasattr(_Window, "_amos_urgent"):
+            _Window._amos_urgent = _Window.urgent
+        _Window.urgent = new_urgent
+        if not hasattr(_Window, "_amos_update_hints"):
+            _Window._amos_update_hints = _Window.update_hints
+        _Window.update_hints = new_update_hints
+        if not hasattr(_Window, "_amos_update_state"):
+            _Window._amos_update_state = _Window.update_state
+        _Window.update_state = new_update_state
+        if not hasattr(Window, "_amos_handle_ClientMessage"):
+            Window._amos_handle_ClientMessage = Window.handle_ClientMessage
+        Window.handle_ClientMessage = new_handle_ClientMessage
+        if not hasattr(Window, "_amos_handle_ConfigureRequest"):
+            Window._amos_handle_ConfigureRequest = Window.handle_ConfigureRequest
+        Window.handle_ConfigureRequest = new_handle_ConfigureRequest
+        if not hasattr(Window, "_amos_reconfigure_floating"):
+            Window._amos_reconfigure_floating = Window._reconfigure_floating
+        Window._reconfigure_floating = new_reconfigure_floating
+        if not hasattr(Window, "_amos_restore_float_state"):
+            Window._amos_restore_float_state = Window.restore_float_state
+        Window.restore_float_state = new_restore_float_state
+        if not hasattr(_X11Static, "_amos_static_grab_click"):
+            _X11Static._amos_static_grab_click = _X11Static._grab_click
+        _X11Static._grab_click = new_static_grab_click
+        if not hasattr(Qtile, "_amos_process_button_motion"):
+            Qtile._amos_process_button_motion = Qtile.process_button_motion
+        Qtile.process_button_motion = new_process_button_motion
+        if not hasattr(Qtile, "_amos_process_button_release"):
+            Qtile._amos_process_button_release = Qtile.process_button_release
+        Qtile.process_button_release = new_process_button_release
         if not hasattr(Qtile, "_process_screens_unpatched"):
             Qtile._process_screens_unpatched = Qtile._process_screens
         Qtile._process_screens = process_screens

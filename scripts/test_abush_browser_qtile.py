@@ -77,10 +77,10 @@ class QtileConfigTest(unittest.TestCase):
             self.assertIsNone(group.layout)
             screen = config.screens[0]
             self.assertIsNone(screen.top)
-            self.assertIsNone(screen.bottom)
             self.assertIsNone(screen.left)
             self.assertIsNone(screen.right)
             desktop = fixture.module("desktop")
+            self.assertIsInstance(screen.bottom, desktop.ResponsiveBottomGap)
             self.assertFalse(hasattr(desktop, "show_browser_tabs"))
             self.assertFalse(hasattr(desktop, "initialize_browser_tabs"))
             c_keys = {

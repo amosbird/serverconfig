@@ -87,14 +87,25 @@ class QtileScratchpadTest(unittest.TestCase):
         self.assertIn('run "qs-tray-ready" qs-tray wait-ready', startup)
         self.assertLess(
             startup.index('run "qs-tray-ready" qs-tray wait-ready'),
-            startup.index('run_fish_bg "copyq"'),
+            startup.index('run "copyq" systemctl --user start copyq.service'),
+        )
+        self.assertLess(
+            startup.index('run "qs-tray-ready" qs-tray wait-ready'),
+            startup.index('run "flameshot" systemctl --user start flameshot.service'),
         )
         self.assertNotRegex(startup, r"(?<![-\w])tray\.service\b")
         unit = (ROOT / "systemd/qs-tray.service").read_text()
         self.assertIn("ExecStart=/home/amos/scripts/qs-tray run", unit)
         self.assertIn("Restart=always", unit)
+        for name, exec_path in (("copyq.service", "/usr/bin/copyq"),
+                                ("flameshot.service", "/usr/bin/flameshot")):
+            svc = (ROOT / "systemd" / name).read_text()
+            self.assertIn(f"ExecStart={exec_path}", svc)
+            self.assertIn("Restart=on-failure", svc)
         restore = (ROOT / "restore.sh").read_text()
         self.assertIn("systemd/qs-tray.service", restore)
+        self.assertIn("systemd/copyq.service", restore)
+        self.assertIn("systemd/flameshot.service", restore)
         self.assertIn('"$HOME/.config/systemd/user/tray.service"', restore)
         self.assertFalse((ROOT / "scripts/tray").exists())
         self.assertFalse((ROOT / ".stalonetrayrc").exists())

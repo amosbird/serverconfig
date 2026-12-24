@@ -708,9 +708,10 @@ class QtileConfigTest(unittest.TestCase):
             bindings = fixture.module("bindings")
             desktop = fixture.module("desktop")
 
-            # Group "2" stays on max layout for WeCom multi-window suite.
+            # Group "2" uses per-workspace DesktopLayout for WeCom + Meeting suite.
             group_2_def = next(group for group in config.groups if group.name == "2")
-            self.assertEqual(group_2_def.layout, "max")
+            self.assertEqual(group_2_def.layout, "desktop")
+            self.assertEqual([ly.name for ly in group_2_def.layouts], ["desktop"])
 
             # Wemeet hotkeys are removed; Ctrl+Alt+2 activates WeCom; Ctrl+Alt+Shift+2 moves to "2".
             self.assertFalse(any(
@@ -799,12 +800,42 @@ class QtileConfigTest(unittest.TestCase):
             self.assertIs(group_2.current_window, main)
             self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
 
-            # 3. Already on group "2" with WeDrive focused: preserves active sub-window, no spawn.
+            # 3. Switching from another group ("h") to group "2" preserves active sub-window.
             fixture.manager.trace.clear()
             doc.focus()
+            sent_events = []
+            main.window.wid = main.wid
+            main.window.send_event = lambda ev, mask=0: sent_events.append((ev, mask))
+            fixture.manager.core.conn = SimpleNamespace(
+                atoms={bindings._WECOM_NEXT_UNREAD_ATOM: 777},
+                flush=mock.Mock(),
+            )
             activate(fixture.manager)
             self.assertIs(group_2.current_window, doc)
+            self.assertEqual(sent_events, [])
             self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+
+            # 4. Already on group "2" with sub-window focused: returns focus to main window
+            #    without jumping unread yet.
+            fixture.manager.current_screen.set_group(group_2)
+            doc.focus()
+            activate(fixture.manager)
+            self.assertIs(group_2.current_window, main)
+            self.assertEqual(sent_events, [])
+
+            # 5. Already on group "2" with main window focused: sends _AMOS_WECOM_NEXT_UNREAD
+            #    ClientMessage directly to main window (no synthetic key events).
+            activate(fixture.manager)
+            self.assertEqual(len(sent_events), 1)
+            msg_ev, msg_mask = sent_events[0]
+            self.assertEqual(msg_ev.format, 32)
+            self.assertEqual(msg_ev.window, main.window.wid)
+            self.assertEqual(msg_ev.type, 777)
+            self.assertEqual(
+                list(msg_ev.data.data32), [bindings._WECOM_NEXT_UNREAD_MAGIC, 0, 0, 0, 0]
+            )
+            self.assertEqual(msg_mask, 0)
+            fixture.manager.core.conn.flush.assert_called_once_with()
             self.assertEqual(desktop.WECOM_GROUP, "2")
 
     def test_wechat_ctrl_alt_3_workspace_rules_and_focus_or_spawn(self):
@@ -814,9 +845,10 @@ class QtileConfigTest(unittest.TestCase):
             bindings = fixture.module("bindings")
             desktop = fixture.module("desktop")
 
-            # Group "3" uses max layout for WeChat and its mini-program windows.
+            # Group "3" uses per-workspace DesktopLayout for WeChat + mini-program windows.
             group_3_def = next(group for group in config.groups if group.name == "3")
-            self.assertEqual(group_3_def.layout, "max")
+            self.assertEqual(group_3_def.layout, "desktop")
+            self.assertEqual([ly.name for ly in group_3_def.layouts], ["desktop"])
 
             # Ctrl+Alt+3 activates WeChat; Ctrl+Alt+Shift+3 moves windows to group "3".
             ctrl_alt_3 = [
@@ -1220,6 +1252,632 @@ class QtileConfigTest(unittest.TestCase):
             activate = bindings.focus_or_spawn_wecom().args[0]
             activate(mgr)
             self.assertEqual(seen_before_toscreen, [main])
+
+    def test_per_workspace_desktop_layout_work_area_maximize_cycling_and_auto_float(self):
+        import json
+        import tempfile
+        from libqtile.backend.base.window import FloatStates
+        from libqtile.config import ScreenRect
+
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+            runtime = fixture.module("runtime")
+
+            # Screens use idempotent ResponsiveBottomGap (0 X11 bar windows; 68px on 4K, 34px on 1080p).
+            self.assertIsNone(config.screens[0].top)
+            self.assertIsInstance(config.screens[0].bottom, desktop.ResponsiveBottomGap)
+            gap_4k = desktop.ResponsiveBottomGap(desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
+            fake_4k = SimpleNamespace(x=0, y=0, dx=0, dy=0, width=3840, height=2160, dwidth=3840, dheight=2160, top=None, bottom=gap_4k, left=None, right=None)
+            gap_4k._configure(mgr, fake_4k)
+            self.assertEqual(gap_4k.size, desktop.DESKTOP_DOCK_RESERVE)
+            self.assertEqual(gap_4k.fullsize, 68)
+            gap_1080 = desktop.ResponsiveBottomGap(desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
+            fake_1080 = SimpleNamespace(x=0, y=0, dx=0, dy=0, width=1920, height=1080, dwidth=1920, dheight=1080, top=None, bottom=gap_1080, left=None, right=None)
+            gap_1080._configure(mgr, fake_1080)
+            self.assertEqual(gap_1080.size, desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
+            self.assertEqual(gap_1080.fullsize, 34)
+
+            # Declarative per-workspace modes build distinct layout stacks.
+            self.assertEqual([ly.name for ly in desktop.build_workspace_layouts("tiling")],
+                             ["monadtall", "max"])
+            self.assertEqual([ly.name for ly in desktop.build_workspace_layouts("max")],
+                             ["max", "monadtall"])
+            dl_stack = desktop.build_workspace_layouts("desktop")
+            self.assertEqual([ly.name for ly in dl_stack], ["desktop"])
+            self.assertEqual(dl_stack[0].bottom_reserve, 0)
+            explicit_dl = desktop.DesktopLayout(bottom_reserve=desktop.DESKTOP_DOCK_RESERVE)
+            self.assertEqual(
+                explicit_dl.work_area(ScreenRect(0, 0, 3840, 2160)),
+                ScreenRect(0, 0, 3840, 2160 - desktop.DESKTOP_DOCK_RESERVE),
+            )
+            # 1x (1080p) screen automatically scales reserve down to 34px logical taskbar height.
+            self.assertEqual(
+                explicit_dl.work_area(ScreenRect(0, 0, 1920, 1080)),
+                ScreenRect(0, 0, 1920, 1080 - desktop.DESKTOP_DOCK_LOGICAL_HEIGHT),
+            )
+
+            # Attach DesktopLayout to group "2" and MonadTall-like layout to group "h".
+            g2 = mgr.groups_map["2"]
+            g2.layout = desktop.DesktopLayout(bottom_reserve=desktop.DESKTOP_DOCK_RESERVE).clone(g2)
+            g2.floating_layout = config.floating_layout
+            gh = mgr.groups_map["h"]
+            gh.floating_layout = config.floating_layout
+            mgr.screens[1].set_group(gh)
+            mgr.screens[0].set_group(g2)
+
+            # 1. Maximizing on a DesktopLayout group clamps height above effective reserve (46 on 1080p).
+            class _DeskFakeWindow(FakeWindow):
+                @property
+                def minimized(self):
+                    return self._float_state == FloatStates.MINIMIZED
+
+                @minimized.setter
+                def minimized(self, do_minimize):
+                    if do_minimize:
+                        if self._float_state != FloatStates.MINIMIZED:
+                            self._reconfigure_floating(new_float_state=FloatStates.MINIMIZED)
+                    elif self._float_state == FloatStates.MINIMIZED:
+                        self.floating = False
+
+            def bind_reconf(win):
+                def _raw_reconf(x=None, y=None, w=None, h=None, new_float_state=FloatStates.FLOATING):
+                    if new_float_state != FloatStates.MINIMIZED:
+                        if x is not None:
+                            win.x = x
+                        if y is not None:
+                            win.y = y
+                        if w is not None:
+                            win.width = w
+                        if h is not None:
+                            win.height = h
+                    win._float_state = new_float_state
+                    if new_float_state == FloatStates.MINIMIZED:
+                        win.hidden = True
+                win._float_state = FloatStates.FLOATING
+                win._amos_reconfigure_floating = _raw_reconf
+                win._reconfigure_floating = lambda *a, **kw: patches.new_reconfigure_floating(
+                    win, *a, **kw
+                )
+                win._amos_restore_float_state = lambda: _raw_reconf(
+                    win.base_x, win.base_y, win.base_width, win.base_height, FloatStates.FLOATING
+                )
+                win.restore_float_state = lambda: patches.new_restore_float_state(win)
+                win.tweak_float = lambda x=None, y=None, w=None, h=None: _raw_reconf(
+                    x=x, y=y, w=w, h=h, new_float_state=FloatStates.FLOATING
+                )
+                win.enable_floating = mock.Mock(
+                    side_effect=lambda: _raw_reconf(new_float_state=FloatStates.FLOATING)
+                )
+                win.bring_to_front = mock.Mock()
+                return win
+
+            expected_max_h = 1080 - desktop.DESKTOP_DOCK_LOGICAL_HEIGHT
+            wecom = bind_reconf(_DeskFakeWindow(mgr, wid=701, group="2", name="企业微信"))
+            wecom.floating = True
+            wecom.get_wm_class = lambda: ("WeCom", "wecom")
+            wecom.get_wm_type = lambda: "normal"
+            wecom.hints = {"input": 1, "min_width": 600, "min_height": 400}
+            wecom._amos_update_state = mock.Mock()
+            net_states = ["_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT"]
+            wecom.window.get_net_wm_state = lambda: list(net_states)
+
+            patches.new_update_state(wecom)
+            self.assertTrue(wecom.maximized)
+            self.assertEqual((wecom.width, wecom.height), (1920, expected_max_h))
+
+            net_states.clear()
+            patches.new_update_state(wecom)
+            self.assertFalse(wecom.maximized)
+            self.assertEqual((wecom.width, wecom.height), (777, 555))
+
+            # Unmaximizing a window that started full-screen shrinks to a clean centered window
+            # and never drops back to NOT_FLOATING.
+            wecom.base_x, wecom.base_y, wecom.base_width, wecom.base_height = 0, 0, 1920, 1080
+            wecom.saved_float_state = FloatStates.NOT_FLOATING
+            wecom._float_state = FloatStates.MAXIMIZED
+            wecom.maximized = False
+            self.assertTrue(wecom.floating)
+            self.assertLess(wecom.width, 1920)
+            self.assertLess(wecom.height, expected_max_h)
+            self.assertGreaterEqual(wecom.width, 600)
+            self.assertGreaterEqual(wecom.height, 400)
+
+            # 2. Focus raises floating windows on DesktopLayout groups.
+            meeting = bind_reconf(_DeskFakeWindow(mgr, wid=702, group="2", name="企业微信会议"))
+            meeting.floating = True
+            meeting.get_wm_class = lambda: ("libwemeet.so", "libwemeet.so")
+            meeting.get_wm_type = lambda: "normal"
+            meeting.hints = {"input": 1, "min_width": 500, "min_height": 360}
+            meeting._amos_focus = mock.Mock()
+            patches.new_focus(meeting, warp=False)
+            meeting.bring_to_front.assert_called_once_with()
+
+            # 3. DesktopLayout.next() / previous() skips non-interactive toasts, includes pinned windows.
+            toast = _DeskFakeWindow(mgr, wid=703, group="2", name="企业微信")
+            toast.get_wm_class = lambda: ("WeCom", "wecom")
+            toast.get_wm_type = lambda: "normal"
+            toast.hints = {"input": 0}
+            pinned_pip = _DeskFakeWindow(mgr, wid=705, group="2", name="会议画中画")
+            pinned_pip.get_wm_class = lambda: ("libwemeet.so", "libwemeet.so")
+            pinned_pip.get_wm_type = lambda: "normal"
+            pinned_pip.hints = {"input": 1}
+            pinned_pip.window.get_net_wm_state = lambda: ["_NET_WM_STATE_STAYS_ON_TOP"]
+            g2.current_window = wecom
+            g2.focus = mock.Mock(side_effect=lambda w, warp=True: setattr(g2, "current_window", w))
+            g2.layout.next()
+            self.assertIs(g2.current_window, meeting)
+            g2.layout.previous()
+            self.assertIs(g2.current_window, wecom)
+
+            # 4. Cross-workspace auto-float / auto-unfloat on group_window_add.
+            term = FakeWindow(mgr, wid=704, group="h", name="local")
+            term.floating = False
+            term.fullscreen = False
+            term.get_wm_class = lambda: ("kitty", "kitty")
+            term.get_wm_type = lambda: "normal"
+            runtime.on_group_window_add(g2, term)
+            self.assertTrue(getattr(term, "_amos_desktop_auto_float", False))
+            term.floating = True
+            runtime.on_group_window_add(gh, term)
+            self.assertFalse(getattr(term, "_amos_desktop_auto_float", False))
+            self.assertFalse(term.floating)
+
+            # 5. Dock state builder includes pinned interactive windows, filters toasts, sets group_label,
+            #    and resolves icons for WeChatAppEx / unknown-class windows without NameError.
+            wmpf_win = _DeskFakeWindow(mgr, wid=706, group="2", name="小程序")
+            wmpf_win.get_wm_class = lambda: ("com.tencent.wechatappex", "WeChatAppEx")
+            wmpf_win.get_wm_type = lambda: "normal"
+            wmpf_win.get_pid = lambda: 4242
+            wmpf_win.hints = {"input": 1}
+            misc_win = _DeskFakeWindow(mgr, wid=707, group="2", name="Terminal")
+            misc_win.get_wm_class = lambda: ("kitty", "kitty")
+            misc_win.get_wm_type = lambda: "normal"
+            misc_win.get_pid = lambda: 4243
+            misc_win.hints = {"input": 1}
+
+            with mock.patch.object(
+                desktop,
+                "_read_proc_exe",
+                side_effect=lambda pid: (
+                    "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx"
+                    if pid == 4242 else "/usr/bin/kitty"
+                ),
+            ):
+                dock_state = desktop.build_desktop_dock_state(mgr)
+                self.assertEqual(len(dock_state["screens"]), 2)
+                s0 = dock_state["screens"][0]
+                self.assertTrue(s0["visible"])
+                self.assertEqual(s0["group"], "2")
+                self.assertEqual(s0["group_name"], "企业微信")
+                self.assertEqual(s0["group_label"], "企业微信")
+                self.assertEqual(s0["mode"], "desktop")
+                self.assertEqual(s0["bottom_reserve"], desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
+                self.assertEqual([w["wid"] for w in s0["windows"]], [701, 702, 705, 706, 707])
+                self.assertTrue(s0["windows"][0]["focused"])
+                # Global V1 bar is also visible on tiling workspaces with semantic name & icon.
+                s1 = dock_state["screens"][1]
+                self.assertTrue(s1["visible"])
+                self.assertEqual(s1["group"], "h")
+                self.assertEqual(s1["group_name"], "Home")
+                self.assertEqual(s1["group_icon_kind"], "home")
+                self.assertEqual(s1["mode"], "tiling")
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    import socket as _socket
+                    from libqtile.backend.base import Static as QtileStatic
+
+                    dock_file = pathlib.Path(tmp) / "dock.json"
+                    sock_file = pathlib.Path(tmp) / "dock.sock"
+                    recv_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_DGRAM)
+                    recv_sock.bind(str(sock_file))
+                    recv_sock.settimeout(1.0)
+                    try:
+                        # Synchronous Static dock hide/unhide prevents lingering remnants on fullscreen.
+                        class _FakeStatic(QtileStatic):
+                            wid = 9999
+                            def bring_to_front(self): pass
+                            def hide(self): self.hidden = True
+                            def unhide(self): self.hidden = False
+                            def kill(self): pass
+                            def place(self, *a, **kw): pass
+
+                        static_dock = object.__new__(_FakeStatic)
+                        static_dock.name = "quickshell"
+                        static_dock.screen = mgr.screens[0]
+                        static_dock.hidden = False
+                        static_dock.hide = mock.Mock(
+                            side_effect=lambda: setattr(static_dock, "hidden", True)
+                        )
+                        static_dock.unhide = mock.Mock(
+                            side_effect=lambda: setattr(static_dock, "hidden", False)
+                        )
+                        mgr.windows_map[9999] = static_dock
+
+                        desktop.publish_desktop_dock(mgr, path=dock_file, socket_path=sock_file)
+                        self.assertTrue(dock_file.exists())
+                        loaded = json.loads(dock_file.read_text(encoding="utf-8"))
+                        self.assertEqual(loaded, dock_state)
+                        dgram = json.loads(recv_sock.recv(65536).decode("utf-8"))
+                        self.assertEqual(dgram, dock_state)
+                        static_dock.hide.assert_not_called()
+
+                        # Fullscreen window on screen 0 hides Static bar synchronously.
+                        wecom.fullscreen = True
+                        desktop.publish_desktop_dock(mgr, path=dock_file, socket_path=sock_file)
+                        static_dock.hide.assert_called_once_with()
+                        self.assertTrue(static_dock.hidden)
+                        dgram2 = json.loads(recv_sock.recv(65536).decode("utf-8"))
+                        self.assertFalse(dgram2["screens"][0]["visible"])
+
+                        # Exiting fullscreen unhides Static bar synchronously.
+                        wecom.fullscreen = False
+                        desktop.publish_desktop_dock(mgr, path=dock_file, socket_path=sock_file)
+                        static_dock.unhide.assert_called_once_with()
+                        self.assertFalse(static_dock.hidden)
+                    finally:
+                        mgr.windows_map.pop(9999, None)
+                        recv_sock.close()
+
+            # 6. _NET_WM_MOVERESIZE move + bottom-right resize respect min_size & work_area.
+            mgr.core.grab_pointer = mock.Mock()
+            mgr.core.ungrab_pointer = mock.Mock()
+            meeting.x, meeting.y, meeting.width, meeting.height = 200, 100, 700, 500
+            self.assertTrue(patches._start_desktop_moveresize(meeting, 900, 600, patches._MOVERESIZE_SIZE_BOTTOMRIGHT))
+            mgr.core.grab_pointer.assert_called_once_with()
+            patches._apply_desktop_moveresize_motion(mgr, 600, 300)
+            self.assertEqual((meeting.width, meeting.height), (500, 360))  # clamped to min_width/min_height
+            patches._apply_desktop_moveresize_motion(mgr, 1100, 2000)
+            self.assertEqual(meeting.width, 900)
+            self.assertEqual(meeting.height, expected_max_h - 100)  # clamped above bottom taskbar
+            self.assertTrue(patches._cancel_desktop_moveresize(mgr))
+            mgr.core.ungrab_pointer.assert_called_once_with()
+            self.assertEqual((meeting.base_width, meeting.base_height), (900, expected_max_h - 100))
+
+            # Dragging titlebar of a maximized window unmaximizes and starts move smoothly.
+            meeting.maximized = True
+            self.assertTrue(patches._start_desktop_moveresize(meeting, 960, 20, patches._MOVERESIZE_MOVE))
+            self.assertFalse(meeting.maximized)
+            patches._apply_desktop_moveresize_motion(mgr, 1060, 120)
+            self.assertTrue(patches._cancel_desktop_moveresize(mgr))
+
+            # 7. WM_CHANGE_STATE minimizes on DesktopLayout (despite auto_minimize=False) and restores floating.
+            fake_atoms = {"_NET_WM_MOVERESIZE": 10, "WM_CHANGE_STATE": 11, "_NET_WM_STATE": 12}
+            mgr.core.conn = SimpleNamespace(atoms=fake_atoms)
+            meeting._amos_handle_ClientMessage = mock.Mock()
+            ev_min = SimpleNamespace(type=11, data=SimpleNamespace(data32=[patches.IconicState, 0, 0, 0, 0]))
+            patches.new_handle_ClientMessage(meeting, ev_min)
+            self.assertTrue(meeting.minimized)
+            ev_norm = SimpleNamespace(type=11, data=SimpleNamespace(data32=[patches.NormalState, 0, 0, 0, 0]))
+            patches.new_handle_ClientMessage(meeting, ev_norm)
+            self.assertFalse(meeting.minimized)
+            self.assertTrue(meeting.floating)
+
+            # 8. desktop_dock_action: activate (focus/minimize/restore-maximized), toggle_maximize, close.
+            #    Also verify non-maximized minimize->restore transitions MINIMIZED->FLOATING even when
+            #    enable_floating() is a no-op (exact Qtile 0.37 behavior), hands focus to next visible
+            #    window, ignores EWMH maximized PropertyNotify while minimized, clamps drifted y=2072/92
+            #    back into work_area, and keeps Static taskbar raised above desktop windows.
+            self.assertEqual(
+                desktop.clamp_desktop_window_geometry(0, 2072, 3840, 2068, ScreenRect(0, 0, 3840, 2068)),
+                (0, 0, 3840, 2068),
+            )
+            self.assertEqual(
+                desktop.clamp_desktop_window_geometry(0, 92, 3840, 2068, ScreenRect(0, 0, 3840, 2068)),
+                (0, 0, 3840, 2068),
+            )
+
+            # Simulate real Qtile 0.37 enable_floating() being a no-op when _float_state == MINIMIZED.
+            meeting.enable_floating = mock.Mock(
+                side_effect=lambda: (
+                    meeting._reconfigure_floating(new_float_state=FloatStates.FLOATING)
+                    if meeting._float_state == FloatStates.NOT_FLOATING
+                    else None
+                )
+            )
+            meeting.x, meeting.y, meeting.width, meeting.height = 120, 80, 777, 555
+            meeting.base_x, meeting.base_y, meeting.base_width, meeting.base_height = 120, 80, 777, 555
+            meeting._float_state = FloatStates.FLOATING
+            g2.current_window = wecom
+            desktop.desktop_dock_action(mgr, "activate", 702)
+            self.assertIs(g2.current_window, meeting)
+
+            # Clicking focused non-maximized window minimizes it and hands focus to another visible window.
+            desktop.desktop_dock_action(mgr, "activate", 702)
+            self.assertTrue(meeting.minimized)
+            self.assertIsNot(g2.current_window, meeting)
+
+            # Clicking minimized non-maximized window restores _float_state == FLOATING cleanly!
+            desktop.desktop_dock_action(mgr, "activate", 702)
+            self.assertFalse(meeting.minimized)
+            self.assertEqual(meeting._float_state, FloatStates.FLOATING)
+            self.assertIs(g2.current_window, meeting)
+            self.assertEqual((meeting.x, meeting.y, meeting.width, meeting.height), (120, 80, 777, 555))
+
+            desktop.desktop_dock_action(mgr, "toggle_maximize", 702)
+            self.assertTrue(meeting.maximized)
+            self.assertEqual(meeting.height, expected_max_h)
+            self.assertEqual((meeting.base_width, meeting.base_height), (777, 555))
+
+            # Clicking focused maximized window minimizes it; PropertyNotify with MAXIMIZED atoms
+            # must NOT un-minimize it; clicking again restores maximized & base_*.
+            desktop.desktop_dock_action(mgr, "activate", 702)
+            self.assertTrue(meeting.minimized)
+            meeting._amos_update_state = mock.Mock()
+            meeting.window.get_net_wm_state = lambda: [
+                "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
+            ]
+            patches.new_update_state(meeting)
+            self.assertTrue(meeting.minimized)
+
+            desktop.desktop_dock_action(mgr, "activate", 702)
+            self.assertFalse(meeting.minimized)
+            self.assertTrue(meeting.maximized)
+            self.assertEqual((meeting.base_width, meeting.base_height), (777, 555))
+
+            meeting.kill = mock.Mock()
+            desktop.desktop_dock_action(mgr, "close", 702)
+            meeting.kill.assert_called_once_with()
+
+    def test_scratchpad_and_transient_floating_windows_are_completely_unaffected_in_desktop_groups(self):
+        from libqtile.backend.base import Static as QtileStatic
+        from libqtile.config import ScreenRect
+        from libqtile.layout.floating import Floating
+
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+            runtime = fixture.module("runtime")
+
+            g2 = mgr.groups_map["2"]
+            g2.layout = desktop.DesktopLayout(bottom_reserve=desktop.DESKTOP_DOCK_RESERVE).clone(g2)
+            g2.floating_layout = config.floating_layout
+            gh = mgr.groups_map["h"]
+            mgr.screens[0].set_group(g2)
+
+            # Bind scratchpad config (matches scratchpads.toml: tdesktop, chatgpt, bookmarks, etc.)
+            scratchpad_group = SimpleNamespace(
+                name="scratchpad",
+                dropdowns={},
+                _dropdownconfig={
+                    dd.name: dd for dd in config.groups[0].dropdowns
+                },
+            )
+            mgr.groups_map["scratchpad"] = scratchpad_group
+
+            wecom = FakeWindow(mgr, wid=801, group="2", name="企业微信")
+            wecom.floating = True
+            wecom.get_wm_class = lambda: ("WeCom", "wecom")
+            wecom.get_wm_type = lambda: "normal"
+            wecom.hints = {"input": 1}
+
+            shell_win = FakeWindow(mgr, wid=802, group="2", name="urxvt_scratchpad")
+            shell_win.floating = True
+            shell_win.x, shell_win.y, shell_win.width, shell_win.height = 0, 0, 1920, 2160
+            shell_win.float_x, shell_win.float_y = 0, 0
+            shell_win.get_wm_class = lambda: ("kitty", "kitty")
+            shell_win.get_wm_type = lambda: "normal"
+            shell_win.hints = {"input": 1}
+
+            tg_win = FakeWindow(mgr, wid=803, group="2", name="Telegram")
+            tg_win.floating = True
+            tg_win.x, tg_win.y, tg_win.width, tg_win.height = 384, 216, 3072, 1836
+            tg_win.float_x, tg_win.float_y = 384, 216
+            tg_win.get_wm_class = lambda: ("TelegramDesktop", "TelegramDesktop")
+            tg_win.get_wm_type = lambda: "normal"
+            tg_win.hints = {"input": 1}
+            scratchpad_group.dropdowns["tdesktop"] = SimpleNamespace(window=tg_win)
+
+            copyq_win = FakeWindow(mgr, wid=804, group="2", name="CopyQ")
+            copyq_win.floating = True
+            copyq_win.get_wm_class = lambda: ("copyq", "copyq")
+            copyq_win.get_wm_type = lambda: "normal"
+            copyq_win.hints = {"input": 1}
+
+            # 1. Exemption detection: scratchpad shell, dropdowns, and copyq are exempt; WeCom is not.
+            self.assertFalse(desktop.is_exempt_floating_window(wecom))
+            self.assertIsNotNone(desktop.get_desktop_layout(wecom))
+            self.assertIsNotNone(desktop.get_desktop_layout(g2))
+            for exempt in (shell_win, tg_win, copyq_win):
+                self.assertTrue(desktop.is_exempt_floating_window(exempt), exempt.name)
+                self.assertIsNone(desktop.get_desktop_layout(exempt), exempt.name)
+                self.assertFalse(desktop.is_dock_visible_window(exempt), exempt.name)
+
+            # 2. Dock state excludes scratchpads & copyq, keeping only workspace windows.
+            dock_state = desktop.build_desktop_dock_state(mgr)
+            self.assertEqual([w["wid"] for w in dock_state["screens"][0]["windows"]], [801])
+
+            # 3. floating_configure preserves full 3840x2160 screen_rect & exact geometry for scratchpad shell.
+            seen_rects = []
+            with mock.patch.object(
+                Floating,
+                "_amos_configure",
+                side_effect=lambda _self, win, rect: seen_rects.append((win.wid, rect)),
+                create=True,
+            ):
+                full_rect = ScreenRect(0, 0, 3840, 2160)
+                patches.floating_configure(config.floating_layout, shell_win, full_rect)
+                patches.floating_configure(config.floating_layout, wecom, full_rect)
+            self.assertEqual(seen_rects[0], (802, full_rect))
+            self.assertEqual((shell_win.x, shell_win.y, shell_win.width, shell_win.height),
+                             (0, 0, 1920, 2160))
+            self.assertEqual(seen_rects[1], (801, ScreenRect(0, 0, 3840, 2160 - desktop.DESKTOP_DOCK_RESERVE)))
+
+            # 4. on_group_window_add never marks scratchpad as auto-float or un-floats it on hide.
+            shell_win.floating = False
+            runtime.on_group_window_add(g2, shell_win)
+            self.assertFalse(getattr(shell_win, "_amos_desktop_auto_float", False))
+            shell_win.floating = True
+            runtime.on_group_window_add(gh, shell_win)
+            self.assertTrue(shell_win.floating)
+
+            # 5. Focusing a scratchpad does NOT raise the bottom taskbar over it; and unhiding the
+            #    taskbar while a scratchpad is focused keeps the scratchpad stacked ABOVE the taskbar.
+            order = []
+
+            class _FakeStatic(QtileStatic):
+                wid = 9998
+                def bring_to_front(self): order.append("dock")
+                def hide(self): self.hidden = True
+                def unhide(self): self.hidden = False
+                def kill(self): pass
+                def place(self, *a, **kw): pass
+
+            static_dock = object.__new__(_FakeStatic)
+            static_dock.name = "quickshell"
+            static_dock.screen = mgr.screens[0]
+            static_dock.hidden = False
+            mgr.windows_map[9998] = static_dock
+            try:
+                shell_win._amos_focus = mock.Mock()
+                shell_win.bring_to_front = mock.Mock(side_effect=lambda: order.append("shell"))
+                patches.new_focus(shell_win, warp=False)
+                self.assertEqual(order, [])  # taskbar was NOT raised over scratchpad
+
+                # When switching back to g2 with shell_win focused, dock unhides then shell re-raises above it.
+                static_dock.hidden = True
+                g2.current_window = shell_win
+                desktop._sync_static_dock_windows(mgr, dock_state)
+                self.assertEqual(order, ["dock", "shell"])
+            finally:
+                mgr.windows_map.pop(9998, None)
+
+    def test_urgent_state_sync_and_dock_clearing(self):
+        from libqtile import hook
+        from libqtile.backend.x11.window import _Window
+
+        with OfflineQtile() as fixture:
+            fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            orig_urgent = getattr(_Window, "_amos_urgent", _Window.urgent)
+
+            class _FakeConn:
+                atoms = {"_NET_WM_STATE_DEMANDS_ATTENTION": 77, "_NET_WM_STATE_ABOVE": 55}
+
+            class _FakeXWin:
+                def __init__(self, state):
+                    self.state = list(state)
+                    self.set_calls = 0
+
+                def get_property(self, prop, _ptype, unpack=int):
+                    return list(self.state) if prop == "_NET_WM_STATE" else []
+
+                def set_property(self, prop, value):
+                    if prop == "_NET_WM_STATE":
+                        self.state = list(value)
+                        self.set_calls += 1
+
+            class _FakeX11Win:
+                def __init__(self, qtile_mgr, state=()):
+                    self.qtile = qtile_mgr
+                    self.window = _FakeXWin(state)
+                    self.hints = {"urgent": False}
+                    self._demands_attention = False
+                    self.minimized = False
+                    self.hidden = False
+
+                urgent = patches.new_urgent
+
+            fake_mgr = SimpleNamespace(
+                current_window=None,
+                core=SimpleNamespace(conn=_FakeConn()),
+            )
+            win = _FakeX11Win(fake_mgr, state=[55, 77])
+
+            fired = []
+            with mock.patch.object(_Window, "_amos_urgent", orig_urgent, create=True), \
+                 mock.patch.object(hook, "fire", side_effect=lambda name, *a: fired.append((name, a))):
+                # 1. Unfocused window: False -> True and True -> False both fire client_urgent_hint_changed;
+                #    redundant writes do not spam hooks.
+                win.urgent = True
+                win.urgent = True
+                self.assertTrue(win.urgent)
+                self.assertEqual(fired, [("client_urgent_hint_changed", (win,))])
+
+                win.urgent = False
+                win.urgent = False
+                self.assertFalse(win.urgent)
+                self.assertEqual(len(fired), 2)
+
+                # 2. Actively focused window refuses urgent=True and strips DEMANDS_ATTENTION atom.
+                fired.clear()
+                fake_mgr.current_window = win
+                win.window.state = [55, 77]
+                win.urgent = True
+                self.assertFalse(win.urgent)
+                self.assertEqual(win.window.state, [55])
+                self.assertEqual(fired, [])
+
+                # 3. Minimized current_window is still allowed to become urgent.
+                win.minimized = True
+                win.urgent = True
+                self.assertTrue(win.urgent)
+                self.assertEqual(fired, [("client_urgent_hint_changed", (win,))])
+                win.minimized = False
+                win.urgent = False
+                fired.clear()
+
+                # 4. new_update_hints clears _demands_attention when WM_HINTS UrgencyHint transitions
+                #    True -> False, but preserves _demands_attention on unrelated WM_NORMAL_HINTS updates.
+                fake_mgr.current_window = None
+                win.window.state = [55, 77]
+                win._demands_attention = True
+                win.hints["urgent"] = False
+                win._amos_update_hints = lambda: None
+                patches.new_update_hints(win)
+                self.assertTrue(win.urgent)
+                self.assertEqual(win.window.state, [55, 77])
+
+                win.hints["urgent"] = True
+
+                def clear_hint():
+                    win.hints["urgent"] = False
+
+                win._amos_update_hints = clear_hint
+                patches.new_update_hints(win)
+                self.assertFalse(win.urgent)
+                self.assertEqual(win.window.state, [55])
+                self.assertEqual(fired, [("client_urgent_hint_changed", (win,))])
+
+            # 5. build_desktop_dock_state suppresses urgent on the actively focused window (no 1-frame flash)
+            #    while preserving urgent on unfocused windows.
+            class _UrgentFakeWindow(FakeWindow):
+                urgent = False
+
+            g2 = mgr.groups_map["2"]
+            mgr.screens[0].group = g2
+            focused_wecom = _UrgentFakeWindow(mgr, wid=901, group="2", name="企业微信")
+            focused_wecom.get_wm_class = lambda: ("WeCom", "wecom")
+            focused_wecom.urgent = True
+            focused_wecom.minimized = False
+            unfocused_wechat = _UrgentFakeWindow(mgr, wid=902, group="2", name="微信")
+            unfocused_wechat.get_wm_class = lambda: ("wechat", "wechat")
+            unfocused_wechat.urgent = True
+            unfocused_wechat.minimized = False
+            g2.windows = [focused_wecom, unfocused_wechat]
+            g2.current_window = focused_wecom
+            mgr.windows_map[901] = focused_wecom
+            mgr.windows_map[902] = unfocused_wechat
+            try:
+                dock_state = desktop.build_desktop_dock_state(mgr)
+                by_wid = {w["wid"]: w for w in dock_state["screens"][0]["windows"]}
+                self.assertTrue(by_wid[901]["focused"])
+                self.assertFalse(by_wid[901]["urgent"])
+                self.assertFalse(by_wid[902]["focused"])
+                self.assertTrue(by_wid[902]["urgent"])
+            finally:
+                mgr.windows_map.pop(901, None)
+                mgr.windows_map.pop(902, None)
 
 
 if __name__ == "__main__":

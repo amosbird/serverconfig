@@ -151,6 +151,7 @@ def _unsubscribe_owned(manager):
 
 def _install_commands():
     browser.install_browser_commands()
+    desktop.install_desktop_commands()
 
 
 def _retire_refresh_commands():
@@ -195,12 +196,21 @@ def install_hooks(manager):
         ("startup", on_startup), ("startup_complete", on_startup_complete),
         ("startup_once", startup_once),
         ("screens_reconfigured", on_screens_reconfigured),
+        ("group_window_add", on_group_window_add),
+        ("group_window_remove", publish_desktop_dock_hook),
+        ("layout_change", publish_desktop_dock_hook),
         ("client_new", before_window_created), ("client_managed", after_window_created),
         ("client_killed", window_killed), ("client_focus", client_focused),
+        ("client_name_updated", publish_desktop_dock_hook),
+        ("client_urgent_hint_changed", publish_desktop_dock_hook),
         ("focus_change", sync_esc_close_hook),
+        ("focus_change", publish_desktop_dock_hook),
         ("float_change", sync_esc_close_hook),
+        ("float_change", publish_desktop_dock_hook),
         ("setgroup", sync_esc_close_hook),
+        ("setgroup", publish_desktop_dock_hook),
         ("current_screen_change", sync_esc_close_hook),
+        ("current_screen_change", publish_desktop_dock_hook),
     ):
         _subscribe(manager, event, callback)
 
@@ -249,10 +259,36 @@ def reconcile_current_screen(manager):
 
 def on_screens_reconfigured():
     reconcile_current_screen(qtile)
+    desktop.publish_desktop_dock(qtile)
 
 
 def on_startup_complete():
     bindings.enable_key_release_events(qtile)
+    patches.ensure_moveresize_supported(qtile)
+    desktop.publish_desktop_dock(qtile)
+
+
+def on_group_window_add(group, window):
+    """Auto-float normal windows entering a DesktopLayout group, and re-tile when leaving."""
+    if not isinstance(window, QtileWindow):
+        return
+    if desktop.is_exempt_floating_window(window):
+        return
+    if desktop.get_desktop_layout(group) is not None:
+        if not getattr(window, "floating", False) and not getattr(window, "fullscreen", False):
+            fl = getattr(group, "floating_layout", None)
+            other_rules = [
+                rule
+                for rule in getattr(fl, "float_rules", ())
+                if rule is not desktop.DESKTOP_GROUP_MATCH
+            ]
+            if not any(rule.compare(window) for rule in other_rules):
+                window._amos_desktop_auto_float = True
+    elif getattr(window, "_amos_desktop_auto_float", False):
+        window._amos_desktop_auto_float = False
+        if getattr(window, "floating", False):
+            window.floating = False
+    desktop.publish_desktop_dock(getattr(window, "qtile", None) or qtile)
 
 
 def finish_reload(manager):
@@ -270,9 +306,36 @@ def finish_reload(manager):
     for group in manager.groups:
         for dropdown in getattr(group, "dropdowns", {}).values():
             scratchpads.arm_dropdown(dropdown)
+        dl = desktop.get_desktop_layout(group)
+        if dl is not None:
+            for win in list(getattr(group, "windows", ())):
+                if (
+                    not isinstance(win, QtileWindow)
+                    or getattr(win, "fullscreen", False)
+                    or desktop.is_exempt_floating_window(win)
+                ):
+                    continue
+                if not getattr(win, "floating", False) and callable(getattr(win, "enable_floating", None)):
+                    win._amos_desktop_auto_float = True
+                    win.enable_floating()
+                elif getattr(win, "maximized", False):
+                    # Re-align maximized windows to the current DesktopLayout bottom reserve.
+                    win.maximized = True
+                elif not getattr(win, "minimized", False):
+                    area = patches._desktop_work_area_for_window(win)
+                    if area is not None:
+                        cx, cy, cw, ch = desktop.clamp_desktop_window_geometry(
+                            win.x, win.y, win.width, win.height, area
+                        )
+                        if (cx, cy, cw, ch) != (win.x, win.y, win.width, win.height):
+                            win.x, win.y, win.width, win.height = cx, cy, cw, ch
+                            if group.screen is not None and callable(getattr(win, "place", None)):
+                                win.place(cx, cy, cw, ch, win.borderwidth, win.bordercolor)
     holder = scratchpads.shell_holder(manager)
     holder.recover(manager.windows_map.values())
+    patches.ensure_moveresize_supported(manager)
     sync_esc_close(manager)
+    desktop.publish_desktop_dock(manager)
 
 
 def startup_once():
@@ -343,6 +406,7 @@ def after_window_created(client):
                 client.height = target_h
     elif "chatgpt" in classes:
         client.keep_above()
+    desktop.publish_desktop_dock(manager)
 
 
 def sync_esc_close(manager, window=None, *, excluding=None):
@@ -389,6 +453,10 @@ def sync_esc_close_hook():
     sync_esc_close(qtile)
 
 
+def publish_desktop_dock_hook(*_args):
+    desktop.publish_desktop_dock(qtile)
+
+
 def window_killed(client):
     manager = client.qtile
     sync_esc_close(manager, excluding=client)
@@ -402,6 +470,7 @@ def window_killed(client):
             if dropdown.window is client:
                 scratchpads.drop_dropdown(scratchpad, name)
                 break
+    desktop.publish_desktop_dock(manager)
 
 
 def client_focused(window):

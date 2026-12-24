@@ -86,10 +86,51 @@ def _matches_app_window(window, classes, exe_prefix):
     return desktop.matches_app_suite(window, classes, exe_prefix)
 
 
-def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, preferred_names=()):
+_WECOM_NEXT_UNREAD_ATOM = "_AMOS_WECOM_NEXT_UNREAD"
+_WECOM_NEXT_UNREAD_MAGIC = 0x414D4F53
+
+
+def send_client_message(manager, window, atom_name, data32):
+    """Send a format-32 X11 ClientMessage directly to window."""
+    core = getattr(manager, "core", None)
+    conn = getattr(core, "conn", None)
+    atoms = getattr(conn, "atoms", None)
+    xwin = getattr(window, "window", None)
+    send_event = getattr(xwin, "send_event", None)
+    if conn is None or atoms is None or xwin is None or not callable(send_event):
+        return False
+    atom = atoms[atom_name]
+    padded = (list(data32) + [0, 0, 0, 0, 0])[:5]
+    payload = xcffib.xproto.ClientMessageData.synthetic(padded, "I" * 5)
+    event = xcffib.xproto.ClientMessageEvent.synthetic(
+        format=32,
+        window=getattr(xwin, "wid", getattr(window, "wid", 0)),
+        type=atom,
+        data=payload,
+    )
+    send_event(event)
+    flush = getattr(conn, "flush", None)
+    if callable(flush):
+        flush()
+    return True
+
+
+def focus_or_spawn_app(
+    group_name,
+    classes,
+    exe_prefix,
+    spawn_cmd,
+    state_key,
+    preferred_names=(),
+    on_already_focused=None,
+):
     @lazy.function
     def activate(manager):
         group = manager.groups_map.get(group_name)
+        already_on_group = (
+            group is not None
+            and getattr(manager, "current_group", None) is group
+        )
         app_windows = [
             window for window in manager.windows_map.values()
             if _matches_app_window(window, classes, exe_prefix)
@@ -103,18 +144,22 @@ def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, pr
                         (window for window in in_group if desktop.is_app_primary_window(window)),
                         in_group[0],
                     )
-            group.toscreen()
+            if not already_on_group:
+                group.toscreen()
         if app_windows:
             in_group = [window for window in app_windows if window.group is group]
+            migrated = False
             if not in_group and group is not None:
                 for window in app_windows:
                     window.togroup(group_name)
                 in_group = app_windows
+                migrated = True
+            primary = next(
+                (window for window in in_group if desktop.is_app_primary_window(window)),
+                None,
+            )
             if group is not None and group.current_window not in in_group:
-                target = next(
-                    (window for window in in_group if desktop.is_app_primary_window(window)),
-                    None,
-                )
+                target = primary
                 if target is None:
                     target = next(
                         (
@@ -123,7 +168,22 @@ def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, pr
                         ),
                         in_group[0],
                     )
+                if getattr(target, "minimized", False):
+                    desktop.restore_desktop_window(target)
                 target.focus(warp=False)
+                return
+            if group is not None and getattr(group.current_window, "minimized", False):
+                desktop.restore_desktop_window(group.current_window)
+                group.current_window.focus(warp=False)
+                return
+            if already_on_group and not migrated and group is not None:
+                if primary is not None and group.current_window is not primary:
+                    if getattr(primary, "minimized", False):
+                        desktop.restore_desktop_window(primary)
+                    primary.focus(warp=False)
+                    return
+                if callable(on_already_focused) and primary is not None:
+                    on_already_focused(manager, primary)
             return
         state = runtime.get_state(manager)
         now = time.monotonic()
@@ -135,6 +195,10 @@ def focus_or_spawn_app(group_name, classes, exe_prefix, spawn_cmd, state_key, pr
     return activate()
 
 
+def _wecom_jump_next_unread(manager, window):
+    send_client_message(manager, window, _WECOM_NEXT_UNREAD_ATOM, [_WECOM_NEXT_UNREAD_MAGIC])
+
+
 def focus_or_spawn_wecom():
     return focus_or_spawn_app(
         desktop.WECOM_GROUP,
@@ -143,6 +207,7 @@ def focus_or_spawn_wecom():
         "uniwecom",
         "wecom_last_spawn",
         preferred_names=("企业微信", "WeCom"),
+        on_already_focused=_wecom_jump_next_unread,
     )
 
 

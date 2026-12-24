@@ -122,7 +122,9 @@ class FakeGroup:
         self.current_window = None
         self.layout = SimpleNamespace(name="fixture")
         self.label = name
-        self.floating_layout = SimpleNamespace(border_width=8, border_focus="#ffffff")
+        self.floating_layout = SimpleNamespace(
+            border_width=8, max_border_width=0, border_focus="#ffffff",
+        )
 
 
 class FakeScreen:

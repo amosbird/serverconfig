@@ -41,6 +41,7 @@ class FloatingBorderColorsTest(unittest.TestCase):
     def test_borderless_utility_windows_have_zero_width(self):
         for title, classes in (("float", ("kitty",)), ("dtpick", ("kitty",)),
                                ("quickshell-tray", ()),
+                               ("quickshell-dock-popup", ()),
                                ("urxvt_scratchpad", ("kitty",)), ("shot", ("flameshot",)),
                                ("企业微信", ("WeCom", "wecom")),
                                ("微信", ("wechat", "wechat")),
@@ -201,6 +202,54 @@ class FloatingBorderColorsTest(unittest.TestCase):
         for window in (self.window(), self.window("dtpick", ("kitty",))):
             self.assertEqual(self.layout.border_focus.get_border_for_window(window), "#FFB300")
             self.assertEqual(self.layout.border_normal.get_border_for_window(window), "#FFB300")
+
+    def test_desktop_layout_workspaces_float_all_windows_and_keep_primary_and_meeting_safe(self):
+        desktop = self.fixture.module("desktop")
+        self.manager.groups_map["2"].layout = desktop.DesktopLayout().clone(
+            self.manager.groups_map["2"]
+        )
+        self.manager.groups_map["3"].layout = desktop.DesktopLayout().clone(
+            self.manager.groups_map["3"]
+        )
+
+        def make_win(wid, group_name, classes, title):
+            win = FakeWindow(self.manager, wid=wid, group=group_name, name=title)
+            win.get_wm_class = lambda: classes
+            win.get_wm_type = lambda: "normal"
+            win.hints = {"input": 1}
+            win.window.get_net_wm_state = lambda: []
+            return win
+
+        wecom_main = make_win(2001, "2", ("WeCom", "wecom"), "企业微信")
+        wecom_popup = make_win(2002, "2", ("WeCom", "wecom"), "企业微信")
+        meeting = make_win(2003, "2", ("libwemeet.so", "libwemeet.so"), "企业微信会议")
+        meeting_dialog = make_win(2004, "2", ("libwemeet.so", "libwemeet.so"), "设置")
+        helper_in_2 = make_win(2005, "2", ("unknown-helper",), "Preview")
+        wechat_main = make_win(3001, "3", ("wechat", "wechat"), "微信")
+        wechat_popup = make_win(3002, "3", ("wechat", "wechat"), "图片查看")
+        tiled_kitty = make_win(4001, "h", ("kitty", "kitty"), "local")
+
+        # Every window on DesktopLayout groups floats natively; tiling groups stay untouched.
+        for win in (
+            wecom_main, wecom_popup, meeting, meeting_dialog, helper_in_2,
+            wechat_main, wechat_popup,
+        ):
+            self.assertTrue(self.layout.match(win), win.name)
+            win.floating = True
+        self.assertFalse(self.layout.match(tiled_kitty))
+
+        # Canonical primary detection works when both primary and secondary windows are floating:
+        # Escape closes popups, swallows on WeChat main, and never kills WeCom main or Meeting.
+        self.assertTrue(desktop.is_app_primary_window(wecom_main))
+        self.assertFalse(desktop.is_app_primary_window(wecom_popup))
+        self.assertTrue(desktop.is_app_primary_window(wechat_main))
+        self.assertFalse(desktop.is_app_primary_window(wechat_popup))
+        self.assertIsNone(desktop.esc_action_for_window(wecom_main))
+        self.assertEqual(desktop.esc_action_for_window(wecom_popup), "close")
+        self.assertIsNone(desktop.esc_action_for_window(meeting))
+        self.assertIsNone(desktop.esc_action_for_window(meeting_dialog))
+        self.assertEqual(desktop.esc_action_for_window(wechat_main), "swallow")
+        self.assertEqual(desktop.esc_action_for_window(wechat_popup), "close")
 
 
 if __name__ == "__main__":

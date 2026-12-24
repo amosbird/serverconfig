@@ -809,14 +809,22 @@ class ReloadLifecycleTest(unittest.TestCase):
             "startup_complete": [runtime.on_startup_complete],
             "startup_once": [runtime.startup_once],
             "screens_reconfigured": [runtime.on_screens_reconfigured],
+            "group_window_add": [runtime.on_group_window_add],
+            "group_window_remove": [runtime.publish_desktop_dock_hook],
+            "layout_change": [runtime.publish_desktop_dock_hook],
             "client_new": [runtime.before_window_created],
             "client_managed": [runtime.after_window_created],
             "client_killed": [runtime.window_killed],
             "client_focus": [runtime.client_focused],
-            "focus_change": [runtime.sync_esc_close_hook],
-            "float_change": [runtime.sync_esc_close_hook],
-            "setgroup": [runtime.sync_esc_close_hook],
-            "current_screen_change": [runtime.sync_esc_close_hook],
+            "client_name_updated": [runtime.publish_desktop_dock_hook],
+            "client_urgent_hint_changed": [runtime.publish_desktop_dock_hook],
+            "focus_change": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
+            "float_change": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
+            "setgroup": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
+            "current_screen_change": [
+                runtime.sync_esc_close_hook,
+                runtime.publish_desktop_dock_hook,
+            ],
         })
 
     def test_rebuild_failure_is_observable_and_next_reload_recovers_original_bindings(self):
