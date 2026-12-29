@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-if [[ "$(hostname)" == "abx1gen3" ]]; then
+if [[ "$(hostname)" == "abx1gen3" || "$(hostname)" == "abp1gen6" ]]; then
     HOST=100.91.94.87
 else
     HOST=100.88.203.53

@@ -493,6 +493,17 @@ def pick_mode(output: Output) -> Mode | None:
     return max(pool, key=lambda m: (m.width * m.height, m.rate))
 
 
+def pick_mode_for_size(output: Output, width: int, height: int) -> Mode | None:
+    matches = [
+        m
+        for m in output.modes
+        if not m.interlaced and m.width == width and m.height == height
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda m: (m.preferred, m.rate))
+
+
 def _layout_externals(externals: Sequence[Output]) -> list[OutputTarget]:
     targets: list[OutputTarget] = []
     x = 0
@@ -553,10 +564,30 @@ def build_layout_plan(
     elif mode == "duplicate":
         if internal is not None and externals:
             int_mode = pick_mode(internal)
+            ext_modes = [(ext, pick_mode(ext)) for ext in externals]
+            # Avoid non-uniform CRTC --scale-from transforms (e.g. 16:10 3840x2400
+            # internal mirrored onto a 16:9 3840x2160 external over NVIDIA-G0 Reverse
+            # PRIME, where anisotropic scaling distorts windows and offsets the
+            # hardware cursor). When the internal panel natively exposes the external's
+            # preferred mode at comparable pixel density (not downgrading 4K to 1080p),
+            # run both outputs at that shared native mode with 1x1 identity transform.
+            lead_ext_mode = ext_modes[0][1]
+            if (
+                int_mode is not None
+                and lead_ext_mode is not None
+                and (lead_ext_mode.width, lead_ext_mode.height)
+                != (int_mode.width, int_mode.height)
+                and lead_ext_mode.width * lead_ext_mode.height * 2
+                >= int_mode.width * int_mode.height
+            ):
+                shared_int = pick_mode_for_size(
+                    internal, lead_ext_mode.width, lead_ext_mode.height
+                )
+                if shared_int is not None:
+                    int_mode = shared_int
             canvas = (int_mode.width, int_mode.height) if int_mode is not None else None
             enabled.append(OutputTarget(internal.name, int_mode, 0, 0, True))
-            for ext in externals:
-                ext_mode = pick_mode(ext)
+            for ext, ext_mode in ext_modes:
                 scale_from = (
                     canvas
                     if canvas is not None

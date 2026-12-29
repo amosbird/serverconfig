@@ -46,6 +46,12 @@ class GworkTest(unittest.TestCase):
         self.assertIn(" ssh -t 100.91.94.87 ", commands[1])
         self.assert_remote_interface(commands[1], "100.91.94.87")
 
+    def test_abp1gen6_connects_to_qtw(self):
+        commands = self.run_gwork("abp1gen6")
+        self.assertTrue(commands[0].startswith("ssh 100.91.94.87 "))
+        self.assertIn(" ssh -t 100.91.94.87 ", commands[1])
+        self.assert_remote_interface(commands[1], "100.91.94.87")
+
     def test_qtw_connects_to_abx(self):
         commands = self.run_gwork("qtw-1")
         self.assertTrue(commands[0].startswith("ssh 100.88.203.53 "))

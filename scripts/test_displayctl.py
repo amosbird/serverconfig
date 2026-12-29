@@ -1720,6 +1720,54 @@ class DisplayCtlTest(unittest.TestCase):
             ],
         )
 
+    def test_duplicate_16_10_internal_with_16_9_4k_external_uses_shared_4k_mode_without_scaling(self):
+        p1_gen6_dual = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2400, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2400+0+0 (normal) 344mm x 215mm\n"
+            "   3840x2400     60.00*+\n"
+            "   3840x2160     60.00\n"
+            "   1920x1080     60.00\n"
+            "DP-1-1 connected 3840x2400+0+0 (normal) 698mm x 393mm\n"
+            "   3840x2160     60.00*+  29.98\n"
+            "   1920x1080     60.00\n"
+        )
+        outputs = module.parse_xrandr_query(p1_gen6_dual)
+        plan = module.build_layout_plan("duplicate", outputs, (True, 1))
+        self.assertEqual(plan.effective_mode, "duplicate")
+        by_name = {t.name: t for t in plan.enabled}
+        self.assertEqual(by_name["eDP-1"].mode.name, "3840x2160")
+        self.assertIsNone(by_name["eDP-1"].scale_from)
+        self.assertEqual(by_name["DP-1-1"].mode.name, "3840x2160")
+        self.assertIsNone(by_name["DP-1-1"].scale_from)
+        # Current state has stale anisotropic 3840x2400 scaling on DP-1-1, so must re-apply.
+        self.assertFalse(module.layout_matches_current(plan, outputs))
+        self.assertEqual(
+            module.build_xrandr_args(plan),
+            [
+                "xrandr",
+                "--output", "eDP-1", "--primary", "--mode", "3840x2160",
+                "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
+                "--output", "DP-1-1", "--mode", "3840x2160",
+                "--rate", "60.00", "--scale", "1x1", "--pos", "0x0", "--rotate", "normal",
+            ],
+        )
+
+        # Once both run native 3840x2160+0+0, layout_matches_current reports converged.
+        converged = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 3840x2160+0+0 (normal) 344mm x 215mm\n"
+            "   3840x2400     60.00 +\n"
+            "   3840x2160     60.00*\n"
+            "DP-1-1 connected 3840x2160+0+0 (normal) 698mm x 393mm\n"
+            "   3840x2160     60.00*+  29.98\n"
+        )
+        self.assertTrue(module.layout_matches_current(plan, module.parse_xrandr_query(converged)))
+
+        # Switching back to laptop mode restores full native 3840x2400 on eDP-1.
+        laptop_plan = module.build_layout_plan("laptop", module.parse_xrandr_query(converged), (True, 0))
+        self.assertEqual(laptop_plan.enabled[0].name, "eDP-1")
+        self.assertEqual(laptop_plan.enabled[0].mode.name, "3840x2400")
+
     def test_duplicate_falls_back_to_laptop_without_external_and_blocks_on_gpu_fault(self):
         only_internal = (
             "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
