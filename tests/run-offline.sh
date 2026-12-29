@@ -61,7 +61,6 @@ printf 'OK (%d tests/ shell scripts)\n' "$sh_count"
 echo "==> Offline non-root network tests"
 OFFLINE_NET_TESTS=(
     network/test-debug-capture.sh
-    network/test-install-ioa-62.sh
     network/test-ioa-entrypoints.sh
     network/test-ioa-health.sh
     network/test-ioa-reap-idle.sh

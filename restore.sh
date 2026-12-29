@@ -39,6 +39,32 @@ setup_vinput() {
     fi
 }
 
+select_nvidia_rtd3_conf() {
+    local dir=$1
+    if pacman -Qq nvidia-open nvidia-open-dkms nvidia-open-lts >/dev/null 2>&1 ||
+        modinfo -F license nvidia 2>/dev/null | grep -qi GPL; then
+        printf '%s/modprobe.d/nvidia-rtd3-open.conf\n' "$dir"
+    else
+        printf '%s/modprobe.d/nvidia-rtd3.conf\n' "$dir"
+    fi
+}
+
+ensure_rt_tables() {
+    local rt=/etc/iproute2/rt_tables
+    sudo mkdir -p /etc/iproute2
+    if [[ ! -f "$rt" ]]; then
+        printf '255\tlocal\n254\tmain\n253\tdefault\n0\tunspec\n' | sudo tee "$rt" >/dev/null
+    fi
+    local entry id name
+    for entry in "19 wired_underlay" "230 ioa_src" "400 ioa" "500 underlay"; do
+        id=${entry%% *}
+        name=${entry#* }
+        if ! awk -v n="$name" '$0 !~ /^[[:space:]]*#/ && $2 == n { found = 1 } END { exit !found }' "$rt"; then
+            printf '%s %s\n' "$id" "$name" | sudo tee -a "$rt" >/dev/null
+        fi
+    done
+}
+
 cd $HOME
 
 mkdir -p $HOME/.config
@@ -159,6 +185,7 @@ if [[ -n $GUI ]]; then
         "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
     systemctl --user restart xdg-desktop-portal.service
     update-desktop-database "$HOME/.local/share/applications"
+    make -C "$DIR/tools/fcitx5-popup-pos" install
     sudo cp "$DIR"/xkb/symbols/{us,pc,inet} /usr/share/X11/xkb/symbols/
     sudo install -Dm644 "$DIR"/xorg/10-nvidia-prime.conf \
         /etc/X11/xorg.conf.d/10-nvidia-prime.conf
@@ -166,16 +193,26 @@ if [[ -n $GUI ]]; then
     sudo install -Dm644 "$DIR"/xorg/30-touchpad.conf \
         /etc/X11/xorg.conf.d/30-touchpad.conf
     sudo install -Dm644 "$DIR"/modprobe.d/psmouse.conf /etc/modprobe.d/psmouse.conf
-    sudo install -Dm644 "$DIR"/modprobe.d/nvidia-rtd3.conf /etc/modprobe.d/nvidia-rtd3.conf
+    sudo install -Dm644 "$(select_nvidia_rtd3_conf "$DIR")" /etc/modprobe.d/nvidia-rtd3.conf
     sudo rm -f /etc/modprobe.d/nvidia-gsp.conf
+    sudo install -Dm644 "$DIR"/udev/rules.d/51-android.rules \
+        /etc/udev/rules.d/51-android.rules
     sudo install -Dm644 "$DIR"/udev/rules.d/80-nvidia-pm.rules \
         /etc/udev/rules.d/80-nvidia-pm.rules
     sudo install -Dm644 "$DIR"/tlp/tlp.conf /etc/tlp.conf
     sudo tlp start >/dev/null
-    setxkbmap us
+    if [[ -n ${DISPLAY:-} ]]; then
+        setxkbmap us
+    fi
+    if [[ -f /etc/conf.d/wireless-regdom ]] &&
+        grep -q '^#WIRELESS_REGDOM="CN"' /etc/conf.d/wireless-regdom; then
+        sudo sed -i 's/^#WIRELESS_REGDOM="CN"/WIRELESS_REGDOM="CN"/' /etc/conf.d/wireless-regdom
+    fi
     sudo mkdir -p /etc/pacman.d/hooks
     sudo cp "$DIR"/xkb-restore.hook /etc/pacman.d/hooks/xkb-restore.hook
     sudo cp "$DIR"/dkms-sigint-fix.hook /etc/pacman.d/hooks/dkms-sigint-fix.hook
+    sudo cp "$DIR"/wechat-next-unread.hook /etc/pacman.d/hooks/wechat-next-unread.hook
+    sudo cp "$DIR"/wecom-next-unread.hook /etc/pacman.d/hooks/wecom-next-unread.hook
     # Keep the journal and the package cache from filling the disk. paccache.timer (pacman-contrib)
     # runs weekly and keeps the last three versions of each package.
     sudo install -Dm644 "$DIR"/systemd/journald.conf.d/size.conf \
@@ -186,6 +223,7 @@ if [[ -n $GUI ]]; then
 
     # Network stack: iwd + systemd-networkd (see network/README.md).
     # Install config now and enable link owners for the next boot without dropping this connection.
+    ensure_rt_tables
     sudo mkdir -p /etc/iwd /etc/systemd/network /etc/systemd/networkd.conf.d \
         /etc/systemd/system/wpa_supplicant@.service.d
     sudo cp "$DIR"/network/iwd/main.conf /etc/iwd/main.conf
@@ -237,9 +275,11 @@ if [[ -n $GUI ]]; then
     # them by. A symlink keeps both lookups of SmartGateAgent working: `killall SmartGateAgent`
     # matches comm, the basename executed, and the GUI matches argv[0], the full launch path.
     # The vendor files are installed by hand from the vendor package, not by this script.
-    sudo ln -sfn iOA.bin /usr/lib/iOA/bin/iOA
-    sudo ln -sfn SmartGateAgent.bin /usr/lib/iOA/bin/SmartGateAgent
-    sudo rm -rf /usr/lib/iOA/bin/.real /run/smartgateagent-wrapper.lock
+    if [[ -d /usr/lib/iOA/bin ]]; then
+        sudo ln -sfn iOA.bin /usr/lib/iOA/bin/iOA
+        sudo ln -sfn SmartGateAgent.bin /usr/lib/iOA/bin/SmartGateAgent
+        sudo rm -rf /usr/lib/iOA/bin/.real /run/smartgateagent-wrapper.lock
+    fi
     sudo cp "$DIR"/network/udev/90-wired-8021x.rules /etc/udev/rules.d/
 
     sudo rm -f /var/lib/network-reconfigure/derp-ips \
@@ -265,6 +305,14 @@ if [[ -n $GUI ]]; then
     sudo systemctl restart smartdns-sockops.service
     # SmartDNS includes must exist before validating and atomically installing the base config.
     sudo mkdir -p /etc/smartdns
+    for china_conf in \
+        accelerated-domains.china.smartdns.conf \
+        apple.china.smartdns.conf \
+        bogus-nxdomain.china.smartdns.conf; do
+        [[ -e "/etc/smartdns/$china_conf" ]] ||
+            echo '# Run scripts/updatesmartdns to populate' |
+                sudo tee "/etc/smartdns/$china_conf" >/dev/null
+    done
     [[ -e /etc/smartdns/office.conf ]] ||
         echo '# Not on the office LAN' | sudo tee /etc/smartdns/office.conf >/dev/null
     [[ -e /etc/smartdns/ioa-resolvers.conf ]] ||
@@ -310,6 +358,11 @@ if [[ -n $GUI ]]; then
         "$HOME/.config/systemd/user/display-watcher.service"
     install -Dm644 "$DIR/systemd/qs-tray.service" \
         "$HOME/.config/systemd/user/qs-tray.service"
+    if command -v make >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1; then
+        make -C "$DIR/alttab" install clean || true
+    fi
+    install -Dm644 "$DIR/systemd/win11-alttab.service" \
+        "$HOME/.config/systemd/user/win11-alttab.service"
     install -Dm644 "$DIR/systemd/copyq.service" \
         "$HOME/.config/systemd/user/copyq.service"
     install -Dm644 "$DIR/systemd/flameshot.service" \

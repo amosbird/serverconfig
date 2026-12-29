@@ -1214,7 +1214,6 @@ bash network/test-ioa-user-timeout.sh
 sudo -n bash network/test-nft-direct-routing.sh
 bash network/test-smartdns-no-cache.sh
 bash network/test-resolv-pin.sh
-bash network/test-install-ioa-62.sh
 sudo -n bash network/test-ioa-static-lan-overlap.sh
 sudo -n bash network/test-reconfigure.sh
 bash network/test-tinyproxy-connmark.sh

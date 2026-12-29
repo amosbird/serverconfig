@@ -601,6 +601,16 @@ class DisplayCtlTest(unittest.TestCase):
         self.assertIn("NVreg_EnableGpuFirmware=0", rtd3_active)
         self.assertIn("fbdev=0", rtd3_active)
 
+        rtd3_open_conf = (ROOT / "modprobe.d/nvidia-rtd3-open.conf").read_text(encoding="utf-8")
+        rtd3_open_active = "\n".join(
+            line for line in rtd3_open_conf.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("NVreg_DynamicPowerManagement=0x02", rtd3_open_active)
+        self.assertIn("NVreg_DynamicPowerManagementVideoMemoryThreshold=0", rtd3_open_active)
+        self.assertIn("NVreg_EnableS0ixPowerManagement=1", rtd3_open_active)
+        self.assertNotIn("NVreg_EnableGpuFirmware=0", rtd3_open_active)
+        self.assertIn("fbdev=0", rtd3_open_active)
+
         pm_rules = (ROOT / "udev/rules.d/80-nvidia-pm.rules").read_text(encoding="utf-8")
         self.assertIn('KERNEL=="0000:00:01.0"', pm_rules)
         self.assertIn('ATTR{vendor}=="0x10de"', pm_rules)
@@ -609,12 +619,14 @@ class DisplayCtlTest(unittest.TestCase):
         self.assertIn('ATTR{power/control}="on"', pm_rules)
         self.assertIn("chgrp wheel /sys$devpath/power/control", pm_rules)
         self.assertIn("chmod 0664 /sys$devpath/power/control", pm_rules)
+        self.assertIn('ATTR{vendor}=="0x8086", ATTR{device}=="0x15ec"', pm_rules)
+        self.assertIn('ATTR{d3cold_allowed}="0"', pm_rules)
 
         tlp_conf = (ROOT / "tlp/tlp.conf").read_text(encoding="utf-8")
         tlp_active = "\n".join(
             line for line in tlp_conf.splitlines() if not line.lstrip().startswith("#")
         )
-        self.assertIn('RUNTIME_PM_DENYLIST="00:01.0 01:00.0 01:00.1"', tlp_active)
+        self.assertIn('RUNTIME_PM_DENYLIST="00:01.0 01:00.0 01:00.1 2c:00.0"', tlp_active)
         self.assertNotIn("RUNTIME_PM_ENABLE", tlp_active)
         self.assertNotIn("PCIE_ASPM_ON_BAT=powersupersave", tlp_active)
 
@@ -626,6 +638,7 @@ class DisplayCtlTest(unittest.TestCase):
         self.assertIn("display-watcher.service", restore)
         self.assertIn("xorg/10-nvidia-prime.conf", restore)
         self.assertIn("modprobe.d/nvidia-rtd3.conf", restore)
+        self.assertIn("modprobe.d/nvidia-rtd3-open.conf", restore)
         self.assertIn("udev/rules.d/80-nvidia-pm.rules", restore)
         self.assertIn("nvidia-persistenced.service", restore)
 
@@ -939,6 +952,19 @@ class DisplayCtlTest(unittest.TestCase):
         self.assertEqual(due.reason, "resume")
         self.assertTrue(due.force_hooks)
         self.assertTrue(due.probe)
+
+    def test_watch_default_debounce_coalesces_transient_dp_monitor_reset(self):
+        parsed = module.build_parser().parse_args(["watch"])
+        self.assertEqual(parsed.debounce, 2.5)
+        sched = module.WatchScheduler()
+        # Simulate DP monitor OSD reset: disconnect at t=0.0, reconnect at t=2.0.
+        sched.schedule("reconcile", "randr", parsed.debounce, 0.0, force_hooks=False, probe=False)
+        self.assertIsNone(sched.pop_due(2.0))
+        sched.schedule("reconcile", "randr", parsed.debounce, 2.0, force_hooks=False, probe=False)
+        self.assertIsNone(sched.pop_due(4.4))
+        due = sched.pop_due(4.5)
+        self.assertIsNotNone(due)
+        self.assertEqual(due.reason, "randr")
 
     def test_edid_validation_rejects_malformed_zero_and_bad_checksum(self):
         valid_hex = SAMPLE_EDID_256.replace("\t", "").replace("\n", "")

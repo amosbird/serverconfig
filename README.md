@@ -30,7 +30,7 @@ These tools work behind the scenes but are essential for a smooth workflow. I ch
 - Clipboard: CopyQ (scriptable)
 - Screenshot: Flameshot (feature rich)
 - Input method: fcitx5 + librime + librimelua (scriptable)
-- Keyboard & Gesture control: xkeysnail + libinput-gestures (extendable)
+- Keyboard & Gesture control: xkeysnail + touchegg (extendable)
 - Popup menu: rofi (scriptable)
 
 ---

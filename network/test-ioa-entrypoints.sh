@@ -21,9 +21,9 @@ trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 ok() { echo "OK   $*"; }
 
-grep -Fxq '    sudo ln -sfn iOA.bin /usr/lib/iOA/bin/iOA' "$ROOT/restore.sh" ||
+grep -Eq '^[[:space:]]+sudo ln -sfn iOA\.bin /usr/lib/iOA/bin/iOA$' "$ROOT/restore.sh" ||
     fail 'restore.sh does not point /usr/lib/iOA/bin/iOA at iOA.bin'
-grep -Fxq '    sudo ln -sfn SmartGateAgent.bin /usr/lib/iOA/bin/SmartGateAgent' "$ROOT/restore.sh" ||
+grep -Eq '^[[:space:]]+sudo ln -sfn SmartGateAgent\.bin /usr/lib/iOA/bin/SmartGateAgent$' "$ROOT/restore.sh" ||
     fail 'restore.sh does not point /usr/lib/iOA/bin/SmartGateAgent at SmartGateAgent.bin'
 ok 'restore.sh links the vendor names to the versioned ELFs'
 

@@ -65,6 +65,19 @@ class RepoHygieneTest(unittest.TestCase):
         ):
             self.assertIn(required, lines)
 
+    def test_restore_bootstraps_fresh_machine_prerequisites(self):
+        text = RESTORE.read_text(encoding="utf-8")
+        self.assertIn("ensure_rt_tables", text)
+        for table in ("19 wired_underlay", "230 ioa_src", "400 ioa", "500 underlay"):
+            self.assertIn(table, text)
+        for china_conf in (
+            "accelerated-domains.china.smartdns.conf",
+            "apple.china.smartdns.conf",
+            "bogus-nxdomain.china.smartdns.conf",
+        ):
+            self.assertIn(china_conf, text)
+        self.assertIn("select_nvidia_rtd3_conf", text)
+
     def test_no_broken_tracked_symlinks(self):
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "-z"],
