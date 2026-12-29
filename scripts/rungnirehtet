@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-
-sudo adb start-server
-pkill gnirehtet
-sleep 1
-cd /usr/share/gnirehtet
-gnirehtet autorun

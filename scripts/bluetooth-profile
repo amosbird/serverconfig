@@ -7,12 +7,6 @@ mode_key=freeclip.session.desired-mode
 command_key=freeclip.session.command
 request_key=freeclip.session.request-id
 
-notify() {
-    command -v dunstify >/dev/null 2>&1 || return
-    dunstify --app-name Bluetooth --stack-tag bluetooth-profile --timeout 2000 \
-        "$1" "${2:-}" >/dev/null 2>&1 || true
-}
-
 read_value() {
     "${metadata[@]}" 0 "$1" 2>/dev/null | sed -n \
         "s/.*value:'\"\\([^\"]*\\)\"'.*/\\1/p" | tail -n 1
@@ -42,7 +36,6 @@ a2dp|hfp)
     write_json "$mode_key" "$mode" || exit 1
     write_json "$command_key" apply || exit 1
     request
-    notify "Bluetooth profile" "$( [[ $mode == hfp ]] && printf HFP/mSBC || printf A2DP )"
     ;;
 toggle)
     case $(read_value "$mode_key") in
@@ -52,12 +45,10 @@ toggle)
     write_json "$mode_key" "$mode" || exit 1
     write_json "$command_key" apply || exit 1
     request
-    notify "Bluetooth profile" "$( [[ $mode == hfp ]] && printf HFP/mSBC || printf A2DP )"
     ;;
 retry)
     write_json "$command_key" retry || exit 1
     request
-    notify "Bluetooth profile" "Retry requested"
     ;;
 status)
     read_all

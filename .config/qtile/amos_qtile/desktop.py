@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import socket
+import time
 
 from libqtile import bar, layout
 from libqtile.backend.base import Static as QtileStatic, Window as QtileWindow
@@ -30,19 +31,35 @@ wmname = "LG3D"
 WECOM_GROUP = "2"
 WECOM_CLASSES = frozenset({"wecom", "WeCom", "libwemeet.so"})
 WECOM_EXE_PREFIX = "/opt/UniWecom/"
+MEETING_OVERLAY_CLASSES = frozenset({"libwemeet.so", "wemeetapp", "wwmpapp"})
 
 WECHAT_GROUP = "3"
 WECHAT_CLASSES = frozenset({"wechat", "WeChat"})
 WECHAT_EXE_PREFIX = "/opt/wechat/"
 
+FEISHU_GROUP = "4"
+FEISHU_CLASSES = frozenset({
+    "feishu",
+    "Feishu",
+    "bytedance-feishu",
+    "Bytedance-feishu",
+    "lark",
+    "Lark",
+})
+FEISHU_EXE_PREFIX = "/opt/bytedance/feishu/"
+
 SHARED_WMPF_CLASS = "WeChatAppEx"
-BORDERLESS_APP_CLASSES = WECOM_CLASSES | WECHAT_CLASSES | {SHARED_WMPF_CLASS}
+BORDERLESS_APP_CLASSES = WECOM_CLASSES | WECHAT_CLASSES | FEISHU_CLASSES | {SHARED_WMPF_CLASS}
 BORDERLESS_APP_MATCH = MatchAny(*(Match(wm_class=cls) for cls in sorted(BORDERLESS_APP_CLASSES)))
+# Non-tooltip override-redirect popups from chat apps are workspace-bound and swept on hide,
+# whereas meeting HUDs (e.g. Tencent Meeting screen-sharing toolbar & border overlay) must
+# remain visible across workspaces while sharing or minimizing the main meeting window.
+SWEEPABLE_OR_POPUP_CLASSES = BORDERLESS_APP_CLASSES - MEETING_OVERLAY_CLASSES
 
 # Global V1 quiet bottom status bar height:
-# 34 logical px -> 68 physical px at 2x HiDPI (4K 192 DPI) / 34 physical px at 1x (<=1440p).
-DESKTOP_DOCK_LOGICAL_HEIGHT = 34
-DESKTOP_DOCK_RESERVE = 68
+# 40 logical px -> 80 physical px at 2x HiDPI (4K 192 DPI) / 40 physical px at 1x (<=1440p).
+DESKTOP_DOCK_LOGICAL_HEIGHT = 40
+DESKTOP_DOCK_RESERVE = DESKTOP_DOCK_LOGICAL_HEIGHT * 2
 
 # Declarative per-workspace metadata (mode + semantic name + icon, no key numbers shown in UI):
 #   "tiling"  -> MonadTall + Max
@@ -64,6 +81,13 @@ WORKSPACE_META = {
         "icon_path": "/usr/share/icons/hicolor/256x256/apps/wechat.png",
         "color": "#34d399",
     },
+    FEISHU_GROUP: {
+        "mode": "desktop",
+        "name": "飞书",
+        "icon_kind": "img",
+        "icon_path": "/usr/share/icons/hicolor/256x256/apps/feishu.png",
+        "color": "#22d3ee",
+    },
     "w": {"mode": "tiling", "name": "Windows", "icon_kind": "windows", "icon_path": "", "color": "#38bdf8"},
     "e": {"mode": "tiling", "name": "Local", "icon_kind": "local", "icon_path": "", "color": "#60a5fa"},
     "d": {"mode": "tiling", "name": "Docs", "icon_kind": "docs", "icon_path": "", "color": "#f59e0b"},
@@ -75,10 +99,8 @@ WORKSPACE_META = {
         "color": "#a78bfa",
     },
     "v": {"mode": "tiling", "name": "Work", "icon_kind": "work", "icon_path": "", "color": "#38bdf8"},
-    "n": {"mode": "tiling", "name": "Notes", "icon_kind": "notes", "icon_path": "", "color": "#ec4899"},
     "i": {"mode": "tiling", "name": "Remote", "icon_kind": "remote", "icon_path": "", "color": "#818cf8"},
     "o": {"mode": "tiling", "name": "Ops", "icon_kind": "ops", "icon_path": "", "color": "#14b8a6"},
-    "c": {"mode": "tiling", "name": "Lab", "icon_kind": "lab", "icon_path": "", "color": "#c084fc"},
 }
 
 WORKSPACE_MODES = {key: meta["mode"] for key, meta in WORKSPACE_META.items()}
@@ -107,6 +129,7 @@ _DOCK_ICON_PATHS = {
     "wecom": "/usr/share/icons/hicolor/256x256/apps/uniwecom.png",
     "wechat-browser": "/usr/share/icons/hicolor/256x256/apps/wechat-browser.png",
     "wechat": "/usr/share/icons/hicolor/256x256/apps/wechat.png",
+    "feishu": "/usr/share/icons/hicolor/256x256/apps/feishu.png",
     "google-chrome": "/usr/share/icons/hicolor/256x256/apps/google-chrome.png",
     "kitty": "/usr/share/icons/hicolor/256x256/apps/kitty.png",
     "discord": "/usr/share/icons/hicolor/256x256/apps/discord.png",
@@ -167,7 +190,6 @@ def _ungrab_static_dock(win) -> None:
 
 _EXEMPT_WINDOW_NAMES = frozenset({
     "urxvt_scratchpad",
-    "quickshell-tray",
     "quickshell-dock-popup",
     "quickshell-dock",
     "quickshell",
@@ -196,18 +218,22 @@ def is_exempt_floating_window(window) -> bool:
     groups_map = getattr(manager, "groups_map", None) or {}
     scratchpad = groups_map.get("scratchpad")
     if scratchpad is not None:
-        for dropdown in getattr(scratchpad, "dropdowns", {}).values():
-            if getattr(dropdown, "window", None) is window:
-                return True
-        for cfg in getattr(scratchpad, "_dropdownconfig", {}).values():
-            match = getattr(cfg, "match", None)
-            if match is not None:
-                try:
-                    if match.compare(window):
-                        return True
-                except Exception:
-                    pass
-    state = getattr(manager, "_amos_state", None)
+        dropdowns = getattr(scratchpad, "dropdowns", None)
+        if isinstance(dropdowns, dict):
+            for dropdown in dropdowns.values():
+                if getattr(dropdown, "window", None) is window:
+                    return True
+        dd_cfg = getattr(scratchpad, "_dropdownconfig", None)
+        if isinstance(dd_cfg, dict):
+            for cfg in dd_cfg.values():
+                match = getattr(cfg, "match", None)
+                if match is not None:
+                    try:
+                        if match.compare(window):
+                            return True
+                    except Exception:
+                        pass
+    state = getattr(manager, "_amos_runtime", None)
     if isinstance(state, dict):
         holder = state.get("shell")
         shell_obj = getattr(holder, "shell", None) if holder is not None else None
@@ -245,31 +271,155 @@ def _raise_foreground_exempt_windows(manager, screen) -> bool:
     return raised
 
 
-def raise_static_docks(manager) -> None:
-    """Keep visible Quickshell Static taskbar windows above normal windows, below active scratchpads."""
+def _find_visible_static_dock(manager, screen):
+    """Return the visible Quickshell Static taskbar on `screen`, if any."""
     windows_map = getattr(manager, "windows_map", None)
     if not isinstance(windows_map, dict):
-        return
-    raised = False
-    touched_screens = []
-    for win in list(windows_map.values()):
+        return None
+    for win in windows_map.values():
         if not isinstance(win, QtileStatic):
             continue
         if getattr(win, "name", None) != "quickshell":
             continue
-        _ungrab_static_dock(win)
         if getattr(win, "hidden", False):
+            continue
+        win_screen = getattr(win, "screen", None)
+        if screen is None or win_screen is screen:
+            return win
+    return None
+
+
+def raise_window_below_dock(manager, window) -> None:
+    """Raise `window` above peer normal windows without ever stacking it above the taskbar.
+
+    Using X11 ConfigureWindow(sibling=dock_wid, stackmode=Below) keeps the Quickshell
+    Static taskbar untouched in Z-order so switching windows never causes a 1-frame dock flash.
+    """
+    if window is None:
+        return
+    if manager is None:
+        manager = getattr(window, "qtile", None)
+    group = getattr(window, "group", None)
+    screen = getattr(group, "screen", None) if group is not None else None
+    dock_win = _find_visible_static_dock(manager, screen)
+    xwin = getattr(window, "window", None)
+    configure = getattr(xwin, "configure", None)
+    dock_wid = int(getattr(dock_win, "wid", 0) or 0) if dock_win is not None else 0
+    if (
+        type(manager) is Qtile
+        and dock_wid > 0
+        and callable(configure)
+        and getattr(window, "get_wm_type", lambda: "")() != "desktop"
+    ):
+        try:
+            import xcffib.xproto as xproto
+
+            configure(sibling=dock_wid, stackmode=xproto.StackMode.Below)
+            raise_children = getattr(window, "raise_children", None)
+            if callable(raise_children):
+                raise_children()
+            update_lists = getattr(getattr(manager, "core", None), "update_client_lists", None)
+            if callable(update_lists):
+                update_lists()
+            if screen is not None:
+                manager._amos_restacking_depth = (
+                    int(getattr(manager, "_amos_restacking_depth", 0) or 0) + 1
+                )
+                try:
+                    _raise_foreground_overlays(manager, screen)
+                    _raise_foreground_exempt_windows(manager, screen)
+                finally:
+                    manager._amos_restacking_depth = max(
+                        0, int(getattr(manager, "_amos_restacking_depth", 1) or 1) - 1
+                    )
+            patches.raise_unmanaged_meeting_huds(manager)
+            if not getattr(manager, "_amos_switching_group_depth", 0):
+                conn = getattr(getattr(manager, "core", None), "conn", None)
+                flush = getattr(conn, "flush", None)
+                if callable(flush):
+                    flush()
+            return
+        except Exception:
+            pass
+    if manager is not None:
+        manager._amos_restacking_depth = (
+            int(getattr(manager, "_amos_restacking_depth", 0) or 0) + 1
+        )
+    try:
+        if callable(getattr(window, "bring_to_front", None)):
+            window.bring_to_front()
+    finally:
+        if manager is not None:
+            manager._amos_restacking_depth = max(
+                0, int(getattr(manager, "_amos_restacking_depth", 1) or 1) - 1
+            )
+    raise_static_docks(manager)
+
+
+def _raise_foreground_overlays(manager, screen) -> bool:
+    """Keep visible app overlays (toasts/stays-on-top popups) above normal windows and dock."""
+    group = getattr(screen, "group", None) if screen is not None else None
+    if group is None or _screen_has_fullscreen_window(manager, group):
+        return False
+    raised = False
+    for win in iter_desktop_group_windows(manager, group):
+        if not (is_app_overlay(win) or is_meeting_pinned_window(win)):
+            continue
+        if getattr(win, "hidden", False) or getattr(win, "minimized", False):
             continue
         bring = getattr(win, "bring_to_front", None)
         if callable(bring):
             bring()
             raised = True
-        screen = getattr(win, "screen", None)
-        if screen is not None:
-            touched_screens.append(screen)
-    for screen in touched_screens:
-        if _raise_foreground_exempt_windows(manager, screen):
-            raised = True
+    return raised
+
+
+def raise_static_docks(manager) -> None:
+    """Keep taskbar above normal windows, with overlays and active scratchpads above both."""
+    windows_map = getattr(manager, "windows_map", None)
+    if not isinstance(windows_map, dict):
+        return
+    raised = False
+    touched_screens = []
+    seen_screens = set()
+    manager._amos_restacking_depth = int(getattr(manager, "_amos_restacking_depth", 0) or 0) + 1
+    try:
+        for win in list(windows_map.values()):
+            if not isinstance(win, QtileStatic):
+                continue
+            if getattr(win, "name", None) != "quickshell":
+                continue
+            _ungrab_static_dock(win)
+            if getattr(win, "hidden", False):
+                continue
+            bring = getattr(win, "bring_to_front", None)
+            if callable(bring):
+                bring()
+                raised = True
+            screen = getattr(win, "screen", None)
+            if screen is not None and id(screen) not in seen_screens:
+                seen_screens.add(id(screen))
+                touched_screens.append(screen)
+        for screen in getattr(manager, "screens", None) or ():
+            if screen is not None and id(screen) not in seen_screens:
+                seen_screens.add(id(screen))
+                touched_screens.append(screen)
+        seen_groups = set()
+        for screen in touched_screens:
+            group = getattr(screen, "group", None)
+            if group is None or id(group) in seen_groups:
+                continue
+            seen_groups.add(id(group))
+            if _raise_foreground_overlays(manager, screen):
+                raised = True
+            if _raise_foreground_exempt_windows(manager, screen):
+                raised = True
+    finally:
+        manager._amos_restacking_depth = max(
+            0, int(getattr(manager, "_amos_restacking_depth", 1) or 1) - 1
+        )
+    if patches.raise_unmanaged_meeting_huds(manager):
+        raised = True
     if raised:
         conn = getattr(getattr(manager, "core", None), "conn", None)
         flush = getattr(conn, "flush", None)
@@ -302,12 +452,22 @@ def _sync_static_dock_windows(manager, payload: dict) -> None:
             win.hide()
             flushed = True
         elif want and is_hidden and callable(getattr(win, "unhide", None)):
-            win.unhide()
-            if callable(getattr(win, "bring_to_front", None)):
-                win.bring_to_front()
-            _raise_foreground_exempt_windows(manager, screen)
+            manager._amos_restacking_depth = (
+                int(getattr(manager, "_amos_restacking_depth", 0) or 0) + 1
+            )
+            try:
+                win.unhide()
+                if callable(getattr(win, "bring_to_front", None)):
+                    win.bring_to_front()
+                _raise_foreground_overlays(manager, screen)
+                _raise_foreground_exempt_windows(manager, screen)
+            finally:
+                manager._amos_restacking_depth = max(
+                    0, int(getattr(manager, "_amos_restacking_depth", 1) or 1) - 1
+                )
             flushed = True
     if flushed:
+        patches.raise_unmanaged_meeting_huds(manager)
         conn = getattr(getattr(manager, "core", None), "conn", None)
         flush = getattr(conn, "flush", None)
         if callable(flush):
@@ -428,40 +588,133 @@ def is_in_desktop_group(window) -> bool:
 DESKTOP_GROUP_MATCH = Match(func=is_in_desktop_group)
 
 
+_DOCK_HIDDEN_WM_TYPES = frozenset({
+    "desktop",
+    "dock",
+    "toolbar",
+    "menu",
+    "utility",
+    "splash",
+    "dropdown",
+    "tooltip",
+    "notification",
+    "combo",
+    "dnd",
+})
+_DOCK_HIDDEN_WM_STATES = frozenset({"_NET_WM_STATE_SKIP_TASKBAR"})
+
+
+def _window_net_wm_states(window):
+    xwin = getattr(window, "window", None)
+    get_state = getattr(xwin, "get_net_wm_state", None)
+    if not callable(get_state):
+        return ()
+    try:
+        return get_state() or ()
+    except Exception:
+        return ()
+
+
 def is_dock_visible_window(window) -> bool:
-    """Return True for every real interactive workspace window on a desktop workspace."""
+    """Return True for real interactive taskbar-eligible workspace windows (EWMH rules)."""
     if window is None:
         return False
-    if is_exempt_floating_window(window):
+    if is_exempt_floating_window(window) or is_suppressed_meeting_popup(window):
         return False
+    # 1. EWMH _NET_WM_STATE_SKIP_TASKBAR explicitly opts out of taskbars.
+    if any(state in _DOCK_HIDDEN_WM_STATES for state in _window_net_wm_states(window)):
+        return False
+    # 2. Only normal, standalone dialog, or untyped windows belong on the taskbar.
+    #    Utility (e.g. EmojiFloatWnd), toolbar, splash, popup, tooltip, notification,
+    #    dock, and desktop windows are auxiliary chrome rather than taskbar entries.
     get_wm_type = getattr(window, "get_wm_type", None)
     if callable(get_wm_type):
         try:
-            if get_wm_type() in BORDERLESS_POPUP_WM_TYPES:
+            if get_wm_type() in _DOCK_HIDDEN_WM_TYPES:
                 return False
         except Exception:
             pass
-    # Only hide non-interactive notification overlays (WM_HINTS.input == 0);
-    # real interactive windows (including pinned meeting / floating call windows)
-    # must always appear in the taskbar.
-    if is_app_overlay(window):
-        hints = getattr(window, "hints", None)
-        if isinstance(hints, dict) and hints.get("input") == 0:
-            return False
+    # 3. Non-focusable passive overlays / toasts (WM_HINTS.input == 0) cannot be focused.
+    hints = getattr(window, "hints", None)
+    if isinstance(hints, dict) and hints.get("input") is not None and not hints.get("input"):
+        return False
+    # 4. Transient child dialogs attached to a managed parent share their parent's entry.
+    is_transient_for = getattr(window, "is_transient_for", None)
+    if callable(is_transient_for):
+        try:
+            parent = is_transient_for()
+            if parent is not None and parent is not window:
+                return False
+        except Exception:
+            pass
     return True
+
+
+def sync_skip_taskbar_hint(window) -> bool:
+    """Ensure non-taskbar auxiliary windows carry EWMH _NET_WM_STATE_SKIP_TASKBAR.
+
+    Standard X11 task switchers (such as `alttab`) rely on _NET_WM_STATE_SKIP_TASKBAR
+    to exclude utility/toast/transient/helper windows from their window list.
+    """
+    if window is None or is_dock_visible_window(window):
+        return False
+    xwin = getattr(window, "window", None)
+    conn = getattr(getattr(getattr(window, "qtile", None), "core", None), "conn", None)
+    atoms = getattr(conn, "atoms", None)
+    if xwin is None or atoms is None:
+        return False
+    try:
+        skip_atom = atoms["_NET_WM_STATE_SKIP_TASKBAR"]
+    except Exception:
+        return False
+    get_prop = getattr(xwin, "get_property", None)
+    set_prop = getattr(xwin, "set_property", None)
+    if not callable(get_prop) or not callable(set_prop):
+        return False
+    try:
+        raw = get_prop("_NET_WM_STATE", "ATOM", unpack=int)
+        states = list(raw) if raw else []
+        if skip_atom in states:
+            return False
+        states.append(skip_atom)
+        set_prop("_NET_WM_STATE", states)
+        return True
+    except Exception:
+        return False
+
+
+def _dock_focus_owner(window):
+    """Walk transient_for chain up to the nearest dock-visible ancestor window."""
+    seen = set()
+    cur = window
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if is_dock_visible_window(cur):
+            return cur
+        is_transient_for = getattr(cur, "is_transient_for", None)
+        if not callable(is_transient_for):
+            break
+        try:
+            cur = is_transient_for()
+        except Exception:
+            break
+    return None
 
 
 def iter_desktop_group_windows(manager, group):
     """Yield every managed window belonging to `group` without missing minimized/migrated ones."""
     seen: set[int] = set()
+    windows_map = getattr(manager, "windows_map", None)
+    enforce_map = isinstance(windows_map, dict) and (bool(windows_map) or type(manager) is Qtile)
     for win in getattr(group, "windows", ()):
         wid = int(getattr(win, "wid", 0) or 0)
+        if enforce_map and wid and wid not in windows_map:
+            continue
         if wid and wid in seen:
             continue
         if wid:
             seen.add(wid)
         yield win
-    windows_map = getattr(manager, "windows_map", None)
     if isinstance(windows_map, dict):
         for win in windows_map.values():
             if getattr(win, "group", None) is not group:
@@ -495,8 +748,10 @@ def cycle_desktop_group(group, direction: str) -> None:
     else:
         target = candidates[0] if direction == "next" else candidates[-1]
     group.focus(target, warp=False)
-    if getattr(target, "floating", False) and callable(getattr(target, "bring_to_front", None)):
-        target.bring_to_front()
+    if getattr(target, "floating", False):
+        raise_window_below_dock(
+            getattr(group, "qtile", None) or getattr(target, "qtile", None), target
+        )
 
 
 def _lookup_system_icon(name: str) -> str:
@@ -528,6 +783,8 @@ def resolve_dock_icon(window) -> str:
         key = "wecom"
     elif lower & {"wechat"}:
         key = "wechat"
+    elif lower & {"feishu", "bytedance-feishu", "lark"}:
+        key = "feishu"
     elif SHARED_WMPF_CLASS in classes:
         exe = _window_exe(window)
         if exe and exe.startswith(WECOM_EXE_PREFIX):
@@ -542,6 +799,8 @@ def resolve_dock_icon(window) -> str:
             key = "wecom"
         elif exe and exe.startswith(WECHAT_EXE_PREFIX):
             key = "wechat"
+        elif exe and exe.startswith(FEISHU_EXE_PREFIX):
+            key = "feishu"
         else:
             key = ""
     if key:
@@ -555,10 +814,12 @@ def resolve_dock_icon(window) -> str:
     return ""
 
 
-def _screen_has_fullscreen_window(manager, group) -> bool:
+def _screen_has_fullscreen_window(manager, group, *, excluding=None) -> bool:
     if group is None:
         return False
     for win in iter_desktop_group_windows(manager, group):
+        if win is excluding:
+            continue
         if (
             getattr(win, "fullscreen", False)
             and not getattr(win, "hidden", False)
@@ -590,7 +851,7 @@ def workspace_meta_for(group_name: str) -> dict:
     }
 
 
-def build_desktop_dock_state(manager) -> dict:
+def build_desktop_dock_state(manager, *, excluding=None) -> dict:
     """Build per-screen state for the global Quickshell V1 bottom status bar."""
     screens_out = []
     if manager is None:
@@ -601,17 +862,26 @@ def build_desktop_dock_state(manager) -> dict:
         dl = get_desktop_layout(group)
         meta = workspace_meta_for(group_name)
         mode = "desktop" if dl is not None else meta["mode"]
-        visible = group is not None and not _screen_has_fullscreen_window(manager, group)
+        visible = group is not None and not _screen_has_fullscreen_window(
+            manager, group, excluding=excluding
+        )
         windows_out = []
         if group is not None:
             current = getattr(group, "current_window", None)
+            if current is excluding:
+                current = None
+            active_owner = _dock_focus_owner(current)
+            if active_owner is excluding:
+                active_owner = None
             for win in iter_desktop_group_windows(manager, group):
+                if win is excluding:
+                    continue
                 if not is_dock_visible_window(win):
                     continue
                 classes = _window_classes(win)
                 app_name = classes[-1] if classes else ""
                 title = (getattr(win, "name", None) or "").strip() or app_name or "Window"
-                focused = win is current and not getattr(win, "minimized", False)
+                focused = win is active_owner and not getattr(win, "minimized", False)
                 windows_out.append({
                     "wid": int(getattr(win, "wid", 0) or 0),
                     "title": title,
@@ -659,9 +929,12 @@ def publish_desktop_dock(
     *,
     path: pathlib.Path | None = None,
     socket_path: pathlib.Path | None = None,
+    excluding=None,
 ):
     """Push dock state immediately via SOCK_DGRAM + sync Static dock + atomic JSON snapshot."""
     if manager is None:
+        return None
+    if path is None and getattr(manager, "_amos_switching_group_depth", 0):
         return None
     if path is None:
         if type(manager) is not Qtile:
@@ -669,7 +942,7 @@ def publish_desktop_dock(
         path = desktop_dock_state_path()
         if socket_path is None:
             socket_path = desktop_dock_socket_path()
-    payload = build_desktop_dock_state(manager)
+    payload = build_desktop_dock_state(manager, excluding=excluding)
     _sync_static_dock_windows(manager, payload)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     key = str(path)
@@ -814,9 +1087,10 @@ def minimize_desktop_window(window) -> None:
         )
         if next_win is not None and callable(getattr(group, "focus", None)):
             group.focus(next_win, warp=False)
-            if getattr(next_win, "floating", False) and callable(getattr(next_win, "bring_to_front", None)):
-                next_win.bring_to_front()
-            raise_static_docks(manager)
+            if getattr(next_win, "floating", False):
+                raise_window_below_dock(manager, next_win)
+            else:
+                raise_static_docks(manager)
         else:
             group.current_window = None
             clear_focus = getattr(getattr(manager, "core", None), "clear_focus", None)
@@ -870,12 +1144,21 @@ def restore_desktop_window(window) -> None:
             )
             x, y, w, h = clamp_desktop_window_geometry(x, y, w, h, area)
         reconf = getattr(window, "_reconfigure_floating", None)
-        if callable(reconf):
+        if screen is not None and callable(reconf):
             reconf(x=x, y=y, w=w, h=h, new_float_state=FloatStates.FLOATING)
+        elif screen is None:
+            window._float_state = FloatStates.FLOATING
+            window.float_x = x
+            window.float_y = y
+            window._float_width = w
+            window._float_height = h
+            window.width = w
+            window.height = h
         else:
             window.enable_floating()
     sync_ewmh_hidden_state(window, False)
-    if callable(getattr(window, "unhide", None)):
+    group = getattr(window, "group", None)
+    if getattr(group, "screen", None) is not None and callable(getattr(window, "unhide", None)):
         window.unhide()
 
 
@@ -908,8 +1191,188 @@ def _is_window_obscured_in_group(manager, group, window) -> bool:
     return False
 
 
+def activate_window_from_tray(manager, window) -> bool:
+    """Switch to a window's workspace, restore if minimized, and focus/raise it."""
+    if manager is None or window is None:
+        return False
+    manager._amos_tray_activation_until = 0.0
+    manager._amos_tray_activation_pid = None
+    manager._amos_last_blocked_activation = None
+    group = getattr(window, "group", None)
+    if group is None:
+        return False
+    if isinstance(group, ScratchPad) or getattr(group, "name", None) == "scratchpad":
+        activate = getattr(window, "activate", None)
+        if callable(activate):
+            return bool(activate())
+        return False
+
+    cur_screen = getattr(manager, "current_screen", None)
+    if getattr(group, "screen", None) is None:
+        if cur_screen is not None and callable(getattr(cur_screen, "set_group", None)):
+            cur_screen.set_group(group)
+    elif group.screen is not cur_screen:
+        focus_scr = getattr(manager, "focus_screen", None)
+        if callable(focus_scr):
+            focus_scr(group.screen.index, warp=False)
+
+    if getattr(window, "minimized", False):
+        if (
+            get_desktop_layout(window) is not None
+            or getattr(window, "saved_float_state", None) != FloatStates.NOT_FLOATING
+        ):
+            restore_desktop_window(window)
+        else:
+            window.minimized = False
+    if getattr(window, "hidden", False) and callable(getattr(window, "unhide", None)):
+        window.unhide()
+
+    group.focus(window, False)
+    if getattr(window, "floating", False) and get_desktop_layout(window) is None:
+        raise_window_below_dock(manager, window)
+
+    conn = getattr(getattr(manager, "core", None), "conn", None)
+    flush = getattr(conn, "flush", None)
+    if callable(flush):
+        flush()
+    publish_desktop_dock(manager)
+    return True
+
+
+def _is_in_scratchpad(window) -> bool:
+    group = getattr(window, "group", None)
+    return isinstance(group, ScratchPad) or getattr(group, "name", None) == "scratchpad"
+
+
+def arm_tray_activation(manager, ttl: float = 0.8, pid: int | None = None) -> dict:
+    """Grant a short-lived, single-use activation token for an explicit SNI tray click.
+
+    This mirrors Wayland's xdg-activation-v1 / KWin's user-timestamp token:
+    unprompted background _NET_ACTIVE_WINDOW requests still follow
+    focus_on_window_activation='urgent', while an explicit tray click honors
+    the app's activation immediately with zero timers or app-specific hacks.
+    Hidden ScratchPad windows only consume tokens explicitly scoped to their PID.
+    """
+    now = time.monotonic()
+    target_pid = pid if (isinstance(pid, int) and pid > 0) else None
+    blocked = getattr(manager, "_amos_last_blocked_activation", None)
+    if blocked is not None:
+        blocked_ts, blocked_wid = blocked
+        manager._amos_last_blocked_activation = None
+        if (now - blocked_ts) <= 0.15:
+            win = getattr(manager, "windows_map", {}).get(blocked_wid)
+            if isinstance(win, QtileWindow) and getattr(win, "wid", None) == blocked_wid:
+                in_scratchpad = _is_in_scratchpad(win)
+                if not in_scratchpad or (target_pid is not None and _window_pid(win) == target_pid):
+                    manager._amos_tray_activation_until = 0.0
+                    manager._amos_tray_activation_pid = None
+                    activate_window_from_tray(manager, win)
+                    return {"ok": True, "action": "arm_activation", "activated": blocked_wid}
+    manager._amos_tray_activation_until = now + max(0.05, float(ttl))
+    manager._amos_tray_activation_pid = target_pid
+    return {"ok": True, "action": "arm_activation"}
+
+
+def consume_tray_activation(manager, window, *, record_if_blocked: bool = False) -> bool:
+    """Consume an armed tray activation token and immediately activate `window`."""
+    if manager is None or window is None:
+        return False
+    in_scratchpad = _is_in_scratchpad(window)
+    now = time.monotonic()
+    until = float(getattr(manager, "_amos_tray_activation_until", 0.0) or 0.0)
+    armed_pid = getattr(manager, "_amos_tray_activation_pid", None)
+    if until >= now:
+        if in_scratchpad and (armed_pid is None or _window_pid(window) != armed_pid):
+            return False
+        manager._amos_tray_activation_until = 0.0
+        manager._amos_tray_activation_pid = None
+        manager._amos_last_blocked_activation = None
+        return activate_window_from_tray(manager, window)
+    if record_if_blocked and not in_scratchpad:
+        wid = getattr(window, "wid", None)
+        if wid is not None:
+            manager._amos_last_blocked_activation = (now, wid)
+    return False
+
+
+def _window_pid(window):
+    cached = getattr(window, "_amos_cached_pid", None)
+    if isinstance(cached, int) and cached > 0:
+        return cached
+    get_pid = getattr(window, "get_pid", None)
+    if not callable(get_pid):
+        return None
+    try:
+        pid = get_pid()
+    except Exception:
+        return None
+    if isinstance(pid, int) and pid > 0:
+        try:
+            window._amos_cached_pid = pid
+        except Exception:
+            pass
+        return pid
+    return None
+
+
+def activate_sni_pid(manager, pid: int) -> dict:
+    """Bring an off-screen or minimized app window owning an SNI tray icon to the foreground.
+
+    On X11 tiling WMs, inactive workspaces are unmapped (XUnmapWindow). Qt5's
+    QXcbWindow::requestActivateWindow() returns early when m_mapped == false,
+    emitting neither _NET_ACTIVE_WINDOW nor MapRequest. Matching the SNI
+    service's D-Bus Unix PID against EWMH _NET_WM_PID bridges this generically
+    for every app with zero app-name hardcoding or timers.
+    """
+    if manager is not None and isinstance(pid, int) and pid > 0:
+        candidates = []
+        for win in (getattr(manager, "windows_map", None) or {}).values():
+            if not isinstance(win, QtileWindow):
+                continue
+            group = getattr(win, "group", None)
+            if group is None or isinstance(group, ScratchPad):
+                continue
+            if is_app_overlay(win) or is_exempt_floating_window(win):
+                continue
+            if _window_pid(win) == pid:
+                candidates.append(win)
+        if candidates:
+            candidates.sort(
+                key=lambda w: (
+                    0 if getattr(w, "urgent", False) else 1,
+                    0 if is_app_primary_window(w) else 1,
+                    0 if w is getattr(w.group, "current_window", None) else 1,
+                    getattr(w, "wid", 0),
+                )
+            )
+            target = candidates[0]
+            cur_screen = getattr(manager, "current_screen", None)
+            off_screen = getattr(target.group, "screen", None) is not cur_screen
+            needs_restore = bool(
+                getattr(target, "minimized", False) or getattr(target, "hidden", False)
+            )
+            if off_screen or needs_restore:
+                activate_window_from_tray(manager, target)
+                return {
+                    "ok": True,
+                    "action": "activate_sni_pid",
+                    "activated": getattr(target, "wid", 0),
+                }
+    # App is closed-to-tray (0 windows), in a ScratchPad, or already visible on current screen:
+    # arm the single-use activation token so any follow-up activation/map request is honored.
+    return arm_tray_activation(manager, pid=pid)
+
+
 def desktop_dock_action(manager, action: str, xid: int):
     """Handle click actions from the Quickshell bottom taskbar."""
+    if action == "arm_activation":
+        return arm_tray_activation(manager)
+    if action == "activate_sni_pid":
+        try:
+            pid = int(xid)
+        except (TypeError, ValueError):
+            pid = 0
+        return activate_sni_pid(manager, pid)
     try:
         wid = int(xid)
     except (TypeError, ValueError) as exc:
@@ -997,23 +1460,26 @@ def _read_proc_exe(pid):
 
 
 def _window_exe(window):
-    get_pid = getattr(window, "get_pid", None)
-    if not callable(get_pid):
+    cached = getattr(window, "_amos_cached_exe", None)
+    if isinstance(cached, str) and cached:
+        return cached
+    pid = _window_pid(window)
+    if pid is None:
         return None
-    try:
-        pid = get_pid()
-    except Exception:
-        return None
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    return _read_proc_exe(pid)
+    exe = _read_proc_exe(pid)
+    if isinstance(exe, str) and exe:
+        try:
+            window._amos_cached_exe = exe
+        except Exception:
+            pass
+    return exe
 
 
 def matches_app_suite(window, classes, exe_prefix):
     win_classes = _window_classes(window)
     if any(cls in classes for cls in win_classes):
         return True
-    if SHARED_WMPF_CLASS in win_classes:
+    if exe_prefix:
         exe = _window_exe(window)
         return isinstance(exe, str) and exe.startswith(exe_prefix)
     return False
@@ -1021,6 +1487,7 @@ def matches_app_suite(window, classes, exe_prefix):
 
 WECOM_MATCH = Match(func=lambda win: matches_app_suite(win, WECOM_CLASSES, WECOM_EXE_PREFIX))
 WECHAT_MATCH = Match(func=lambda win: matches_app_suite(win, WECHAT_CLASSES, WECHAT_EXE_PREFIX))
+FEISHU_MATCH = Match(func=lambda win: matches_app_suite(win, FEISHU_CLASSES, FEISHU_EXE_PREFIX))
 BORDERLESS_POPUP_WM_TYPES = (
     "menu",
     "dropdown",
@@ -1035,26 +1502,48 @@ BORDERLESS_POPUP_MATCH = MatchAny(*(Match(wm_type=t) for t in BORDERLESS_POPUP_W
 _APP_OVERLAY_STATES = frozenset({"_NET_WM_STATE_STAYS_ON_TOP"})
 
 
+SUPPRESSED_MEETING_POPUP_NAMES = frozenset({"EmojiFloatWnd"})
+
+
+def is_suppressed_meeting_popup(window) -> bool:
+    """Identify unwanted Tencent Meeting floating popups (e.g. EmojiFloatWnd) kept hidden."""
+    if window is None:
+        return False
+    if getattr(window, "name", None) not in SUPPRESSED_MEETING_POPUP_NAMES:
+        return False
+    return any(cls in MEETING_OVERLAY_CLASSES for cls in _window_classes(window))
+
+
 def is_app_overlay(window):
     """Identify WeCom/WeChat non-focusable or stays-on-top notification/toast popups."""
-    if not any(cls in BORDERLESS_APP_CLASSES for cls in _window_classes(window)):
+    classes = _window_classes(window)
+    if not any(cls in BORDERLESS_APP_CLASSES for cls in classes):
         return False
     hints = getattr(window, "hints", None)
     if isinstance(hints, dict) and hints.get("input") is not None and not hints.get("input"):
         return True
-    xwin = getattr(window, "window", None)
-    get_state = getattr(xwin, "get_net_wm_state", None)
-    if callable(get_state):
-        try:
-            states = get_state() or ()
-        except Exception:
-            states = ()
-        if any(state in _APP_OVERLAY_STATES for state in states):
-            return True
+    if any(cls in MEETING_OVERLAY_CLASSES for cls in classes):
+        return False
+    if any(state in _APP_OVERLAY_STATES for state in _window_net_wm_states(window)):
+        return True
     return False
 
 
 APP_OVERLAY_MATCH = Match(func=is_app_overlay)
+
+
+def is_meeting_pinned_window(window):
+    """Identify focusable always-on-top meeting windows (e.g. PiP / mini bar / share HUD)."""
+    classes = _window_classes(window)
+    if not any(cls in MEETING_OVERLAY_CLASSES for cls in classes):
+        return False
+    hints = getattr(window, "hints", None)
+    if isinstance(hints, dict) and hints.get("input") is not None and not hints.get("input"):
+        return False
+    return any(state in _APP_OVERLAY_STATES for state in _window_net_wm_states(window))
+
+
+MEETING_PINNED_MATCH = Match(func=is_meeting_pinned_window)
 
 
 def is_bounded_app_dialog(window):
@@ -1084,8 +1573,10 @@ def is_bounded_app_dialog(window):
 BOUNDED_APP_DIALOG_MATCH = Match(func=is_bounded_app_dialog)
 WECOM_PRIMARY_CLASSES = frozenset({"wecom", "WeCom"})
 WECHAT_PRIMARY_CLASSES = frozenset({"wechat", "WeChat"})
+FEISHU_PRIMARY_CLASSES = FEISHU_CLASSES
 WECOM_MAIN_TITLES = frozenset({"企业微信", "WeCom"})
 WECHAT_MAIN_TITLES = frozenset({"微信", "WeChat"})
+FEISHU_MAIN_TITLES = frozenset({"飞书", "Feishu", "Lark"})
 _NON_PRIMARY_WM_TYPES = frozenset({
     "dialog",
     "utility",
@@ -1096,17 +1587,29 @@ _NON_PRIMARY_WM_TYPES = frozenset({
 
 
 def _primary_app_family(window):
-    """Return (primary_classes, main_titles) for WeCom/WeChat core windows, else None."""
+    """Return (primary_classes, main_titles) for WeCom/WeChat/Feishu core windows, else None."""
     classes = _window_classes(window)
     if any(cls in WECOM_PRIMARY_CLASSES for cls in classes):
         return (WECOM_PRIMARY_CLASSES, WECOM_MAIN_TITLES)
     if any(cls in WECHAT_PRIMARY_CLASSES for cls in classes):
         return (WECHAT_PRIMARY_CLASSES, WECHAT_MAIN_TITLES)
+    if any(cls in FEISHU_PRIMARY_CLASSES for cls in classes):
+        return (FEISHU_PRIMARY_CLASSES, FEISHU_MAIN_TITLES)
     return None
 
 
+def _matches_main_title(title, main_titles):
+    if not isinstance(title, str):
+        return False
+    if title in main_titles:
+        return True
+    if main_titles is FEISHU_MAIN_TITLES:
+        return any(title.endswith(f" - {suffix}") for suffix in main_titles)
+    return False
+
+
 def _is_primary_candidate(window, main_titles):
-    if getattr(window, "name", None) not in main_titles:
+    if not _matches_main_title(getattr(window, "name", None), main_titles):
         return False
     if is_app_overlay(window) or is_bounded_app_dialog(window):
         return False
@@ -1171,7 +1674,8 @@ def is_app_subwindow(window):
         return False
     if SHARED_WMPF_CLASS in _window_classes(window):
         return True
-    if _primary_app_family(window) is None:
+    family = _primary_app_family(window)
+    if family is None or family[0] is FEISHU_PRIMARY_CLASSES:
         return False
     return not is_app_primary_window(window)
 
@@ -1187,18 +1691,20 @@ def is_esc_closable_popup(window):
 
 
 def is_wechat_main_window(window):
-    """Identify the WeChat main window where bare Escape should be swallowed."""
+    """Identify the WeChat main window."""
     if not is_app_primary_window(window):
         return False
     return any(cls in WECHAT_PRIMARY_CLASSES for cls in _window_classes(window))
 
 
 def esc_action_for_window(window):
-    """Return dynamic Escape action for window: 'close', 'swallow', or None."""
+    """Return dynamic Escape action for window: 'close' or None.
+
+    WeChat's main window handles bare Escape natively (layered Back + root absorption
+    in libwechat_next_unread.so), so Qtile must not grab/swallow Escape on it.
+    """
     if is_esc_closable_popup(window):
         return "close"
-    if is_wechat_main_window(window):
-        return "swallow"
     return None
 
 
@@ -1259,6 +1765,7 @@ def build_desktop(snapshot):
         Rule(Match(wm_class="kitty", title="remote"), group="i"),
         Rule(WECOM_MATCH, group=WECOM_GROUP),
         Rule(WECHAT_MATCH, group=WECHAT_GROUP),
+        Rule(FEISHU_MATCH, group=FEISHU_GROUP),
         Rule(Match(wm_class="xfreerdp"), group="w"),
         Rule(Match(wm_class="Google-chrome"), group="f"),
     ]
@@ -1276,6 +1783,7 @@ def build_desktop(snapshot):
             (scratchpad_matches["chatgpt"], "#84A98C"),
             (scratchpad_matches["bookmarks"], "#4F6D7A"),
             (scratchpad_matches["stardict"], "#E83E8C"),
+            (scratchpad_matches["phone"], "#38BDF8"),
             (Match(wm_class="Google-chrome", role="pop-up"), "#6A994E"),
             (Match(wm_class="copyq"), "#E9C46A"),
         ],
@@ -1285,12 +1793,13 @@ def build_desktop(snapshot):
             default=8,
             matches=[
                 (Match(title="urxvt_scratchpad"), 0),
+                (scratchpad_matches["phone"], 0),
                 (Match(wm_class="flameshot"), 0),
                 (Match(wm_class="kitty", title="float"), 0),
                 (Match(wm_class="kitty", title="dtpick"), 0),
-                (Match(title="quickshell-tray"), 0),
                 (Match(title="quickshell-dock-popup"), 0),
                 (BORDERLESS_APP_MATCH, 0),
+                (MEETING_PINNED_MATCH, 0),
                 (BORDERLESS_POPUP_MATCH, 0),
             ],
         ),
@@ -1303,17 +1812,18 @@ def build_desktop(snapshot):
             DESKTOP_GROUP_MATCH,
             BORDERLESS_POPUP_MATCH,
             APP_OVERLAY_MATCH,
+            MEETING_PINNED_MATCH,
             BOUNDED_APP_DIALOG_MATCH,
             APP_SUBWINDOW_MATCH,
             Match(wm_class="Google-chrome", role="pop-up"),
             Match(wm_class="copyq"),
             Match(wm_class="TelegramDesktop"),
             Match(wm_class="kitty", title="dtpick"),
-            Match(title="quickshell-tray"),
             Match(title="quickshell-dock-popup"),
         ],
         no_reposition_rules=[
             APP_OVERLAY_MATCH,
+            MEETING_PINNED_MATCH,
             BORDERLESS_POPUP_MATCH,
             Match(title="quickshell-dock-popup"),
         ],

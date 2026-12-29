@@ -1732,7 +1732,7 @@ class WatchTask:
 class WatchScheduler:
     """Coalesce RandR, resume, and VT/unlock events without downgrading priority."""
 
-    def __init__(self, *, max_defer_sec: float = 5.0) -> None:
+    def __init__(self, *, max_defer_sec: float = 6.0) -> None:
         self._task: WatchTask | None = None
         self._max_defer_sec = max_defer_sec
 
@@ -2023,7 +2023,7 @@ class XorgResumeNudger:
 
 
 def cmd_watch(
-    debounce_sec: float = 0.6,
+    debounce_sec: float = 2.5,
     wake_delay_sec: float = 2.0,
     vt_delay_sec: float = 0.5,
     self_event_quiet_sec: float = 0.5,
@@ -2293,7 +2293,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force a hardware xrandr probe instead of reading cached state.",
     )
     watch_parser = sub.add_parser("watch")
-    watch_parser.add_argument("--debounce", type=float, default=0.6)
+    watch_parser.add_argument("--debounce", type=float, default=2.5)
     watch_parser.add_argument("--wake-delay", type=float, default=2.0)
     return parser
 

@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
+# Safe scrcpy wrapper: no args -> USB + UHID + VA-API default; any args -> pass through verbatim.
 
-# /home/amos/git/scrcpy/run /home/amos/git/scrcpy/release -x 2a70:4ee7
+set -uo pipefail
 
-/usr/bin/scrcpy -SKw
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRCPY_BIN="${SCRCPY_BIN:-/usr/bin/scrcpy}"
+PHONE_MIRROR_BIN="${PHONE_MIRROR_BIN:-${SCRIPT_DIR}/phone-mirror}"
+
+if (( $# == 0 )); then
+    exec "$PHONE_MIRROR_BIN"
+fi
+
+exec "$SCRCPY_BIN" "$@"

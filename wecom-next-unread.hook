@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = uniwecom-bin
+Target = wecom-bin
+Target = uniwecom
+
+[Action]
+Description = Rebuilding WeCom next-unread preload hook...
+When = PostTransaction
+Exec = /home/amos/git/serverconfig/tools/wecom-next-unread/repatch

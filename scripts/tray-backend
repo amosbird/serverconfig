@@ -961,6 +961,328 @@ def format_sysmon_payload(
     }
 
 
+PHONE_MEDIA_APP_NAMES = {
+    "com.luna.music": "汽水音乐",
+    "com.netease.cloudmusic": "网易云音乐",
+    "com.tencent.qqmusic": "QQ音乐",
+    "com.kugou.android": "酷狗音乐",
+    "cn.kuwo.player": "酷我音乐",
+    "com.spotify.music": "Spotify",
+    "com.apple.android.music": "Apple Music",
+    "org.telegram.messenger": "Telegram",
+    "com.google.android.youtube": "YouTube",
+    "com.google.android.apps.youtube.music": "YouTube Music",
+    "tv.danmaku.bili": "哔哩哔哩",
+    "com.ximalaya.ting.android": "喜马拉雅",
+    "com.ss.android.ugc.aweme": "抖音",
+    "com.tencent.mm": "微信",
+    "com.tencent.wework": "企业微信",
+}
+
+_PHONE_MEDIA_PROBE_CMD = (
+    'dumpsys telephony.registry 2>/dev/null | sed -n "s/.*mCallState=\\([0-9]\\).*/CALL=\\1/p"; '
+    'dumpsys media_session 2>/dev/null | awk "'
+    '/Sessions Stack - have [1-9]/ { in_stack=1; next } '
+    '/Sessions Stack - have 0/ { in_stack=0 } '
+    'in_stack && /package=/ { print } '
+    'in_stack && /active=/ { print } '
+    'in_stack && /state=PlaybackState/ { print } '
+    'in_stack && /metadata:/ { print }"'
+)
+
+
+def phone_media_socket_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime_dir) / "qs-tray-phone-media.sock"
+
+
+def is_usb_adb_serial(serial: str) -> bool:
+    if not serial:
+        return False
+    return not (
+        ":" in serial
+        or "._adb-tls-" in serial
+        or "._tcp" in serial
+        or serial.startswith("emulator-")
+    )
+
+
+def pick_usb_adb_serial(track_payload: str) -> str:
+    status, serial = inspect_usb_adb_state(track_payload)
+    return serial if status == "ready" else ""
+
+
+def inspect_usb_adb_state(track_payload: str) -> tuple[str, str]:
+    """Classify USB ADB state from `adb track-devices` payload: (status, serial)."""
+    unauth = ""
+    noperm = ""
+    offline = ""
+    for raw_line in track_payload.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        serial, rest = parts[0], parts[1].strip()
+        if not is_usb_adb_serial(serial):
+            continue
+        state = rest.split()[0] if rest else ""
+        if state == "device":
+            return ("ready", serial)
+        if state == "unauthorized" and not unauth:
+            unauth = serial
+        elif (state == "no" and rest.startswith("no permissions")) or state == "no permissions":
+            if not noperm:
+                noperm = serial
+        elif state == "offline" and not offline:
+            offline = serial
+    if noperm:
+        return ("no_permissions", noperm)
+    if unauth:
+        return ("unauthorized", unauth)
+    if offline:
+        return ("offline", offline)
+    return ("disconnected", "")
+
+
+def _clean_media_field(value: str) -> str:
+    text = value.strip()
+    if text.lower() in ("", "null", "none", "unknown", "unknown artist", "<unknown>"):
+        return ""
+    return text
+
+
+def parse_phone_media_snapshot(raw_text: str) -> dict:
+    call_code = 0
+    sessions: list[dict] = []
+    cur: dict | None = None
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("CALL="):
+            code_str = line[5:].strip()
+            if code_str == "1":
+                call_code = 1
+            elif code_str == "2" and call_code != 1:
+                call_code = 2
+            continue
+        if line.startswith("package="):
+            if cur is not None:
+                sessions.append(cur)
+            cur = {
+                "package": line[len("package="):].strip(),
+                "active": False,
+                "state_name": "NONE",
+                "state_num": 0,
+                "title": "",
+                "artist": "",
+                "album": "",
+            }
+            continue
+        if cur is None:
+            continue
+        if line.startswith("active="):
+            cur["active"] = line[len("active="):].strip().lower() == "true"
+        elif line.startswith("state=PlaybackState"):
+            m = re.search(r"state=([A-Z_]+)\((\d+)\)", line)
+            if m:
+                cur["state_name"] = m.group(1)
+                cur["state_num"] = int(m.group(2))
+        elif line.startswith("metadata:"):
+            m = re.search(r"description=(.+)$", line)
+            if m:
+                parts = [p.strip() for p in m.group(1).split(",")]
+                if len(parts) >= 1:
+                    cur["title"] = _clean_media_field(parts[0])
+                if len(parts) >= 2:
+                    cur["artist"] = _clean_media_field(parts[1])
+                if len(parts) >= 3:
+                    cur["album"] = _clean_media_field(parts[2])
+
+    if cur is not None:
+        sessions.append(cur)
+
+    call_state = "ringing" if call_code == 1 else ("offhook" if call_code == 2 else "idle")
+
+    usable = [s for s in sessions if s["package"] != "com.android.server.telecom"]
+    chosen = None
+    for s in usable:
+        if s["state_num"] in (3, 6):  # PLAYING / BUFFERING
+            chosen = s
+            break
+    if chosen is None:
+        for s in usable:
+            if s["active"] and (s["state_num"] == 2 or s["title"]):
+                chosen = s
+                break
+    if chosen is None:
+        for s in usable:
+            if s["title"]:
+                chosen = s
+                break
+
+    if chosen is None:
+        return {
+            "call_state": call_state,
+            "playback": "idle",
+            "playing": False,
+            "title": "",
+            "artist": "",
+            "package": "",
+        }
+
+    st = chosen["state_num"]
+    if st in (3, 6):
+        playback = "playing"
+    elif st == 2:
+        playback = "paused"
+    elif st == 1:
+        playback = "stopped"
+    else:
+        playback = "idle"
+
+    return {
+        "call_state": call_state,
+        "playback": playback,
+        "playing": playback == "playing",
+        "title": chosen["title"],
+        "artist": chosen["artist"],
+        "package": chosen["package"],
+    }
+
+
+def format_phone_media_payload(
+    *,
+    connected: bool,
+    status: str | None = None,
+    serial: str = "",
+    error_text: str = "",
+    call_state: str = "idle",
+    playback: str = "idle",
+    playing: bool = False,
+    title: str = "",
+    artist: str = "",
+    package: str = "",
+) -> dict:
+    app_name = PHONE_MEDIA_APP_NAMES.get(package, package.split(".")[-1] if package else "")
+    resolved_status = status or ("ready" if connected else "disconnected")
+
+    if resolved_status != "ready":
+        if resolved_status == "unauthorized":
+            display_text = "待授权"
+            level = "warn"
+            tooltip = [
+                f"USB 调试未授权{f' ({serial})' if serial else ''}",
+                "请在手机屏幕上点击「允许 USB 调试」",
+                "点击重新检测",
+            ]
+        elif resolved_status == "no_permissions":
+            display_text = "无权限"
+            level = "danger"
+            tooltip = [
+                f"USB 设备访问无权限{f' ({serial})' if serial else ''}",
+                "可能是 udev 规则未生效或热插拔权限竞态",
+                "点击重置 ADB 并重新连接",
+            ]
+        elif resolved_status == "offline":
+            display_text = "已离线"
+            level = "warn"
+            tooltip = [
+                f"USB 手机处于 offline 状态{f' ({serial})' if serial else ''}",
+                "请重新插拔数据线或点击重试",
+            ]
+        elif resolved_status == "error":
+            display_text = "连接异常"
+            level = "danger"
+            tooltip = [
+                "手机音频同步异常",
+                error_text or "ADB 通信失败或超时",
+                "点击重新连接",
+            ]
+        else:
+            resolved_status = "disconnected"
+            display_text = "未连接"
+            level = "normal"
+            tooltip = [
+                "USB 手机未连接",
+                "插入数据线后自动显示播放控制与来电状态",
+                "快捷键  Ctrl+Alt+Z 上一首 · X 播放/接挂 · C 下一首",
+                "点击重新检测",
+            ]
+
+        return {
+            "connected": False,
+            "status": resolved_status,
+            "serial": serial,
+            "error_text": error_text,
+            "call_state": "idle",
+            "playback": "idle",
+            "playing": False,
+            "title": "",
+            "artist": "",
+            "app": "",
+            "package": "",
+            "display_text": display_text,
+            "level": level,
+            "tooltip": tooltip,
+        }
+
+    if call_state == "ringing":
+        display_text = "来电响铃"
+        level = "good"
+    elif call_state == "offhook":
+        display_text = "通话中"
+        level = "warn"
+    elif title and artist:
+        display_text = f"{title} · {artist}"
+        level = "normal"
+    elif title:
+        display_text = title
+        level = "normal"
+    elif app_name:
+        display_text = app_name
+        level = "normal"
+    else:
+        display_text = "Phone"
+        level = "normal"
+
+    tooltip = []
+    if call_state == "ringing":
+        tooltip.append("手机来电中 · 点击中间按钮或按 Ctrl+Alt+X 接听")
+    elif call_state == "offhook":
+        tooltip.append("手机通话中 · 点击中间按钮或按 Ctrl+Alt+X 挂断")
+    if title:
+        track = f"{title} — {artist}" if artist else title
+        state_zh = "播放中" if playing else ("已暂停" if playback == "paused" else "待机")
+        prefix = f"[{app_name}] " if app_name else ""
+        tooltip.append(f"{prefix}{track} ({state_zh})")
+    elif call_state == "idle":
+        tooltip.append("手机音频就绪（当前无播放曲目）")
+    tooltip.append("快捷键  Ctrl+Alt+Z 上一首 · X 播放/接挂 · C 下一首")
+    if serial:
+        tooltip.append(f"USB 设备  {serial}")
+
+    return {
+        "connected": True,
+        "status": "ready",
+        "serial": serial,
+        "error_text": "",
+        "call_state": call_state,
+        "playback": playback,
+        "playing": playing,
+        "title": title,
+        "artist": artist,
+        "app": app_name,
+        "package": package,
+        "display_text": display_text,
+        "level": level,
+        "tooltip": tooltip,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Event-driven providers (pure GLib/Gio, zero GUI dependencies)
 # ---------------------------------------------------------------------------
@@ -1308,7 +1630,14 @@ class NetworkProvider:
 
 
 class BluetoothProvider:
-    PULSE_EVENT = re.compile(r"Event '\w+' on ([a-z-]+) #")
+    PULSE_EVENT = re.compile(r"Event '(\w+)' on ([a-z-]+) #")
+    SESSION_META_RE = re.compile(
+        r"key:'freeclip\.session\.(state|desired-mode|error|transport-dead)'\s+value:'\"([^\"]*)\"'"
+    )
+    TRANSPORT_DEAD_RE = re.compile(
+        r"key:'freeclip\.session\.transport-dead'\s+value:'\"([^\"]*)\"'"
+    )
+    RECONNECT_COOLDOWN_SECS = 15.0
 
     def __init__(self, system_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
         self.bus = system_bus
@@ -1320,7 +1649,13 @@ class BluetoothProvider:
         self.output_muted = False
         self._pending = False
         self._last_refresh = 0.0
-        self._last_reconnect = 0.0
+        self._last_reconnect = -self.RECONNECT_COOLDOWN_SECS
+        self._last_transport_dead = ""
+        self._reconnecting = False
+        self._deferred_reconnect = False
+        self._reconnect_lock = threading.Lock()
+        self._metadata_proc: subprocess.Popen | None = None
+        self._metadata_recycle_pending = False
         self._procs: list[subprocess.Popen] = []
 
         if self.bus is not None:
@@ -1343,6 +1678,9 @@ class BluetoothProvider:
         except OSError:
             return
         self._procs.append(proc)
+        is_metadata = argv[0] == "pw-metadata"
+        if is_metadata:
+            self._metadata_proc = proc
         assert proc.stdout is not None
 
         def _watch(source, condition):
@@ -1356,10 +1694,34 @@ class BluetoothProvider:
                 proc.wait(timeout=1)
             except Exception:
                 pass
-            GLib.timeout_add_seconds(3, lambda: (self._spawn_watcher(argv, handler), False)[1])
+            if proc in self._procs:
+                self._procs.remove(proc)
+            if is_metadata and self._metadata_proc is proc:
+                self._metadata_proc = None
+            delay_ms = 500 if is_metadata else 3000
+            GLib.timeout_add(delay_ms, lambda: (self._spawn_watcher(argv, handler), False)[1])
             return False
 
         GLib.io_add_watch(proc.stdout, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, _watch)
+
+    def _schedule_metadata_recycle(self) -> None:
+        # WirePlumber owns the PipeWire "default" metadata object and recreates
+        # it on every restart; an existing `pw-metadata -m` client stays alive
+        # bound to the destroyed object and goes silently deaf unless recycled.
+        if self._metadata_recycle_pending:
+            return
+        self._metadata_recycle_pending = True
+        GLib.timeout_add(1000, self._recycle_metadata_watcher)
+
+    def _recycle_metadata_watcher(self) -> bool:
+        self._metadata_recycle_pending = False
+        proc = self._metadata_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return False
 
     def _on_bluez_signal(self, _conn, _sender, _path, _iface, signal, params) -> None:
         if signal == "PropertiesChanged":
@@ -1375,29 +1737,109 @@ class BluetoothProvider:
 
     def _on_pactl_line(self, line: str) -> None:
         m = self.PULSE_EVENT.search(line)
-        if m and m.group(1) in ("card", "server", "sink", "source"):
+        if m and m.group(2) in ("card", "server", "sink", "source"):
+            verb, kind = m.group(1), m.group(2)
+            # Only recycle pw-metadata on server/card topology changes (e.g.
+            # WirePlumber restart), never on normal profile `change` events.
+            if kind == "server" or (kind == "card" and verb in ("new", "remove")):
+                self._schedule_metadata_recycle()
             self.schedule_refresh()
 
     def _on_metadata_line(self, line: str) -> None:
         if "freeclip.session." not in line:
             return
-        if "freeclip.session.transport-dead" in line:
-            now = time.monotonic()
-            if now - self._last_reconnect >= 60.0:
-                self._last_reconnect = now
-                threading.Thread(target=self._reconnect_freeclip, daemon=True).start()
+        m = self.SESSION_META_RE.search(line)
+        if m is not None:
+            key, val = m.group(1), m.group(2)
+            if key == "transport-dead":
+                if not val:
+                    with self._reconnect_lock:
+                        self._last_transport_dead = ""
+                        self._deferred_reconnect = False
+                else:
+                    self._request_reconnect(val)
+            else:
+                field = "desired_mode" if key == "desired-mode" else key
+                if self.session.get(field) != val:
+                    self.session[field] = val
+                    self._emit_snapshot()
         self.schedule_refresh()
 
-    @staticmethod
-    def _reconnect_freeclip() -> None:
+    def _request_reconnect(self, token: str) -> None:
+        with self._reconnect_lock:
+            if not token or token == self._last_transport_dead or self._reconnecting:
+                return
+            now = time.monotonic()
+            remaining = self.RECONNECT_COOLDOWN_SECS - (now - self._last_reconnect)
+            if remaining > 0:
+                if not self._deferred_reconnect:
+                    self._deferred_reconnect = True
+                    delay_ms = int(remaining * 1000) + 50
+                    GLib.timeout_add(
+                        delay_ms,
+                        lambda: (self._run_deferred_reconnect(token), False)[1],
+                    )
+                return
+            self._last_transport_dead = token
+            self._last_reconnect = now
+            self._reconnecting = True
+            self._deferred_reconnect = False
+        threading.Thread(target=self._run_reconnect, daemon=True).start()
+
+    def _run_deferred_reconnect(self, token: str) -> None:
+        with self._reconnect_lock:
+            if not self._deferred_reconnect:
+                return
+            self._deferred_reconnect = False
+        self._request_reconnect(token)
+
+    def _run_reconnect(self) -> None:
         try:
-            subprocess.run(["bluetoothctl", "disconnect", FREECLIP_ADDRESS], timeout=5, check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(1.0)
-            subprocess.run(["bluetoothctl", "connect", FREECLIP_ADDRESS], timeout=10, check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
+            self._reconnect_freeclip()
+        finally:
+            with self._reconnect_lock:
+                self._reconnecting = False
+
+    @staticmethod
+    def _session_needs_reconnect() -> bool:
+        helper = SCRIPT_DIR / "bluetooth-profile"
+        if not helper.exists():
+            return True
+        try:
+            out = subprocess.run(
+                [str(helper), "status", "--json"],
+                capture_output=True, text=True, timeout=4, check=True,
+            ).stdout
+            data = json.loads(out)
+            st = str(data.get("state", ""))
+            return st.endswith("_RECONNECTING") or st == "LOCAL_FALLBACK"
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return True
+
+    @classmethod
+    def _reconnect_freeclip(cls) -> bool:
+        if not cls._session_needs_reconnect():
+            return False
+        try:
+            subprocess.run(
+                ["bluetoothctl", "disconnect", FREECLIP_ADDRESS],
+                timeout=5, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            time.sleep(1.5)
+            for attempt in range(2):
+                res = subprocess.run(
+                    ["bluetoothctl", "connect", FREECLIP_ADDRESS],
+                    timeout=10, check=False,
+                    capture_output=True, text=True,
+                )
+                if res.returncode == 0:
+                    return True
+                if attempt == 0:
+                    time.sleep(2.0)
+        except (OSError, subprocess.SubprocessError):
             pass
+        return False
 
     def schedule_refresh(self) -> None:
         if not self._pending:
@@ -1464,8 +1906,26 @@ class BluetoothProvider:
             data = json.loads(out)
             if data and data.get("state"):
                 self.session = data
+                if str(data["state"]).endswith("_RECONNECTING"):
+                    self._check_pending_transport_dead()
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             pass
+
+    def _check_pending_transport_dead(self) -> None:
+        if not shutil.which("pw-metadata"):
+            return
+        try:
+            out = subprocess.run(
+                ["pw-metadata", "-n", "default", "0", "freeclip.session.transport-dead"],
+                capture_output=True, text=True, timeout=2, check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in out.splitlines():
+            m = self.TRANSPORT_DEAD_RE.search(line)
+            if m and m.group(1):
+                self._request_reconnect(m.group(1))
+                return
 
     def _load_mute(self) -> None:
         try:
@@ -1479,11 +1939,16 @@ class BluetoothProvider:
 
     def _managed_profile(self) -> tuple[str, str, str]:
         st = str(self.session.get("state", ""))
+        desired = str(self.session.get("desired_mode", ""))
         if st == "A2DP_READY":
+            if desired == "hfp":
+                return ("switching", *BT_PROFILE_STYLES["switching"][:2])
             return ("a2dp", *BT_PROFILE_STYLES["a2dp"][:2])
         if st == "HFP_READY":
+            if desired == "a2dp":
+                return ("switching", *BT_PROFILE_STYLES["switching"][:2])
             return ("hfp", *BT_PROFILE_STYLES["hfp"][:2])
-        if st.endswith("_STARTING") or st in ("HFP_RECOVERING", "HFP_RECONNECTING"):
+        if st.endswith("_STARTING") or st.endswith("_RECOVERING") or st.endswith("_RECONNECTING"):
             return ("switching", *BT_PROFILE_STYLES["switching"][:2])
         if st in ("LOCAL_FALLBACK", "DISCONNECTED"):
             return ("local", *BT_PROFILE_STYLES["local"][:2])
@@ -1495,7 +1960,9 @@ class BluetoothProvider:
         self._load_cards()
         self._load_session()
         self._load_mute()
+        self._emit_snapshot()
 
+    def _emit_snapshot(self) -> None:
         connected = [
             (addr, info) for addr, info in sorted(self.devices.items())
             if info.get("connected")
@@ -1613,6 +2080,8 @@ class BluetoothProvider:
             card = str(msg.get("card", ""))
             prof = str(msg.get("profile", ""))
             if addr == FREECLIP_ADDRESS and prof in ("a2dp", "hfp"):
+                self.session["desired_mode"] = prof
+                self._emit_snapshot()
                 spawn_detached([str(SCRIPT_DIR / "bluetooth-profile"), prof])
             elif card and prof:
                 spawn_detached(["pactl", "set-card-profile", card, prof])
@@ -1843,6 +2312,13 @@ def parse_desktop_dock_payload(raw_text: str) -> dict:
     return {"screens": screens}
 
 
+def _warm_qtile_ipc() -> None:
+    try:
+        import libqtile.command.client  # noqa: F401
+    except Exception:
+        pass
+
+
 def _invoke_qtile_dock_action(sub_action: str, wid: int) -> None:
     try:
         from libqtile.command.client import InteractiveCommandClient
@@ -1853,6 +2329,8 @@ def _invoke_qtile_dock_action(sub_action: str, wid: int) -> None:
         return
     except Exception as exc:
         print(f"dock IPC error ({sub_action}, {wid}): {exc}", file=sys.stderr, flush=True)
+    if sub_action in ("arm_activation", "activate_sni_pid"):
+        return
     spawn_detached([
         "qtile", "cmd-obj", "-o", "cmd", "-f", "desktop_dock_action",
         "-a", sub_action, str(wid),
@@ -1866,19 +2344,124 @@ class WindowDockProvider:
         self,
         emit: Emitter,
         *,
+        bus=None,
         state_path: Path | None = None,
         socket_path: Path | None = None,
         action_runner=None,
+        sni_pid_resolver=None,
     ) -> None:
         self.emit = emit
+        self.bus = bus
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
         self.path = state_path or (Path(runtime_dir) / "qtile-desktop-dock.json")
         self.socket_path = socket_path or (Path(runtime_dir) / "qtile-desktop-dock.sock")
         self._action_runner = action_runner or _invoke_qtile_dock_action
+        self._sni_pid_resolver = sni_pid_resolver
+        self._sni_pids: dict[str, int] = {}
+        self._sni_sub_ids: list[int] = []
         self._sock: socket.socket | None = None
         self._watch_id: int | None = None
+        if self._action_runner is _invoke_qtile_dock_action:
+            # Preload Qtile IPC client off the main loop so clicks never pay the ~85ms cold import.
+            threading.Thread(target=_warm_qtile_ipc, daemon=True).start()
+        if self.bus is not None and self._sni_pid_resolver is None:
+            self._subscribe_sni_watcher()
+            self._refresh_sni_pids()
         self._bind_socket()
         self.refresh()
+
+    def _subscribe_sni_watcher(self) -> None:
+        for sig_name in ("StatusNotifierItemRegistered", "StatusNotifierItemUnregistered"):
+            try:
+                sub_id = self.bus.signal_subscribe(
+                    "org.kde.StatusNotifierWatcher",
+                    "org.kde.StatusNotifierWatcher",
+                    sig_name,
+                    "/StatusNotifierWatcher",
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_sni_watcher_signal,
+                    None,
+                )
+                self._sni_sub_ids.append(sub_id)
+            except Exception:
+                pass
+
+    def _on_sni_watcher_signal(self, *_args) -> None:
+        self._refresh_sni_pids()
+
+    def _refresh_sni_pids(self) -> None:
+        if self.bus is None:
+            return
+        try:
+            res = self.bus.call_sync(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant(
+                    "(ss)",
+                    ("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            entries = res.unpack()[0]
+        except Exception:
+            return
+        mapping: dict[str, int] = {}
+        for entry in entries:
+            if "/" in entry:
+                svc, path = entry.split("/", 1)
+                path = "/" + path
+            else:
+                svc, path = entry, "/StatusNotifierItem"
+            try:
+                iid = self.bus.call_sync(
+                    svc,
+                    path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.kde.StatusNotifierItem", "Id")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                ).unpack()[0]
+                pid = int(
+                    self.bus.call_sync(
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "GetConnectionUnixProcessID",
+                        GLib.Variant("(s)", (svc,)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        500,
+                        None,
+                    ).unpack()[0]
+                )
+                if iid and pid > 0:
+                    mapping[str(iid)] = pid
+            except Exception:
+                continue
+        self._sni_pids = mapping
+
+    def _resolve_sni_pid(self, sni_id: str) -> int:
+        if not sni_id:
+            return 0
+        if self._sni_pid_resolver is not None:
+            try:
+                return int(self._sni_pid_resolver(sni_id) or 0)
+            except Exception:
+                return 0
+        pid = self._sni_pids.get(sni_id, 0)
+        if pid <= 0:
+            self._refresh_sni_pids()
+            pid = self._sni_pids.get(sni_id, 0)
+        return pid
 
     def _bind_socket(self) -> None:
         try:
@@ -1902,6 +2485,13 @@ class WindowDockProvider:
             self.close()
 
     def close(self) -> None:
+        if self.bus is not None:
+            for sub_id in self._sni_sub_ids:
+                try:
+                    self.bus.signal_unsubscribe(sub_id)
+                except Exception:
+                    pass
+            self._sni_sub_ids.clear()
         if self._watch_id is not None:
             GLib.source_remove(self._watch_id)
             self._watch_id = None
@@ -1944,6 +2534,24 @@ class WindowDockProvider:
     def handle(self, action: str, msg: dict) -> None:
         if action == "dock.refresh":
             self.refresh()
+            return
+        if action == "dock.arm_activation":
+            if self._action_runner is _invoke_qtile_dock_action:
+                threading.Thread(
+                    target=self._action_runner, args=("arm_activation", 0), daemon=True
+                ).start()
+            else:
+                self._action_runner("arm_activation", 0)
+            return
+        if action == "dock.activate_sni":
+            sni_id = str(msg.get("id", "") or "").strip()
+            pid = self._resolve_sni_pid(sni_id)
+            if self._action_runner is _invoke_qtile_dock_action:
+                threading.Thread(
+                    target=self._action_runner, args=("activate_sni_pid", pid), daemon=True
+                ).start()
+            else:
+                self._action_runner("activate_sni_pid", pid)
             return
         sub = action.removeprefix("dock.")
         if sub not in ("activate", "toggle_maximize", "close"):
@@ -2245,6 +2853,312 @@ class SysmonProvider:
         return False
 
 
+class PhoneMediaProvider:
+    """Event-driven USB phone audio & call state provider for the Quickshell dock.
+
+    - Watches USB phone attach/detach via `adb track-devices` (zero polling when unplugged).
+    - Polls active MediaSession + telephony call state every 2.5s in a worker thread only while
+      a USB device is attached, plus immediate double-refresh after any media/call control action.
+    - Listens on a non-blocking UNIX datagram socket so global hotkey invocations (`phone-media`)
+      trigger instant button press animations and state sync on the dock.
+    """
+
+    POLL_SECS = 2.5
+
+    def __init__(self, emit: Emitter, *, adb_bin: str = "/usr/bin/adb") -> None:
+        self.emit = emit
+        self.adb_bin = adb_bin if os.path.exists(adb_bin) else (shutil.which("adb") or adb_bin)
+        self._stop = threading.Event()
+        self._connected = False
+        self._status = "disconnected"
+        self._serial = ""
+        self._probe_failures = 0
+        self._perm_retried_serial = ""
+        self._refresh_in_flight = False
+        self._pulse_seq = 0
+        self._alert_seq = 0
+        self._sock: socket.socket | None = None
+        self._sock_path = phone_media_socket_path()
+        self._sock_watch_id: int | None = None
+        self._poll_timer_id: int | None = None
+        self._track_proc: subprocess.Popen | None = None
+
+        self.emit.send("phone_media", format_phone_media_payload(connected=False, status="disconnected"))
+        self._start_pulse_socket()
+        threading.Thread(target=self._track_devices_loop, daemon=True).start()
+
+    def _start_pulse_socket(self) -> None:
+        try:
+            self._sock_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._sock_path.exists():
+                self._sock_path.unlink()
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.bind(str(self._sock_path))
+            self._sock = sock
+            self._sock_watch_id = GLib.io_add_watch(
+                sock.fileno(), GLib.IO_IN, self._on_pulse_readable
+            )
+        except OSError:
+            self._sock = None
+
+    def _on_pulse_readable(self, _fd, _condition) -> bool:
+        if self._sock is None:
+            return False
+        while True:
+            try:
+                raw = self._sock.recv(2048)
+            except BlockingIOError:
+                break
+            except OSError:
+                return False
+            if not raw:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8", errors="ignore"))
+            except json.JSONDecodeError:
+                continue
+            btn = msg.get("pulse")
+            if btn in ("prev", "toggle", "next"):
+                if self._connected:
+                    self._emit_pulse(btn)
+            err = msg.get("error")
+            if isinstance(err, str) and err:
+                self._emit_alert(err, str(msg.get("detail", "")))
+            if msg.get("refresh"):
+                self._schedule_post_action_refresh()
+        return True
+
+    def _emit_pulse(self, button: str) -> None:
+        self._pulse_seq += 1
+        self.emit.send(
+            "phone_media_pulse",
+            {"button": button, "seq": self._pulse_seq},
+            force=True,
+        )
+
+    def _emit_alert(self, reason: str, detail: str = "") -> None:
+        self._alert_seq += 1
+        self.emit.send(
+            "phone_media_alert",
+            {"reason": reason, "detail": detail, "seq": self._alert_seq},
+            force=True,
+        )
+
+    def _schedule_post_action_refresh(self) -> None:
+        GLib.timeout_add(180, lambda: (self.refresh(), False)[1])
+        GLib.timeout_add(800, lambda: (self.refresh(), False)[1])
+
+    def _set_usb_state(self, status: str, serial: str, error_text: str = "") -> bool:
+        prev_connected = self._connected
+        prev_status = self._status
+        prev_serial = self._serial
+        self._status = status
+        self._serial = serial
+        self._connected = status == "ready" and bool(serial)
+
+        if not self._connected:
+            self._probe_failures = 0
+            if self._poll_timer_id is not None:
+                GLib.source_remove(self._poll_timer_id)
+                self._poll_timer_id = None
+            if status == "no_permissions" and serial and self._perm_retried_serial != serial:
+                self._perm_retried_serial = serial
+                threading.Thread(target=self._recover_adb_server, daemon=True).start()
+            if prev_connected or prev_status != status or prev_serial != serial or error_text:
+                self.emit.send(
+                    "phone_media",
+                    format_phone_media_payload(
+                        connected=False,
+                        status=status,
+                        serial=serial,
+                        error_text=error_text,
+                    ),
+                )
+            return False
+
+        self._perm_retried_serial = ""
+        self._probe_failures = 0
+        if self._poll_timer_id is None:
+            self._poll_timer_id = GLib.timeout_add(int(self.POLL_SECS * 1000), self._poll_tick)
+        if not prev_connected or serial != prev_serial or prev_status != "ready":
+            self.refresh()
+        return False
+
+    def _recover_adb_server(self) -> None:
+        try:
+            subprocess.run(
+                [self.adb_bin, "kill-server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            subprocess.run(
+                [self.adb_bin, "start-server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def _poll_tick(self) -> bool:
+        if not self._connected or self._stop.is_set():
+            self._poll_timer_id = None
+            return False
+        self.refresh()
+        return True
+
+    def _track_devices_loop(self) -> None:
+        while not self._stop.is_set():
+            if not (os.path.exists(self.adb_bin) or shutil.which(self.adb_bin)):
+                GLib.idle_add(self._set_usb_state, "error", "", f"未找到 adb: {self.adb_bin}")
+                self._stop.wait(10.0)
+                continue
+            had_stream = False
+            try:
+                proc = subprocess.Popen(
+                    [self.adb_bin, "track-devices"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._track_proc = proc
+                stdout = proc.stdout
+                assert stdout is not None
+                while not self._stop.is_set():
+                    hdr = stdout.read(4)
+                    if len(hdr) < 4:
+                        break
+                    try:
+                        length = int(hdr.decode("ascii"), 16)
+                    except ValueError:
+                        break
+                    body = stdout.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
+                    had_stream = True
+                    status, serial = inspect_usb_adb_state(body)
+                    GLib.idle_add(self._set_usb_state, status, serial, "")
+                proc.wait(timeout=1)
+            except Exception as exc:
+                GLib.idle_add(self._set_usb_state, "error", "", str(exc))
+            finally:
+                self._track_proc = None
+            if not self._stop.is_set():
+                if had_stream:
+                    GLib.idle_add(self._set_usb_state, "disconnected", "", "")
+                else:
+                    GLib.idle_add(self._set_usb_state, "error", "", "adb 服务未响应，正在重试…")
+                self._stop.wait(3.0)
+
+    def refresh(self) -> None:
+        if not self._connected or self._refresh_in_flight:
+            return
+        self._refresh_in_flight = True
+        serial = self._serial
+        threading.Thread(target=self._probe_worker, args=(serial,), daemon=True).start()
+
+    def _probe_worker(self, serial: str) -> None:
+        payload = None
+        err_msg = ""
+        try:
+            args = [self.adb_bin, "-s", serial, "shell", _PHONE_MEDIA_PROBE_CMD] if serial else [
+                self.adb_bin, "-d", "shell", _PHONE_MEDIA_PROBE_CMD
+            ]
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                parsed = parse_phone_media_snapshot(res.stdout)
+                payload = format_phone_media_payload(
+                    connected=True,
+                    status="ready",
+                    serial=serial,
+                    call_state=parsed["call_state"],
+                    playback=parsed["playback"],
+                    playing=parsed["playing"],
+                    title=parsed["title"],
+                    artist=parsed["artist"],
+                    package=parsed["package"],
+                )
+            else:
+                err_msg = (res.stderr or res.stdout or f"adb exit {res.returncode}").strip().splitlines()[-1]
+        except subprocess.TimeoutExpired:
+            err_msg = "ADB 查询超时"
+        except Exception as exc:
+            err_msg = str(exc)
+        GLib.idle_add(self._finish_probe, payload, err_msg)
+
+    def _finish_probe(self, payload: dict | None, err_msg: str = "") -> bool:
+        self._refresh_in_flight = False
+        if payload is not None and self._connected:
+            self._probe_failures = 0
+            self.emit.send("phone_media", payload)
+        elif self._connected and err_msg:
+            self._probe_failures += 1
+            if self._probe_failures >= 2:
+                self.emit.send(
+                    "phone_media",
+                    format_phone_media_payload(
+                        connected=False,
+                        status="error",
+                        serial=self._serial,
+                        error_text=err_msg,
+                    ),
+                )
+        return False
+
+    def handle(self, action: str, msg: dict) -> None:
+        if action == "phone_media.control":
+            cmd = str(msg.get("cmd", ""))
+            if cmd in ("prev", "toggle", "next"):
+                if not self._connected:
+                    self._emit_alert(self._status)
+                    return
+                spawn_detached([str(SCRIPT_DIR / "phone-media"), cmd, "--from-dock"])
+                self._schedule_post_action_refresh()
+        elif action == "phone_media.reconnect":
+            self._perm_retried_serial = ""
+            if self._status in ("no_permissions", "error", "offline"):
+                threading.Thread(target=self._recover_adb_server, daemon=True).start()
+            elif self._connected:
+                self.refresh()
+            else:
+                self._emit_alert(self._status)
+        elif action == "phone_media.refresh":
+            self.refresh()
+
+    def cleanup(self) -> None:
+        self._stop.set()
+        if self._poll_timer_id is not None:
+            GLib.source_remove(self._poll_timer_id)
+            self._poll_timer_id = None
+        if self._sock_watch_id is not None:
+            GLib.source_remove(self._sock_watch_id)
+            self._sock_watch_id = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        try:
+            if self._sock_path.exists():
+                self._sock_path.unlink()
+        except OSError:
+            pass
+        proc = self._track_proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
 class TrayBackend:
     def __init__(self) -> None:
         self.emit = Emitter()
@@ -2263,7 +3177,8 @@ class TrayBackend:
         self.gpu = GpuProvider(self.emit)
         self.battery = BatteryProvider(self.system_bus, self.emit)
         self.sysmon = SysmonProvider(self.emit)
-        self.dock = WindowDockProvider(self.emit)
+        self.phone_media = PhoneMediaProvider(self.emit)
+        self.dock = WindowDockProvider(self.emit, bus=self.session_bus)
 
     def dispatch(self, line: str) -> None:
         line = line.strip()
@@ -2281,6 +3196,7 @@ class TrayBackend:
             self.gpu.refresh(refresh_layout=False)
             self.battery.refresh()
             self.sysmon.refresh(force_mounts=True)
+            self.phone_media.refresh()
             self.dock.refresh()
         elif action == "copy":
             copy_to_clipboard(str(msg.get("text", "")))
@@ -2296,6 +3212,8 @@ class TrayBackend:
             self.battery.handle(action, msg)
         elif action.startswith("sysmon."):
             self.sysmon.handle(action, msg)
+        elif action.startswith("phone_media."):
+            self.phone_media.handle(action, msg)
         elif action.startswith("dock."):
             self.dock.handle(action, msg)
 
@@ -2318,6 +3236,7 @@ class TrayBackend:
             loop.run()
         finally:
             self.dock.close()
+            self.phone_media.cleanup()
             self.bluetooth.cleanup()
 
 

@@ -165,17 +165,17 @@ class X11ReloadLifecycleTest(unittest.TestCase):
             manager.current_screen = manager.screens[1]
             windows = [FakeWindow(manager, index + 501, group=name, focused=focused)
                        for index, (name, focused) in enumerate((
-                           ("scratchpad", False), ("h", False), ("f", True), ("c", False)))]
+                           ("scratchpad", False), ("h", False), ("f", True), ("o", False)))]
             for window in windows:
                 window.fullscreen = False
                 window.can_steal_focus = True
-            tiled = FakeWindow(manager, 505, group="c", focused=False)
+            tiled = FakeWindow(manager, 505, group="o", focused=False)
             tiled.floating = False
             tiled.fullscreen = False
             tiled.can_steal_focus = True
-            group_c = manager.groups_map["c"]
-            group_c.tiled_windows.add(tiled)
-            for layout in group_c.layouts:
+            group_o = manager.groups_map["o"]
+            group_o.tiled_windows.add(tiled)
+            for layout in group_o.layouts:
                 layout.add_client(tiled)
             windows.append(tiled)
             module = fixture.module("scratchpads")
@@ -226,7 +226,7 @@ class X11ReloadLifecycleTest(unittest.TestCase):
                 self.assertIn(window, window.group.windows)
             self.assertEqual(manager.current_group.name, "f")
             self.assertIs(manager.current_window, windows[2])
-            self.assertIn(tiled, manager.groups_map["c"].layout.clients.clients)
+            self.assertIn(tiled, manager.groups_map["o"].layout.clients.clients)
             self.assertEqual(manager.groups_map["scratchpad"].dropdowns["stardict"].window,
                              windows[0])
 
@@ -820,7 +820,11 @@ class ReloadLifecycleTest(unittest.TestCase):
             "client_urgent_hint_changed": [runtime.publish_desktop_dock_hook],
             "focus_change": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
             "float_change": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
-            "setgroup": [runtime.sync_esc_close_hook, runtime.publish_desktop_dock_hook],
+            "setgroup": [
+                runtime.sync_esc_close_hook,
+                runtime.sweep_tooltips_hook,
+                runtime.publish_desktop_dock_hook,
+            ],
             "current_screen_change": [
                 runtime.sync_esc_close_hook,
                 runtime.publish_desktop_dock_hook,

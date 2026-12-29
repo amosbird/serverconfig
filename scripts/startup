@@ -38,6 +38,7 @@ run_bg "caps-indicator" caps-indicator
 # back to XEmbed.
 run "qs-tray" systemctl --user start qs-tray.service
 run "qs-tray-ready" qs-tray wait-ready
+run "win11-alttab" systemctl --user start win11-alttab.service
 run "display-watcher" systemctl --user start display-watcher.service
 run "redshift" redshiftctl on
 run "xset-dpms" xset s off -dpms
@@ -60,8 +61,6 @@ run_bg "xsettingsd" xsettingsd
 
 run_fish_bg "dunst" "dunst &> /tmp/dunst.log &"
 run "copyq" systemctl --user start copyq.service
-# fish -c "runscrcpy  &> /dev/null &"
-# fish -c "rungnirehtet &"
 run_fish_bg "udiskie" "udiskie &> /tmp/udiskie.log &"
 run "microsocks-fw" sudo iptables -C INPUT -p tcp --dport 8080 -i lo -j ACCEPT 2>/dev/null \
     || { sudo iptables -A INPUT -p tcp --dport 8080 -i lo -j ACCEPT; \

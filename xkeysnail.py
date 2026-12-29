@@ -148,18 +148,29 @@ define_keymap(
 )
 
 define_keymap(
-    re.compile(r"^(wecom|WeCom|wechat|WeChat|WeChatAppEx)$"),
+    re.compile(
+        r"^(wecom|WeCom|wechat|WeChat|WeChatAppEx|"
+        r"feishu|Feishu|bytedance-feishu|Bytedance-feishu|lark|Lark)$"
+    ),
     {
         K("C-k"): K("up"),
         K("C-j"): K("down"),
     },
-    "WeCom/WeChat up/down keys",
+    "WeCom/WeChat/Feishu up/down keys",
 )
 
 define_keymap(
     re.compile(r"^(wecom|WeCom)$"),
-    {K(f"C-key_{n}"): [] for n in range(1, 10)},
-    "WeCom disable sidebar Ctrl+1..9 tab shortcuts",
+    {K(f"C-key_{n}"): [] for n in range(10)},
+    "WeCom disable Ctrl+0 zoom reset and Ctrl+1..9 sidebar tab shortcuts",
+)
+
+define_keymap(
+    re.compile(r"^scrcpy$"),
+    {
+        K("esc"): K("RM-b"),
+    },
+    "scrcpy Escape -> Android BACK (RAlt+b)",
 )
 
 # Zoom reset/out/in: LSuper-F1/F2/F3 mirrors Emacs' bare F1/F2/F3 in every other app.

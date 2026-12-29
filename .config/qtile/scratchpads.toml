@@ -3,7 +3,7 @@
 [[dropdowns]]
 name = "ioa"
 command = "systemctl --user start ioagui.service"
-match = [{title = "iOA"}]
+match = [{title = "iOA"}, {wm_class = "iOALinux"}]
 x = 0.26
 y = 0.224
 width = 0.8
@@ -74,4 +74,16 @@ width = 0.5
 height = 0.8
 opacity = 0.75
 on_focus_lost_hide = true
+warp_pointer = true
+
+[[dropdowns]]
+name = "phone"
+command = "phone-mirror"
+match = [{title = "scrcpy-phone"}]
+x = 0.3806
+y = 0.01
+width = 0.2388
+height = 0.98
+opacity = 1.0
+on_focus_lost_hide = false
 warp_pointer = true

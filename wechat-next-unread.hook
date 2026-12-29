@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = wechat-bin
+
+[Action]
+Description = Rebuilding WeChat next-unread preload hook...
+When = PostTransaction
+Exec = /home/amos/git/serverconfig/tools/wechat-next-unread/repatch

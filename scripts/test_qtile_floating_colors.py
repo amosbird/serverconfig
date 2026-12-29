@@ -29,6 +29,7 @@ class FloatingBorderColorsTest(unittest.TestCase):
             ("chatgpt", ("chatgpt",), "normal", "#84A98C"),
             ("Bookmarks", ("bookmark-manager",), "normal", "#4F6D7A"),
             ("stardict", ("kitty",), "normal", "#E83E8C"),
+            ("scrcpy-phone", ("scrcpy",), "normal", "#38BDF8"),
             ("popup", ("Google-chrome",), "pop-up", "#6A994E"),
             ("copyq", ("copyq",), "normal", "#E9C46A"),
         ]
@@ -40,13 +41,15 @@ class FloatingBorderColorsTest(unittest.TestCase):
 
     def test_borderless_utility_windows_have_zero_width(self):
         for title, classes in (("float", ("kitty",)), ("dtpick", ("kitty",)),
-                               ("quickshell-tray", ()),
                                ("quickshell-dock-popup", ()),
-                               ("urxvt_scratchpad", ("kitty",)), ("shot", ("flameshot",)),
+                               ("urxvt_scratchpad", ("kitty",)), ("scrcpy-phone", ("scrcpy",)),
+                               ("shot", ("flameshot",)),
                                ("企业微信", ("WeCom", "wecom")),
                                ("微信", ("wechat", "wechat")),
                                ("WeChat", ("WeChat", "WeChat")),
                                ("WeChatAppEx", ("WeChatAppEx", "WeChatAppEx")),
+                               ("飞书", ("feishu", "Feishu")),
+                               ("Feishu", ("bytedance-feishu", "Bytedance-feishu")),
                                ("libwemeet.so", ("libwemeet.so", "libwemeet.so"))):
             with self.subTest(title=title):
                 self.assertEqual(self.layout.border_width.get_border_for_window(
@@ -137,6 +140,37 @@ class FloatingBorderColorsTest(unittest.TestCase):
         toast._amos_paint_borders.assert_called_once_with("#FFB300", 0)
         self.assertEqual(toast._old_bw, 0)
 
+        # Focusable always-on-top meeting windows (PiP / mini bar / share HUD) float
+        # borderless without repositioning while remaining focusable (not app overlays);
+        # passive non-focusable meeting overlays (input=0) stay blocked as app overlays.
+        desktop = self.fixture.module("desktop")
+        meeting_pip = make_app_win(
+            ("libwemeet.so", "libwemeet.so"),
+            title="会议画中画",
+            input_hint=1,
+            net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
+        )
+        meeting_osd = make_app_win(
+            ("libwemeet.so", "libwemeet.so"),
+            title="提示",
+            input_hint=0,
+            net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
+        )
+        self.assertFalse(desktop.is_app_overlay(meeting_pip))
+        self.assertTrue(desktop.is_meeting_pinned_window(meeting_pip))
+        self.assertTrue(self.layout.match(meeting_pip))
+        self.assertTrue(any(m.compare(meeting_pip) for m in self.layout.no_reposition_rules))
+        self.assertEqual(self.layout.border_width.get_border_for_window(meeting_pip), 0)
+        meeting_pip._amos_focus = mock.Mock()
+        patches.new_focus(meeting_pip, warp=False)
+        meeting_pip._amos_focus.assert_called_once_with(False)
+
+        self.assertTrue(desktop.is_app_overlay(meeting_osd))
+        self.assertFalse(desktop.is_meeting_pinned_window(meeting_osd))
+        meeting_osd._amos_focus = mock.Mock()
+        patches.new_focus(meeting_osd, warp=False)
+        meeting_osd._amos_focus.assert_not_called()
+
         # Mini-program windows (WeChatAppEx) float borderless at their natural portrait size
         # without being forced into no_reposition_rules (Qtile centers them on screen).
         miniprogram = make_app_win(
@@ -211,6 +245,9 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.manager.groups_map["3"].layout = desktop.DesktopLayout().clone(
             self.manager.groups_map["3"]
         )
+        self.manager.groups_map["4"].layout = desktop.DesktopLayout().clone(
+            self.manager.groups_map["4"]
+        )
 
         def make_win(wid, group_name, classes, title):
             win = FakeWindow(self.manager, wid=wid, group=group_name, name=title)
@@ -227,29 +264,35 @@ class FloatingBorderColorsTest(unittest.TestCase):
         helper_in_2 = make_win(2005, "2", ("unknown-helper",), "Preview")
         wechat_main = make_win(3001, "3", ("wechat", "wechat"), "微信")
         wechat_popup = make_win(3002, "3", ("wechat", "wechat"), "图片查看")
+        feishu_main = make_win(3501, "4", ("feishu", "Feishu"), "消息 - 飞书")
+        feishu_doc = make_win(3502, "4", ("feishu", "Feishu"), "周报文档 - 飞书")
         tiled_kitty = make_win(4001, "h", ("kitty", "kitty"), "local")
 
         # Every window on DesktopLayout groups floats natively; tiling groups stay untouched.
         for win in (
             wecom_main, wecom_popup, meeting, meeting_dialog, helper_in_2,
-            wechat_main, wechat_popup,
+            wechat_main, wechat_popup, feishu_main, feishu_doc,
         ):
             self.assertTrue(self.layout.match(win), win.name)
             win.floating = True
         self.assertFalse(self.layout.match(tiled_kitty))
 
         # Canonical primary detection works when both primary and secondary windows are floating:
-        # Escape closes popups, swallows on WeChat main, and never kills WeCom main or Meeting.
+        # Escape closes WeCom/WeChat popups and never grabs/kills main, Meeting, or Feishu windows.
         self.assertTrue(desktop.is_app_primary_window(wecom_main))
         self.assertFalse(desktop.is_app_primary_window(wecom_popup))
         self.assertTrue(desktop.is_app_primary_window(wechat_main))
         self.assertFalse(desktop.is_app_primary_window(wechat_popup))
+        self.assertTrue(desktop.is_app_primary_window(feishu_main))
+        self.assertFalse(desktop.is_app_primary_window(feishu_doc))
         self.assertIsNone(desktop.esc_action_for_window(wecom_main))
         self.assertEqual(desktop.esc_action_for_window(wecom_popup), "close")
         self.assertIsNone(desktop.esc_action_for_window(meeting))
         self.assertIsNone(desktop.esc_action_for_window(meeting_dialog))
-        self.assertEqual(desktop.esc_action_for_window(wechat_main), "swallow")
+        self.assertIsNone(desktop.esc_action_for_window(wechat_main))
         self.assertEqual(desktop.esc_action_for_window(wechat_popup), "close")
+        self.assertIsNone(desktop.esc_action_for_window(feishu_main))
+        self.assertIsNone(desktop.esc_action_for_window(feishu_doc))
 
 
 if __name__ == "__main__":

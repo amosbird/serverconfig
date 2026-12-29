@@ -1,11 +1,15 @@
 [Added Associations]
 x-scheme-handler/discord=discord.desktop;
+x-scheme-handler/feishu=feishu.desktop;
+x-scheme-handler/feishu-open=feishu.desktop;
 x-scheme-handler/ioa=ioa-open.desktop;
+x-scheme-handler/lark=feishu.desktop;
 x-scheme-handler/tg=org.telegram.desktop.desktop;
 x-scheme-handler/uniwecom=uniwecom.desktop;
 x-scheme-handler/wework=uniwecom.desktop;
 x-scheme-handler/wxwork=uniwecom.desktop;
 x-scheme-handler/wxworksaas=uniwecom.desktop;
+x-scheme-handler/x-feishu=feishu.desktop;
 
 [Default Applications]
 application/pdf=zathura.desktop;
@@ -28,11 +32,15 @@ video/x-m4v=mympv.desktop;
 video/x-matroska=mympv.desktop;
 video/x-ms-wmv=mympv.desktop;
 x-scheme-handler/discord=discord.desktop;
+x-scheme-handler/feishu=feishu.desktop;
+x-scheme-handler/feishu-open=feishu.desktop;
 x-scheme-handler/http=chromium-amos.desktop;
 x-scheme-handler/https=chromium-amos.desktop;
 x-scheme-handler/ioa=ioa-open.desktop;
+x-scheme-handler/lark=feishu.desktop;
 x-scheme-handler/tg=org.telegram.desktop.desktop;
 x-scheme-handler/uniwecom=uniwecom.desktop;
 x-scheme-handler/wework=uniwecom.desktop;
 x-scheme-handler/wxwork=uniwecom.desktop;
 x-scheme-handler/wxworksaas=uniwecom.desktop;
+x-scheme-handler/x-feishu=feishu.desktop;

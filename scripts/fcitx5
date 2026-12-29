@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Wrapper around /usr/bin/fcitx5 that preloads libfcitx5_popup_pos.so for early
+# bottom/right candidate popup retreat on X11. Fails open to plain fcitx5 if the
+# shared library is disabled or unavailable.
+
+REAL_FCITX5="${FCITX5_REAL_BIN:-/usr/bin/fcitx5}"
+SO_PATH="${FCITX5_POPUP_POS_SO:-$HOME/.local/lib/libfcitx5_popup_pos.so}"
+TOOL_DIR="${FCITX5_POPUP_POS_DIR:-$HOME/git/serverconfig/tools/fcitx5-popup-pos}"
+
+if [[ -z "${FCITX5_POPUP_POS_DISABLE:-}" || "${FCITX5_POPUP_POS_DISABLE}" == "0" ]]; then
+    if [[ -f "$TOOL_DIR/fcitx5_popup_pos.c" ]]; then
+        if [[ ! -r "$SO_PATH" || "$TOOL_DIR/fcitx5_popup_pos.c" -nt "$SO_PATH" ]]; then
+            make -s -C "$TOOL_DIR" LIBDIR="$(dirname -- "$SO_PATH")" install >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ -r "$SO_PATH" ]]; then
+        case ":${LD_PRELOAD:-}:" in
+            *":$SO_PATH:"*) ;;
+            "::") export LD_PRELOAD="$SO_PATH" ;;
+            *) export LD_PRELOAD="$SO_PATH:$LD_PRELOAD" ;;
+        esac
+    fi
+fi
+
+exec "$REAL_FCITX5" "$@"

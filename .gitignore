@@ -75,3 +75,6 @@ fishd.*
 /.ruff_cache/
 /.tmp/
 /.worktrees/
+/alttab/win11-alttab
+/.config/abush/mobile-android-release.keystore
+/.config/abush/mobile-android-signing.properties

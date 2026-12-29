@@ -253,6 +253,95 @@ Canvas {
             ctx.beginPath()
             ctx.arc(12, 12, ioActive ? 2.3 : 1.7, 0, Math.PI * 2)
             ctx.fill()
+        } else if (k === "media_prev") {
+            ctx.beginPath()
+            ctx.roundedRect(4.2, 5.2, 2.3, 13.6, 1.0, 1.0)
+            ctx.fill()
+            ctx.beginPath()
+            ctx.moveTo(19.2, 5.6)
+            ctx.lineTo(8.8, 12)
+            ctx.lineTo(19.2, 18.4)
+            ctx.closePath()
+            ctx.fill()
+        } else if (k === "media_next") {
+            ctx.beginPath()
+            ctx.moveTo(4.8, 5.6)
+            ctx.lineTo(15.2, 12)
+            ctx.lineTo(4.8, 18.4)
+            ctx.closePath()
+            ctx.fill()
+            ctx.beginPath()
+            ctx.roundedRect(17.5, 5.2, 2.3, 13.6, 1.0, 1.0)
+            ctx.fill()
+        } else if (k === "media_play") {
+            ctx.beginPath()
+            ctx.moveTo(7.2, 4.8)
+            ctx.lineTo(19.4, 12)
+            ctx.lineTo(7.2, 19.2)
+            ctx.closePath()
+            ctx.fill()
+        } else if (k === "media_pause") {
+            ctx.beginPath()
+            ctx.roundedRect(6.0, 5.0, 4.2, 14.0, 1.2, 1.2)
+            ctx.roundedRect(13.8, 5.0, 4.2, 14.0, 1.2, 1.2)
+            ctx.fill()
+        } else if (k === "phone_call") {
+            ctx.lineWidth = 2.0
+            ctx.beginPath()
+            ctx.moveTo(6.6, 4.2)
+            ctx.lineTo(9.8, 4.2)
+            ctx.lineTo(11.1, 8.6)
+            ctx.lineTo(9.1, 10.2)
+            ctx.quadraticCurveTo(10.8, 13.6, 13.8, 14.9)
+            ctx.lineTo(15.4, 12.9)
+            ctx.lineTo(19.8, 14.2)
+            ctx.lineTo(19.8, 17.4)
+            ctx.quadraticCurveTo(19.8, 19.8, 17.2, 19.8)
+            ctx.quadraticCurveTo(7.2, 18.8, 4.2, 6.8)
+            ctx.quadraticCurveTo(4.2, 4.2, 6.6, 4.2)
+            ctx.closePath()
+            ctx.fill()
+        } else if (k === "phone_hangup") {
+            ctx.lineWidth = 2.4
+            ctx.beginPath()
+            ctx.moveTo(3.5, 14.2)
+            ctx.quadraticCurveTo(12, 7.6, 20.5, 14.2)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.roundedRect(3.2, 13.0, 4.6, 3.6, 1.2, 1.2)
+            ctx.roundedRect(16.2, 13.0, 4.6, 3.6, 1.2, 1.2)
+            ctx.fill()
+        } else if (k === "phone_device") {
+            const st = (glyph.state && glyph.state.status) || "disconnected"
+            const isOff = (st === "disconnected")
+            const isAlert = (st === "unauthorized" || st === "no_permissions" || st === "offline" || st === "error")
+            ctx.lineWidth = 1.9
+            ctx.globalAlpha = isOff ? 0.65 : 1.0
+            ctx.beginPath()
+            ctx.roundedRect(6.2, 2.8, 11.6, 18.4, 2.3, 2.3)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.moveTo(10.2, 18.2)
+            ctx.lineTo(13.8, 18.2)
+            ctx.stroke()
+            if (isOff) {
+                ctx.globalAlpha = 0.92
+                ctx.lineWidth = 2.0
+                ctx.beginPath()
+                ctx.moveTo(4.2, 4.2)
+                ctx.lineTo(19.8, 19.8)
+                ctx.stroke()
+            } else if (isAlert) {
+                ctx.globalAlpha = 1.0
+                ctx.lineWidth = 2.1
+                ctx.beginPath()
+                ctx.moveTo(12, 7.2)
+                ctx.lineTo(12, 11.6)
+                ctx.stroke()
+                ctx.beginPath()
+                ctx.arc(12, 14.7, 1.15, 0, Math.PI * 2)
+                ctx.fill()
+            }
         }
 
         ctx.restore()

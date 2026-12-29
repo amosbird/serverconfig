@@ -184,7 +184,7 @@ class TrayBackendTest(unittest.TestCase):
                 "index": 0, "x": 0, "y": 0, "width": 3840, "height": 2160,
                 "visible": True, "group": "2", "group_name": "企业微信",
                 "group_icon_kind": "img", "group_icon_path": "/usr/share/icons/hicolor/256x256/apps/uniwecom.png",
-                "group_color": "#60a5fa", "mode": "desktop", "bottom_reserve": 68,
+                "group_color": "#60a5fa", "mode": "desktop", "bottom_reserve": 80,
                 "windows": [
                     {"wid": 101, "title": "企业微信", "app": "WeCom", "focused": True},
                     {"wid": 0, "title": "ignored"},
@@ -210,6 +210,7 @@ class TrayBackendTest(unittest.TestCase):
                 state_path=state_file,
                 socket_path=sock_file,
                 action_runner=lambda sub, wid: actions.append((sub, wid)),
+                sni_pid_resolver=lambda sid: 762237 if sid == "wecom" else 0,
             )
             try:
                 lines = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
@@ -237,12 +238,18 @@ class TrayBackendTest(unittest.TestCase):
                 prov.handle("dock.activate", {"wid": 101})
                 prov.handle("dock.toggle_maximize", {"wid": 101})
                 prov.handle("dock.close", {"wid": 101})
+                prov.handle("dock.arm_activation", {})
+                prov.handle("dock.activate_sni", {"id": "wecom"})
+                prov.handle("dock.activate_sni", {"id": "unknown"})
                 prov.handle("dock.unknown", {"wid": 101})
                 prov.handle("dock.activate", {"wid": 0})
                 self.assertEqual(actions, [
                     ("activate", 101),
                     ("toggle_maximize", 101),
                     ("close", 101),
+                    ("arm_activation", 0),
+                    ("activate_sni_pid", 762237),
+                    ("activate_sni_pid", 0),
                 ])
             finally:
                 prov.close()
@@ -251,7 +258,8 @@ class TrayBackendTest(unittest.TestCase):
         qs_tray = (ROOT / "scripts/qs-tray").read_text(encoding="utf-8")
         self.assertIn("wait-ready)", qs_tray)
         self.assertIn("StatusNotifierWatcher", qs_tray)
-        self.assertIn("systemctl --user start qs-tray.service", qs_tray)
+        self.assertNotIn("toggle|show)", qs_tray)
+        self.assertNotIn("ipc call tray", qs_tray)
 
         unit = (ROOT / "systemd/qs-tray.service").read_text(encoding="utf-8")
         self.assertIn("ExecStart=/home/amos/scripts/qs-tray run", unit)
@@ -289,10 +297,13 @@ class TrayBackendTest(unittest.TestCase):
             "ChineseCalendar.js",
             "StatusGlyph.qml",
             "SysmonSparkline.qml",
-            "TrayIconsRow.qml",
             "WindowDock.qml",
         ):
             self.assertTrue((ROOT / ".config/quickshell/tray" / qml).is_file(), qml)
+        self.assertFalse((ROOT / ".config/quickshell/tray/TrayIconsRow.qml").exists())
+        shell_qml = (ROOT / ".config/quickshell/tray/shell.qml").read_text(encoding="utf-8")
+        self.assertNotIn("quickshell-tray", shell_qml)
+        self.assertNotIn("IpcHandler", shell_qml)
 
     def test_sysmon_proc_parsers_and_rates(self):
         stat_t0 = (
@@ -443,6 +454,239 @@ class TrayBackendTest(unittest.TestCase):
         )
         self.assertEqual(psi_payload["cpu_level"], "danger")
         self.assertEqual(psi_payload["mem_level"], "warn")
+
+    def test_bluetooth_transport_dead_parsing_dedup_retry_and_reconnecting_state(self):
+        from unittest import mock
+
+        prov = object.__new__(module.BluetoothProvider)
+        prov._last_reconnect = -module.BluetoothProvider.RECONNECT_COOLDOWN_SECS
+        prov._last_transport_dead = ""
+        prov._reconnecting = False
+        prov._deferred_reconnect = False
+        prov._reconnect_lock = module.threading.Lock()
+        prov.session = {"state": "A2DP_RECONNECTING"}
+        prov.schedule_refresh = mock.Mock()
+
+        self.assertEqual(prov._managed_profile()[0], "switching")
+
+        started = []
+
+        class _FakeThread:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+
+            def start(self):
+                started.append(self._target)
+
+        with mock.patch.object(module.threading, "Thread", _FakeThread):
+            # Empty clear must NOT trigger a reconnect.
+            prov._on_metadata_line(
+                "update: id:0 key:'freeclip.session.transport-dead' value:'\"\"' type:'Spa:String:JSON'\n"
+            )
+            self.assertEqual(len(started), 0)
+
+            # First non-empty generation triggers reconnect once.
+            prov._on_metadata_line(
+                "update: id:0 key:'freeclip.session.transport-dead' value:'\"4\"' type:'Spa:String:JSON'\n"
+            )
+            self.assertEqual(len(started), 1)
+            prov._reconnecting = False
+
+            # Duplicate replay of the same generation (e.g. pw-metadata watcher restart) is ignored.
+            prov._last_reconnect = -module.BluetoothProvider.RECONNECT_COOLDOWN_SECS
+            prov._on_metadata_line(
+                "update: id:0 key:'freeclip.session.transport-dead' value:'\"4\"' type:'Spa:String:JSON'\n"
+            )
+            self.assertEqual(len(started), 1)
+
+            # Clear resets deduplication so a future incident can reconnect again.
+            prov._on_metadata_line(
+                "update: id:0 key:'freeclip.session.transport-dead' value:'\"\"' type:'Spa:String:JSON'\n"
+            )
+            prov._on_metadata_line(
+                "update: id:0 key:'freeclip.session.transport-dead' value:'\"5\"' type:'Spa:String:JSON'\n"
+            )
+            self.assertEqual(len(started), 2)
+
+        # Verify _reconnect_freeclip retries bluetoothctl connect once on transient failure.
+        calls = []
+
+        def _fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if argv[:2] == ["bluetoothctl", "connect"]:
+                connect_count = sum(1 for c in calls if c[:2] == ["bluetoothctl", "connect"])
+                return mock.Mock(returncode=1 if connect_count == 1 else 0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch.object(module.BluetoothProvider, "_session_needs_reconnect", return_value=False),
+            mock.patch.object(module.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(module.BluetoothProvider._reconnect_freeclip())
+            run_mock.assert_not_called()
+
+        with (
+            mock.patch.object(module.BluetoothProvider, "_session_needs_reconnect", return_value=True),
+            mock.patch.object(module.subprocess, "run", side_effect=_fake_run),
+            mock.patch.object(module.time, "sleep"),
+        ):
+            ok = module.BluetoothProvider._reconnect_freeclip()
+            self.assertTrue(ok)
+            self.assertEqual(
+                [c[:2] for c in calls],
+                [
+                    ["bluetoothctl", "disconnect"],
+                    ["bluetoothctl", "connect"],
+                    ["bluetoothctl", "connect"],
+                ],
+            )
+
+        # Verify normal profile `change` on card does NOT kill pw-metadata -m,
+        # while card topology (`new`/`remove`) and `server` churn DO recycle it.
+        prov._metadata_recycle_pending = False
+        prov._metadata_proc = mock.Mock(poll=mock.Mock(return_value=None))
+        prov._last_transport_dead = ""
+        prov._reconnecting = False
+        prov._last_reconnect = -module.BluetoothProvider.RECONNECT_COOLDOWN_SECS
+        with mock.patch.object(module.GLib, "timeout_add") as timeout_mock:
+            prov._on_pactl_line("Event 'change' on card #10\n")
+            timeout_mock.assert_not_called()
+            prov._on_pactl_line("Event 'new' on card #10\n")
+            timeout_mock.assert_called_once_with(1000, prov._recycle_metadata_watcher)
+        self.assertFalse(prov._recycle_metadata_watcher())
+        prov._metadata_proc.terminate.assert_called_once()
+
+        # Verify instant in-memory snapshot emission on desired-mode / state lines.
+        emitted = []
+        prov.adapter_powered = True
+        prov.output_muted = False
+        prov.cards = {}
+        prov.devices = {
+            module.FREECLIP_ADDRESS: {
+                "name": "HUAWEI FreeClip 2",
+                "connected": True,
+                "battery": 90,
+            }
+        }
+        prov.emit = mock.Mock(send=lambda kind, data: emitted.append((kind, data)))
+        prov.session = {"state": "A2DP_READY", "desired_mode": "a2dp"}
+        prov._on_metadata_line(
+            "update: id:0 key:'freeclip.session.desired-mode' value:'\"hfp\"' type:'Spa:String:JSON'\n"
+        )
+        self.assertEqual(emitted[-1][0], "bluetooth")
+        self.assertEqual(emitted[-1][1]["profile"], "switching")
+        prov._on_metadata_line(
+            "update: id:0 key:'freeclip.session.state' value:'\"HFP_READY\"' type:'Spa:String:JSON'\n"
+        )
+        self.assertEqual(emitted[-1][1]["profile"], "hfp")
+
+        with (
+            mock.patch.object(module.shutil, "which", return_value="/usr/bin/pw-metadata"),
+            mock.patch.object(
+                module.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    stdout="update: id:0 key:'freeclip.session.transport-dead' value:'\"9\"' type:'Spa:String:JSON'\n"
+                ),
+            ),
+            mock.patch.object(prov, "_request_reconnect") as req_mock,
+        ):
+            prov._check_pending_transport_dead()
+            req_mock.assert_called_once_with("9")
+
+    def test_phone_media_parsing_and_formatting(self):
+        self.assertEqual(
+            module.pick_usb_adb_serial(
+                "192.168.1.9:5555\tdevice\n"
+                "adb-foo._adb-tls-connect._tcp\tdevice\n"
+                "emulator-5554\tdevice\n"
+                "4aa18dc3\tdevice\n"
+            ),
+            "4aa18dc3",
+        )
+        self.assertEqual(module.pick_usb_adb_serial("4aa18dc3\tunauthorized\n"), "")
+
+        raw_playing = (
+            "CALL=0\nCALL=0\n"
+            "      package=com.android.server.telecom\n"
+            "      active=false\n"
+            "      package=com.luna.music\n"
+            "      active=true\n"
+            "      state=PlaybackState {state=PLAYING(3), position=124}\n"
+            "      metadata: size=8, description=Early in the Morning, Peder B. Helland, Sunny Mornings\n"
+            "      package=org.telegram.messenger\n"
+            "      active=true\n"
+            "      state=PlaybackState {state=PAUSED(2), position=0}\n"
+            "      metadata: size=5, description=loop_ready.ogg, Unknown artist, Unknown artist\n"
+        )
+        snap = module.parse_phone_media_snapshot(raw_playing)
+        self.assertEqual(
+            snap,
+            {
+                "call_state": "idle",
+                "playback": "playing",
+                "playing": True,
+                "title": "Early in the Morning",
+                "artist": "Peder B. Helland",
+                "package": "com.luna.music",
+            },
+        )
+        payload = module.format_phone_media_payload(connected=True, serial="4aa18dc3", **snap)
+        self.assertTrue(payload["connected"])
+        self.assertTrue(payload["playing"])
+        self.assertEqual(payload["app"], "汽水音乐")
+        self.assertEqual(payload["display_text"], "Early in the Morning · Peder B. Helland")
+
+        raw_ringing = (
+            "CALL=0\nCALL=1\n"
+            "      package=org.telegram.messenger\n"
+            "      active=true\n"
+            "      state=PlaybackState {state=PAUSED(2), position=0}\n"
+            "      metadata: size=5, description=voice.ogg, Unknown artist, Unknown artist\n"
+        )
+        ring_snap = module.parse_phone_media_snapshot(raw_ringing)
+        self.assertEqual(ring_snap["call_state"], "ringing")
+        self.assertEqual(ring_snap["artist"], "")
+        ring_payload = module.format_phone_media_payload(connected=True, serial="4aa18dc3", **ring_snap)
+        self.assertEqual(ring_payload["display_text"], "来电响铃")
+        self.assertEqual(ring_payload["level"], "good")
+
+        offline = module.format_phone_media_payload(connected=False)
+        self.assertFalse(offline["connected"])
+        self.assertEqual(offline["status"], "disconnected")
+        self.assertEqual(offline["display_text"], "未连接")
+        self.assertEqual(offline["level"], "normal")
+
+        self.assertEqual(
+            module.inspect_usb_adb_state("4aa18dc3\tunauthorized\n"),
+            ("unauthorized", "4aa18dc3"),
+        )
+        self.assertEqual(
+            module.inspect_usb_adb_state("4aa18dc3\tno permissions (udev)\n"),
+            ("no_permissions", "4aa18dc3"),
+        )
+        self.assertEqual(
+            module.inspect_usb_adb_state("4aa18dc3\toffline\n"),
+            ("offline", "4aa18dc3"),
+        )
+        self.assertEqual(
+            module.inspect_usb_adb_state("192.168.1.2:5555\tdevice\n"),
+            ("disconnected", ""),
+        )
+
+        unauth_payload = module.format_phone_media_payload(
+            connected=False, status="unauthorized", serial="4aa18dc3"
+        )
+        self.assertEqual((unauth_payload["display_text"], unauth_payload["level"]), ("待授权", "warn"))
+        noperm_payload = module.format_phone_media_payload(
+            connected=False, status="no_permissions", serial="4aa18dc3"
+        )
+        self.assertEqual((noperm_payload["display_text"], noperm_payload["level"]), ("无权限", "danger"))
+        err_payload = module.format_phone_media_payload(
+            connected=False, status="error", error_text="ADB 查询超时"
+        )
+        self.assertEqual((err_payload["display_text"], err_payload["level"]), ("连接异常", "danger"))
+        self.assertIn("ADB 查询超时", err_payload["tooltip"])
 
 
 if __name__ == "__main__":

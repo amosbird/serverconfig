@@ -69,12 +69,10 @@ def load_browser_config(namespace):
 
 
 class QtileConfigTest(unittest.TestCase):
-    def test_no_native_top_tabs_and_group_c_is_ordinary(self):
+    def test_no_native_top_tabs_and_no_legacy_group_c_browser_routing(self):
         with OfflineQtile() as fixture:
             config = fixture.load()
-            group = next(group for group in config.groups if group.name == "c")
-            self.assertEqual(group.layouts, [])
-            self.assertIsNone(group.layout)
+            self.assertFalse(any(group.name == "c" for group in config.groups))
             screen = config.screens[0]
             self.assertIsNone(screen.top)
             self.assertIsNone(screen.left)
@@ -88,10 +86,7 @@ class QtileConfigTest(unittest.TestCase):
                 for key in config.keys
                 if key.key == "c" and "control" in key.modifiers and "mod1" in key.modifiers
             }
-            self.assertEqual(
-                c_keys,
-                {("control", "mod1"), ("control", "mod1", "shift")},
-            )
+            self.assertEqual(c_keys, {("control", "mod1")})
 
     def test_no_managed_gate_routing_or_control_initialized(self):
         source = "\n".join(path.read_text() for path in

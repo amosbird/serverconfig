@@ -4,6 +4,7 @@ from threading import Lock
 
 from libqtile import hook, qtile
 from libqtile.backend.base import Window as QtileWindow
+from libqtile.backend.base.window import FloatStates
 from libqtile.config import Match
 from libqtile.lazy import lazy
 from libqtile.log_utils import logger
@@ -198,8 +199,26 @@ def window_alive(manager, window):
     return window is not None and manager.windows_map.get(window.wid) is window
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    rparen = data.rfind(")")
+    if rparen == -1:
+        return False
+    rest = data[rparen + 1:].lstrip()
+    return bool(rest) and rest[0] not in ("Z", "X", "x")
+
+
 def consume_pending(scratchpad, name):
     removed = scratchpad._spawned.pop(name, None)
+    manager = getattr(scratchpad, "qtile", None)
+    if manager is not None:
+        runtime.get_state(manager)["pending_spawn_pids"].pop(name, None)
     callbacks = hook.subscriptions.get("qtile", {}).get("client_new", [])
     if removed is not None and not scratchpad._spawned and scratchpad.on_client_new in callbacks:
         hook.unsubscribe.client_new(scratchpad.on_client_new)
@@ -222,12 +241,79 @@ def bound_name(scratchpad, window):
                  if dropdown.window is window), None)
 
 
+def _set_skip_taskbar(window):
+    manager = getattr(window, "qtile", None)
+    core = getattr(manager, "core", None)
+    if getattr(core, "name", None) == "x11":
+        xwin = getattr(window, "window", None)
+        conn = getattr(core, "conn", None)
+        atoms = getattr(conn, "atoms", None)
+        if xwin is None or atoms is None:
+            return
+        try:
+            skip_taskbar = atoms["_NET_WM_STATE_SKIP_TASKBAR"]
+            net_wm_state = list(xwin.get_property("_NET_WM_STATE", "ATOM", unpack=int) or ())
+            if skip_taskbar not in net_wm_state:
+                net_wm_state.append(skip_taskbar)
+                xwin.set_property("_NET_WM_STATE", net_wm_state)
+        except Exception:
+            pass
+    else:
+        try:
+            window.skip_taskbar = True
+        except Exception:
+            pass
+
+
 class RestoredDropDownToggler(DropDownToggler):
+    _FOCUS_EVENTS = ("client_focus", "setgroup", "focus_change", "current_screen_change")
+
+    def subscribe(self):
+        if not self._hooked:
+            for event in self._FOCUS_EVENTS:
+                getattr(hook.subscribe, event)(self.on_focus_change)
+            self._hooked = True
+
+    def unsubscribe(self):
+        if self._hooked:
+            subs = hook.subscriptions.get("qtile", {})
+            for event in self._FOCUS_EVENTS:
+                if self.on_focus_change in subs.get(event, []):
+                    getattr(hook.unsubscribe, event)(self.on_focus_change)
+            self._hooked = False
+
+    def hide(self):
+        in_other_group = (
+            self.window.group is not None
+            and self.window.group.name != self.scratchpad_name
+        )
+        if self.visible or self.shown or in_other_group:
+            self.unsubscribe()
+            if self.visible or self.shown:
+                win = self.window
+                screen = win.group.screen if win.group else None
+                if screen is not None:
+                    self.geometry = (
+                        (win.x - screen.dx) / screen.dwidth,
+                        (win.y - screen.dy) / screen.dheight,
+                        (win.width + 2 * self.border_width) / screen.dwidth,
+                        (win.height + 2 * self.border_width) / screen.dheight,
+                    )
+            self.window.togroup(self.scratchpad_name)
+            self.shown = False
+
     def on_focus_change(self, *args, **kwargs):
         manager = self.window.qtile
         if runtime.get_state(manager)["reload_active"] or getattr(manager, "_state", None):
             return
-        return super().on_focus_change(*args, **kwargs)
+        if self.shown and self.on_focus_lost_hide:
+            current_group = manager.current_group
+            if (
+                self.window.group is not current_group
+                or self.window is not current_group.current_window
+                or not self.window.has_focus
+            ):
+                self.hide()
 
 
 def attach_existing(scratchpad, name, window, previous=None):
@@ -282,13 +368,65 @@ def matches(manager, name, window):
     return config is not None and config.match is not None and config.match.compare(window)
 
 
+def route_background_window(manager, window):
+    """Route unsolicited background scratchpad windows into scratchpad before manage() maps them."""
+    if not isinstance(window, QtileWindow):
+        return False
+    if runtime.get_state(manager).get("initializing"):
+        return False
+    groups_map = getattr(manager, "groups_map", None)
+    if not isinstance(groups_map, dict):
+        return False
+    scratchpad = groups_map.get("scratchpad")
+    if scratchpad is None:
+        return False
+    if getattr(window, "group", None) is not None:
+        return False
+    for name, config in scratchpad._dropdownconfig.items():
+        if name == "bookmarks" or name in scratchpad._spawned:
+            continue
+        if config.match is None or not config.match.compare(window):
+            continue
+        old = scratchpad.dropdowns.get(name)
+        if old is not None and window_alive(manager, old.window):
+            return False
+        _set_skip_taskbar(window)
+        window.opacity = config.opacity
+        window._float_state = FloatStates.TOP
+        window.togroup(scratchpad.name)
+        return True
+    return False
+
+
+def hide_focus_lost_on_group(manager, group):
+    """Hide on_focus_lost_hide dropdowns on `group` before Screen.set_group switches away."""
+    if manager is None or group is None:
+        return
+    if runtime.get_state(manager).get("reload_active") or getattr(manager, "_state", None):
+        return
+    groups_map = getattr(manager, "groups_map", None)
+    scratchpad = groups_map.get("scratchpad") if isinstance(groups_map, dict) else None
+    if scratchpad is None:
+        return
+    for dropdown in list(getattr(scratchpad, "dropdowns", {}).values()):
+        if not getattr(dropdown, "on_focus_lost_hide", False):
+            continue
+        win = getattr(dropdown, "window", None)
+        if win is not None and getattr(win, "group", None) is group:
+            dropdown.hide()
+
+
 def register_window(manager, window, hide=True):
     if not isinstance(window, QtileWindow):
         return
     scratchpad = manager.groups_map["scratchpad"]
-    for name, dropdown in scratchpad.dropdowns.items():
+    for name, dropdown in list(scratchpad.dropdowns.items()):
         if dropdown.window is window:
             consume_pending(scratchpad, name)
+            if type(dropdown) is not RestoredDropDownToggler:
+                dropdown.unsubscribe()
+                scratchpad.dropdowns.pop(name, None)
+                attach_existing(scratchpad, name, window, previous=dropdown)
             return
     for name, config in scratchpad._dropdownconfig.items():
         if config.match is None or not config.match.compare(window):
@@ -301,10 +439,20 @@ def register_window(manager, window, hide=True):
                 continue
             drop_dropdown(scratchpad, name)
         consume_pending(scratchpad, name)
-        scratchpad.dropdowns[name] = DropDownToggler(window, scratchpad.name, config)
-        _cleanup_hooks(scratchpad)
+        _set_skip_taskbar(window)
+        window.opacity = config.opacity
+        window._float_state = FloatStates.TOP
         if hide:
-            scratchpad.dropdowns[name].hide()
+            if getattr(window, "group", None) is not scratchpad:
+                window.togroup(scratchpad.name)
+            elif not getattr(window, "hidden", False):
+                window.hide()
+            dropdown = attach_existing(scratchpad, name, window)
+            dropdown.shown = False
+            return
+        dropdown = attach_existing(scratchpad, name, window)
+        dropdown.shown = False
+        dropdown.show()
         return
 
 
@@ -326,6 +474,7 @@ def recover_windows(manager):
 
 
 exclusive_scratchpads = ("chatgpt", "webchat", "tdesktop")
+foreground_spawn_scratchpads = ("phone",)
 
 
 def hide_exclusive(scratchpad, name):
@@ -350,6 +499,31 @@ def adopt_window(manager, name):
     return True
 
 
+def _toggle_foreground_dropdown(manager, scratchpad, name):
+    """Spawn a foreground dropdown, clearing stale pending state if the prior launcher exited."""
+    pending_pids = runtime.get_state(manager)["pending_spawn_pids"]
+    if name in scratchpad._spawned:
+        if _pid_alive(pending_pids.get(name)):
+            return
+        consume_pending(scratchpad, name)
+    hide_exclusive(scratchpad, name)
+    orig_spawn = manager.spawn
+    spawned_pid = None
+
+    def record_spawn(*args, **kwargs):
+        nonlocal spawned_pid
+        spawned_pid = orig_spawn(*args, **kwargs)
+        return spawned_pid
+
+    manager.spawn = record_spawn
+    try:
+        scratchpad.dropdown_toggle(name)
+    finally:
+        manager.spawn = orig_spawn
+    if name in scratchpad._spawned and isinstance(spawned_pid, int) and spawned_pid > 0:
+        pending_pids[name] = spawned_pid
+
+
 def toggle_scratchpad(name):
     @lazy.function
     def toggle(manager):
@@ -360,6 +534,9 @@ def toggle_scratchpad(name):
             drop_dropdown(scratchpad, name)
         if name not in scratchpad.dropdowns:
             if not adopt_window(manager, name):
+                if name in foreground_spawn_scratchpads:
+                    _toggle_foreground_dropdown(manager, scratchpad, name)
+                    return
                 hide_exclusive(scratchpad, name)
                 scratchpad.dropdown_toggle(name)
                 return
@@ -369,8 +546,14 @@ def toggle_scratchpad(name):
             return
         hide_exclusive(scratchpad, name)
         current_group = manager.current_group
+        was_visible_here = dropdown.window.group is current_group and dropdown.shown
         dropdown.window.togroup(current_group.name)
+        if not was_visible_here:
+            # Ensure show() never short-circuits after togroup() flips .visible to True.
+            dropdown.shown = False
         dropdown.show()
+        if dropdown.on_focus_lost_hide:
+            dropdown.subscribe()
         if manager.current_group is not current_group:
             current_group.toscreen()
         dropdown.window.bring_to_front()

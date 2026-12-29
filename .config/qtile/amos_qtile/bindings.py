@@ -88,6 +88,8 @@ def _matches_app_window(window, classes, exe_prefix):
 
 _WECOM_NEXT_UNREAD_ATOM = "_AMOS_WECOM_NEXT_UNREAD"
 _WECOM_NEXT_UNREAD_MAGIC = 0x414D4F53
+_WECHAT_NEXT_UNREAD_ATOM = "_AMOS_WECHAT_NEXT_UNREAD"
+_WECHAT_NEXT_UNREAD_MAGIC = 0x414D4F53
 
 
 def send_client_message(manager, window, atom_name, data32):
@@ -211,6 +213,10 @@ def focus_or_spawn_wecom():
     )
 
 
+def _wechat_jump_next_unread(manager, window):
+    send_client_message(manager, window, _WECHAT_NEXT_UNREAD_ATOM, [_WECHAT_NEXT_UNREAD_MAGIC])
+
+
 def focus_or_spawn_wechat():
     return focus_or_spawn_app(
         desktop.WECHAT_GROUP,
@@ -219,6 +225,18 @@ def focus_or_spawn_wechat():
         "wechat",
         "wechat_last_spawn",
         preferred_names=("微信", "WeChat"),
+        on_already_focused=_wechat_jump_next_unread,
+    )
+
+
+def focus_or_spawn_feishu():
+    return focus_or_spawn_app(
+        desktop.FEISHU_GROUP,
+        desktop.FEISHU_CLASSES,
+        desktop.FEISHU_EXE_PREFIX,
+        "feishu",
+        "feishu_last_spawn",
+        preferred_names=("飞书", "Feishu", "Lark"),
     )
 
 
@@ -229,8 +247,6 @@ def close_focused_popup():
         action = desktop.esc_action_for_window(window)
         if action == "close":
             window.kill()
-        elif action == "swallow":
-            return
         else:
             runtime.sync_esc_close(manager, window=window)
 
@@ -275,6 +291,7 @@ def build_keys():
             lazy.spawn("xclip -selection clipboard -out | upload -", shell=True),
         ),
         Key([super_r], "o", lazy.spawn("openclipboard")),
+        Key([super_r], "n", lazy.spawn("rofiphone")),
         Key([super_r, shift], "r", lazy.spawn("teiler")),
         Key(
             [super_r], "g",
@@ -293,13 +310,17 @@ def build_keys():
         Key([ctrl, alt], "1", scratchpads.toggle_scratchpad("ioa")),
         Key([ctrl, alt], "2", focus_or_spawn_wecom()),
         Key([ctrl, alt], "3", focus_or_spawn_wechat()),
-        Key([ctrl, alt], "4", lazy.spawn("qs-tray toggle")),
+        Key([ctrl, alt], "4", focus_or_spawn_feishu()),
         Key([ctrl, alt], "8", scratchpads.toggle_scratchpad("chatgpt")),
         Key([ctrl, alt], "9", scratchpads.toggle_scratchpad("webchat")),
         Key([ctrl, alt], "0", scratchpads.toggle_scratchpad("tdesktop")),
         Key([ctrl, alt], "minus", scratchpads.toggle_scratchpad("stardict")),
         Key([ctrl, alt], "t", lazy.spawn("rofi-hister")),
         Key([ctrl, alt], "b", scratchpads.toggle_scratchpad("bookmarks")),
+        Key([ctrl, alt], "n", scratchpads.toggle_scratchpad("phone")),
+        Key([ctrl, alt], "z", lazy.spawn("phone-media prev")),
+        Key([ctrl, alt], "x", lazy.spawn("phone-media toggle")),
+        Key([ctrl, alt], "c", lazy.spawn("phone-media next")),
         Key(
             [ctrl, alt], "a",
             lazy.spawn(
@@ -343,7 +364,8 @@ def build_keys():
     ]
     keys.append(Key([ctrl, alt, shift], "2", lazy.window.togroup("2")))
     keys.append(Key([ctrl, alt, shift], "3", lazy.window.togroup("3")))
-    for name in ["w", "e", "d", "f", "v", "n", "i", "o", "c"]:
+    keys.append(Key([ctrl, alt, shift], "4", lazy.window.togroup("4")))
+    for name in ["w", "e", "d", "f", "v", "i", "o"]:
         keys.append(Key([ctrl, alt], name, lazy.group[name].toscreen()))
         keys.append(Key([ctrl, alt, shift], name, lazy.window.togroup(name)))
     return keys

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Auto-rebuild and install WeChat's next-unread LD_PRELOAD hook after wechat-bin upgrades.
+# Invoked by /etc/pacman.d/hooks/wechat-next-unread.hook (as root) or manually.
+
+set -euo pipefail
+
+DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BINARY="/opt/wechat/wechat"
+SO_DEST="/opt/wechat/libwechat_next_unread.so"
+WRAPPER="/usr/bin/wechat"
+SKIP_WRAPPER=0
+
+usage() {
+    cat <<'EOF'
+usage: repatch [--binary PATH] [--so-dest PATH] [--wrapper PATH] [--skip-wrapper]
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --binary)
+            BINARY="$2"
+            shift 2
+            ;;
+        --so-dest)
+            SO_DEST="$2"
+            shift 2
+            ;;
+        --wrapper)
+            WRAPPER="$2"
+            shift 2
+            ;;
+        --skip-wrapper)
+            SKIP_WRAPPER=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'repatch: unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ ! -r "$BINARY" ]]; then
+    printf 'wechat-next-unread: binary not found (%s); skipping\n' "$BINARY" >&2
+    exit 0
+fi
+
+# Build inside a private temp dir so running as root from a pacman hook never
+# leaves root-owned artifacts inside the git repository.
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+OFFSETS_H="$TMP_DIR/wechat_offsets.generated.h"
+BUILT_SO="$TMP_DIR/libwechat_next_unread.so"
+
+python3 -B "$DIR/resolve_offsets.py" "$BINARY" -o "$OFFSETS_H"
+
+CC="${CC:-gcc}"
+"$CC" -O2 -Wall -Wextra -fPIC -shared \
+    -DWECHAT_OFFSETS_HEADER="\"$OFFSETS_H\"" \
+    -o "$BUILT_SO" \
+    "$DIR/wechat_next_unread.c" \
+    -ldl
+
+# Smoke-check that the built .so loads cleanly and is a no-op for non-WeChat processes.
+LD_PRELOAD="$BUILT_SO" /usr/bin/true
+
+install -Dm755 "$BUILT_SO" "$SO_DEST"
+
+if [[ $SKIP_WRAPPER -eq 0 && -r "$WRAPPER" ]]; then
+    PATCHED_WRAPPER="$TMP_DIR/wechat.wrapper"
+    python3 -B - "$WRAPPER" "$PATCHED_WRAPPER" "$SO_DEST" <<'PY'
+import sys
+from pathlib import Path
+
+wrapper_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+so_dest = sys.argv[3]
+
+text = wrapper_path.read_text(encoding="utf-8")
+if "libwechat_next_unread.so" in text:
+    sys.exit(0)
+
+needle = 'exec /opt/wechat/wechat "$@"\n'
+if needle not in text:
+    print(f"wechat-next-unread: unexpected wrapper layout in {wrapper_path}", file=sys.stderr)
+    sys.exit(1)
+
+block = (
+    f'next_unread_fix={so_dest}\n'
+    'if [ -r "$next_unread_fix" ]; then\n'
+    '    export LD_PRELOAD="${next_unread_fix}${LD_PRELOAD:+:${LD_PRELOAD}}"\n'
+    'fi\n\n'
+)
+out_path.write_text(text.replace(needle, block + needle, 1), encoding="utf-8")
+PY
+    if [[ -f "$PATCHED_WRAPPER" ]]; then
+        bash -n "$PATCHED_WRAPPER"
+        install -m755 "$PATCHED_WRAPPER" "$WRAPPER"
+    fi
+fi
+
+BUILD_ID="$(awk '/Target BuildID:/ { print $4; exit }' "$OFFSETS_H")"
+printf 'wechat-next-unread: patched %s (BuildID %s)\n' "$SO_DEST" "${BUILD_ID:-unknown}"

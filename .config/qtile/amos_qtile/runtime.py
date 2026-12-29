@@ -22,13 +22,16 @@ def get_state(manager):
             "schema": SCHEMA, "shell": None, "previous_focused": [], "hooks": [],
             "input_generation": 0, "input_timer": None, "pending_inputstr": None,
             "super_r_keycodes": [], "reload_snapshot": None, "reload_active": False,
-            "installed": False, "unmanaged_tooltips": {}, "esc_close_key": None,
+            "installed": False, "unmanaged_tooltips": {}, "unmanaged_meeting_huds": [],
+            "esc_close_key": None,
         }
         manager._amos_runtime = state
     if not isinstance(state, dict) or state.get("schema") != SCHEMA:
         raise RuntimeError("Unsupported Qtile runtime state; explicit restart migration required")
     state.setdefault("unmanaged_tooltips", {})
+    state.setdefault("unmanaged_meeting_huds", [])
     state.setdefault("esc_close_key", None)
+    state.setdefault("pending_spawn_pids", {})
     return state
 
 
@@ -208,6 +211,7 @@ def install_hooks(manager):
         ("float_change", sync_esc_close_hook),
         ("float_change", publish_desktop_dock_hook),
         ("setgroup", sync_esc_close_hook),
+        ("setgroup", sweep_tooltips_hook),
         ("setgroup", publish_desktop_dock_hook),
         ("current_screen_change", sync_esc_close_hook),
         ("current_screen_change", publish_desktop_dock_hook),
@@ -243,28 +247,35 @@ def reconcile_current_screen(manager):
     screens = getattr(manager, "screens", None) or []
     if not screens:
         return
-    live_ids = {id(screen) for screen in screens}
+    live_screens = [screen for screen in screens if hasattr(screen, "group")]
+    live_ids = {id(screen) for screen in live_screens}
     for group in getattr(manager, "groups", ()):
         screen = group.screen
-        if screen is not None and (id(screen) not in live_ids or screen.group is not group):
+        if screen is not None and (
+            id(screen) not in live_ids or getattr(screen, "group", None) is not group
+        ):
             group.hide()
-    if id(getattr(manager, "current_screen", None)) not in live_ids:
-        manager.current_screen = screens[0]
+    if live_screens and id(getattr(manager, "current_screen", None)) not in live_ids:
+        manager.current_screen = live_screens[0]
         hook.fire("current_screen_change")
         hook.fire("setgroup")
-        group = screens[0].group
+        group = getattr(live_screens[0], "group", None)
         if group is not None:
             group.focus(getattr(group, "current_window", None), warp=False)
 
 
 def on_screens_reconfigured():
     reconcile_current_screen(qtile)
+    patches.publish_ewmh_workarea(qtile, force=True)
+    patches.reconcile_maximized_after_screen_change(qtile)
     desktop.publish_desktop_dock(qtile)
+    patches.raise_unmanaged_meeting_huds(qtile, flush=True)
 
 
 def on_startup_complete():
     bindings.enable_key_release_events(qtile)
     patches.ensure_moveresize_supported(qtile)
+    patches.publish_ewmh_workarea(qtile, force=True)
     desktop.publish_desktop_dock(qtile)
 
 
@@ -334,8 +345,16 @@ def finish_reload(manager):
     holder = scratchpads.shell_holder(manager)
     holder.recover(manager.windows_map.values())
     patches.ensure_moveresize_supported(manager)
+    patches.publish_ewmh_workarea(manager, force=True)
+    for win in list((getattr(manager, "windows_map", None) or {}).values()):
+        if isinstance(win, QtileWindow):
+            desktop.sync_skip_taskbar_hint(win)
+            if desktop.is_suppressed_meeting_popup(win) and callable(getattr(win, "hide", None)):
+                win.hide()
     sync_esc_close(manager)
+    patches.seed_unmanaged_tooltips(manager)
     desktop.publish_desktop_dock(manager)
+    patches.raise_unmanaged_meeting_huds(manager, flush=True)
 
 
 def startup_once():
@@ -343,6 +362,9 @@ def startup_once():
 
 
 def before_window_created(client):
+    manager = getattr(client, "qtile", None)
+    if manager is not None and scratchpads.route_background_window(manager, client):
+        return
     classes = client.get_wm_class() or ()
     if "copyq" in classes:
         client.enable_floating()
@@ -363,6 +385,13 @@ def before_window_created(client):
 
 def after_window_created(client):
     manager = client.qtile
+    if isinstance(client, QtileWindow):
+        desktop.sync_skip_taskbar_hint(client)
+        if desktop.is_suppressed_meeting_popup(client):
+            if callable(getattr(client, "hide", None)):
+                client.hide()
+            desktop.publish_desktop_dock(manager)
+            return
     if scratchpads.shell_holder(manager).register(client):
         return
     bookmarks = scratchpads.matches(manager, "bookmarks", client)
@@ -377,11 +406,24 @@ def after_window_created(client):
         return
     classes = client.get_wm_class() or ()
     if "Google-chrome" in classes and client.get_wm_role() == "pop-up":
-        screen = manager.current_screen
+        group = getattr(client, "group", None)
+        group_screen = getattr(group, "screen", None) if group is not None else None
+        screen = group_screen or manager.current_screen
         client.enable_floating()
-        client.set_size_floating(int(screen.width * 0.7), int(screen.height * 0.8))
-        client.set_position_floating(int(screen.x + screen.width * 0.15),
-                                     int(screen.y + screen.height * 0.1))
+        target_w = int(screen.width * 0.7)
+        target_h = int(screen.height * 0.8)
+        target_x = int(screen.x + screen.width * 0.15)
+        target_y = int(screen.y + screen.height * 0.1)
+        if group_screen is not None:
+            client.set_size_floating(target_w, target_h)
+            client.set_position_floating(target_x, target_y)
+        else:
+            client.float_x = target_x - screen.x
+            client.float_y = target_y - screen.y
+            client._float_width = target_w
+            client._float_height = target_h
+            client.width = target_w
+            client.height = target_h
     elif desktop.is_esc_closable_popup(client):
         group = getattr(client, "group", None)
         group_screen = getattr(group, "screen", None) if group is not None else None
@@ -406,12 +448,22 @@ def after_window_created(client):
                 client.height = target_h
     elif "chatgpt" in classes:
         client.keep_above()
+    group = getattr(client, "group", None)
+    if (
+        group is not None
+        and getattr(group, "screen", None) is None
+        and not desktop.is_app_overlay(client)
+        and not desktop.is_exempt_floating_window(client)
+    ):
+        desktop.consume_tray_activation(manager, client)
     desktop.publish_desktop_dock(manager)
 
 
 def sync_esc_close(manager, window=None, *, excluding=None):
-    """Dynamically grab bare Escape while focused on WeCom/WeChat popups or WeChat main."""
+    """Dynamically grab bare Escape while focused on WeCom/WeChat floating popups."""
     if manager is None:
+        return
+    if getattr(manager, "_amos_switching_group_depth", 0):
         return
     grab_key = getattr(manager, "grab_key", None)
     ungrab_key = getattr(manager, "ungrab_key", None)
@@ -453,12 +505,27 @@ def sync_esc_close_hook():
     sync_esc_close(qtile)
 
 
-def publish_desktop_dock_hook(*_args):
-    desktop.publish_desktop_dock(qtile)
+def sweep_tooltips_hook():
+    if not getattr(qtile, "_amos_switching_group_depth", 0):
+        patches.sweep_orphaned_tooltips(qtile)
+
+
+def publish_desktop_dock_hook(*args):
+    if (
+        len(args) == 1
+        and isinstance(args[0], QtileWindow)
+        and desktop.is_suppressed_meeting_popup(args[0])
+        and callable(getattr(args[0], "hide", None))
+    ):
+        args[0].hide()
+    # group_window_remove fires before Qtile removes the window from group.windows.
+    excluding = args[1] if len(args) == 2 and isinstance(args[1], QtileWindow) else None
+    desktop.publish_desktop_dock(qtile, excluding=excluding)
 
 
 def window_killed(client):
     manager = client.qtile
+    patches.cancel_window_resize_nudge(client)
     sync_esc_close(manager, excluding=client)
     scratchpads.shell_holder(manager).on_client_killed(client)
     state = get_state(manager)
@@ -470,7 +537,7 @@ def window_killed(client):
             if dropdown.window is client:
                 scratchpads.drop_dropdown(scratchpad, name)
                 break
-    desktop.publish_desktop_dock(manager)
+    desktop.publish_desktop_dock(manager, excluding=client)
 
 
 def client_focused(window):

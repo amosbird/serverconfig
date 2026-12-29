@@ -23,7 +23,7 @@ class QtileScratchpadTest(unittest.TestCase):
 
     def test_all_dropdown_shortcuts_use_unified_raise_and_focus_toggle(self):
         shortcuts = {"1": "ioa", "8": "chatgpt", "9": "webchat",
-                     "0": "tdesktop", "minus": "stardict", "b": "bookmarks"}
+                     "0": "tdesktop", "minus": "stardict", "b": "bookmarks", "n": "phone"}
         for key, name in shortcuts.items():
             with self.subTest(key=key):
                 binding = [binding for binding in self.config.keys
@@ -36,11 +36,10 @@ class QtileScratchpadTest(unittest.TestCase):
                     call.args[0](self.manager)
                     toggle.assert_called_once_with(name)
 
-        tray_binding = [binding for binding in self.config.keys
-                        if binding.key == "4" and set(binding.modifiers) == {"control", "mod1"}]
-        self.assertEqual(len(tray_binding), 1)
-        self.assertEqual(tray_binding[0].commands[0].name, "spawn")
-        self.assertEqual(tray_binding[0].commands[0].args, ("qs-tray toggle",))
+        feishu_binding = [binding for binding in self.config.keys
+                          if binding.key == "4" and set(binding.modifiers) == {"control", "mod1"}]
+        self.assertEqual(len(feishu_binding), 1)
+        self.assertEqual(feishu_binding[0].commands[0].name, "function")
 
     def test_toggle_adopts_existing_window_instead_of_hanging_on_systemd_spawn(self):
         window = FakeWindow(self.manager, name="iOA")
@@ -58,28 +57,6 @@ class QtileScratchpadTest(unittest.TestCase):
         self.assertTrue(dropdown.shown)
         self.assertEqual(window.snapshot(), before)
         self.assertEqual(window_effects(self.manager), [])
-
-    def test_the_tray_row_stays_centered_however_many_icons_it_holds(self):
-        window = FakeWindow(self.manager, name="quickshell-tray")
-        window._place = mock.Mock(side_effect=window.place)
-        patches = self.fixture.module("patches")
-        for width in (380, 620, 960):
-            window.width = width
-            patches.center_tray(window)
-            self.assertEqual((window.x, window.y), ((1920 - width) // 2, (1080 - 555) // 2))
-            window._place.reset_mock()
-            patches.center_tray(window)
-            window._place.assert_not_called()
-        # Native hints can change the requested size: center the actual resulting size.
-        def native_place(x, y, width, height, *_args, **_kwargs):
-            window.x, window.y = x, y
-            window.width, window.height = min(width, 620), min(height, 68)
-        window._place.side_effect = native_place
-        patches.new_place(window, 0, 0, 800, 300, 8, "red")
-        self.assertEqual((window.x, window.y, window.width, window.height), (650, 506, 620, 68))
-        window.group = self.manager.screens[1].group
-        patches.center_tray(window)
-        self.assertEqual((window.x, window.y), (2570, 506))
 
     def test_quickshell_tray_replaces_legacy_stalonetray_stack(self):
         startup = (ROOT / "scripts/startup").read_text()
@@ -250,6 +227,82 @@ class QtileScratchpadTest(unittest.TestCase):
         self.assertNotIn("eval", launcher)
         self.assertNotIn("show_telegram", launcher)
         self.assertIn('exec /opt/telegram/Telegram -- "$@"', launcher)
+
+    def test_ioa_background_restart_and_toggle_preserve_focus_lost_hide(self):
+        from libqtile import hook
+
+        sp = self.manager.groups_map["scratchpad"]
+        group_f = self.manager.groups_map["f"]
+        group_h = self.manager.groups_map["h"]
+        self.manager.screens[0].set_group(group_f)
+        self.manager.current_screen = self.manager.screens[0]
+
+        # 1. Background restart of iOALinux (even before title becomes "iOA") is routed silently
+        #    into scratchpad without flashing onto the current workspace.
+        ioa = FakeWindow(self.manager, wid=701, group="f", name="")
+        if ioa in group_f.windows:
+            group_f.windows.remove(ioa)
+        ioa._group = None
+        ioa.hidden = True
+        ioa.get_wm_class = lambda: ("iOALinux", "iOALinux")
+        routed = self.module.route_background_window(self.manager, ioa)
+        self.assertTrue(routed)
+        self.assertIs(ioa.group, sp)
+        self.assertTrue(ioa.hidden)
+
+        # Registering with hide=True attaches silently without calling show()/unhide().
+        unhide_calls = []
+        ioa.unhide = lambda: unhide_calls.append("unhide")
+        self.module.register_window(self.manager, ioa, hide=True)
+        self.assertEqual(unhide_calls, [])
+        self.assertIn("ioa", sp.dropdowns)
+        dd = sp.dropdowns["ioa"]
+        self.assertFalse(dd.shown)
+        self.assertIs(ioa.group, sp)
+
+        # 2. Even if dropdown.shown was left stale True (e.g. after recovery/anomaly),
+        #    toggle_scratchpad still runs show() and subscribes focus-lost hooks.
+        dd.shown = True
+        dd.unsubscribe()
+        self.assertFalse(dd._hooked)
+        self.module.toggle_scratchpad("ioa").args[0](self.manager)
+        self.assertIs(ioa.group, group_f)
+        self.assertTrue(dd.shown)
+        self.assertTrue(dd._hooked)
+
+        # 3. Losing focus via focus_change (even without client_focus, e.g. empty/clear_focus) hides ioa.
+        ioa._focused = False
+        group_f.current_window = None
+        hook.fire("focus_change")
+        self.assertIs(ioa.group, sp)
+        self.assertFalse(dd.shown)
+
+        # 4. Switching workspace via Screen.set_group pre-hides focus-lost dropdowns on old_group.
+        self.module.toggle_scratchpad("ioa").args[0](self.manager)
+        self.assertIs(ioa.group, group_f)
+        self.assertTrue(dd.shown)
+        self.module.hide_focus_lost_on_group(self.manager, group_f)
+        self.assertIs(ioa.group, sp)
+        self.assertFalse(dd.shown)
+
+    def test_toggle_recovers_from_dead_pending_spawn_without_duplicating_live_spawn(self):
+        sp = self.manager.groups_map["scratchpad"]
+        self.module.toggle_scratchpad("phone").args[0](self.manager)
+        self.assertIn("phone", sp._spawned)
+        spawns = [event for event in self.manager.trace if event[0] == "spawn"]
+        self.assertEqual(len(spawns), 1)
+
+        # While the spawned process is still alive, pressing the hotkey again does not respawn.
+        with mock.patch.object(self.module, "_pid_alive", return_value=True):
+            self.module.toggle_scratchpad("phone").args[0](self.manager)
+        spawns = [event for event in self.manager.trace if event[0] == "spawn"]
+        self.assertEqual(len(spawns), 1)
+
+        # Once the process exits without creating a window (e.g. phone unplugged), retry spawns.
+        with mock.patch.object(self.module, "_pid_alive", return_value=False):
+            self.module.toggle_scratchpad("phone").args[0](self.manager)
+        spawns = [event for event in self.manager.trace if event[0] == "spawn"]
+        self.assertEqual(len(spawns), 2)
 
 
 if __name__ == "__main__":

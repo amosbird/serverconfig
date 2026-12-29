@@ -273,6 +273,13 @@ class RofiHisterTest(unittest.TestCase):
         self.assertIn('K("LM-w"): K("C-w")', chromium)
         self.assertNotIn('K("C-t"):', chromium)
 
+    def test_wecom_xkeysnail_disables_ctrl_0_to_9(self):
+        config = SCRIPT.parent.parent.joinpath("xkeysnail.py").read_text()
+        wecom = config.split('re.compile(r"^(wecom|WeCom)$")', 1)[1].split(
+            '"WeCom disable Ctrl+0 zoom reset and Ctrl+1..9 sidebar tab shortcuts"', 1
+        )[0]
+        self.assertIn('{K(f"C-key_{n}"): [] for n in range(10)}', wecom)
+
     def test_chromium_remote_sends_native_singleton_message(self):
         with tempfile.TemporaryDirectory() as directory:
             profile = pathlib.Path(directory) / "profile"

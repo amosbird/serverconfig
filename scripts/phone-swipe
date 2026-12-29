@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Fast USB-only swipe & navigation helper invoked by Touchégg gestures on scrcpy windows.
+
+set -uo pipefail
+
+ADB_BIN="${ADB_BIN:-/usr/bin/adb}"
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/phone-swipe"
+SIZE_CACHE="${CACHE_DIR}/wm-size"
+SIZE_TTL_SECS="${PHONE_SWIPE_SIZE_TTL:-3600}"
+SWIPE_DURATION_MS="${PHONE_SWIPE_DURATION_MS:-160}"
+
+parse_wm_size() {
+    awk '
+        /Override size:[[:space:]]*[0-9]+x[0-9]+/ {
+            sub(/^.*Override size:[[:space:]]*/, "")
+            override = $1
+        }
+        /Physical size:[[:space:]]*[0-9]+x[0-9]+/ {
+            sub(/^.*Physical size:[[:space:]]*/, "")
+            physical = $1
+        }
+        END {
+            if (override != "") print override
+            else if (physical != "") print physical
+        }
+    '
+}
+
+get_screen_size() {
+    local now mtime cached=""
+    if [[ -s "$SIZE_CACHE" ]]; then
+        now="$(date +%s)"
+        mtime="$(stat -c %Y "$SIZE_CACHE" 2>/dev/null || printf '0')"
+        if (( now - mtime <= SIZE_TTL_SECS )); then
+            cached="$(<"$SIZE_CACHE")"
+        fi
+    fi
+
+    if [[ "$cached" =~ ^[0-9]+x[0-9]+$ ]]; then
+        printf '%s\n' "$cached"
+        return 0
+    fi
+
+    local detected
+    detected="$("$ADB_BIN" -d shell wm size 2>/dev/null | tr -d '\r' | parse_wm_size)"
+    if [[ "$detected" =~ ^[0-9]+x[0-9]+$ ]]; then
+        mkdir -p "$CACHE_DIR"
+        printf '%s\n' "$detected" >"$SIZE_CACHE"
+        printf '%s\n' "$detected"
+        return 0
+    fi
+
+    printf '1080x2400\n'
+}
+
+main() {
+    local action="${1:-}"
+    case "$action" in
+        left|right|up|down)
+            local size w h x1 y1 x2 y2
+            size="$(get_screen_size)"
+            w="${size%x*}"
+            h="${size#*x}"
+            case "$action" in
+                left)
+                    x1=$(( w * 80 / 100 )); x2=$(( w * 20 / 100 ))
+                    y1=$(( h * 50 / 100 )); y2=$y1
+                    ;;
+                right)
+                    x1=$(( w * 20 / 100 )); x2=$(( w * 80 / 100 ))
+                    y1=$(( h * 50 / 100 )); y2=$y1
+                    ;;
+                up)
+                    x1=$(( w * 50 / 100 )); x2=$x1
+                    y1=$(( h * 75 / 100 )); y2=$(( h * 25 / 100 ))
+                    ;;
+                down)
+                    x1=$(( w * 50 / 100 )); x2=$x1
+                    y1=$(( h * 25 / 100 )); y2=$(( h * 75 / 100 ))
+                    ;;
+            esac
+            exec "$ADB_BIN" -d shell input swipe "$x1" "$y1" "$x2" "$y2" "$SWIPE_DURATION_MS"
+            ;;
+        back)
+            exec "$ADB_BIN" -d shell input keyevent KEYCODE_BACK
+            ;;
+        home)
+            exec "$ADB_BIN" -d shell input keyevent KEYCODE_HOME
+            ;;
+        recent)
+            exec "$ADB_BIN" -d shell input keyevent KEYCODE_APP_SWITCH
+            ;;
+        notifications)
+            exec "$ADB_BIN" -d shell cmd statusbar expand-notifications
+            ;;
+        *)
+            printf 'usage: %s <left|right|up|down|back|home|recent|notifications>\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

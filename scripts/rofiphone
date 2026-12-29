@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# Rofi control menu for USB-connected Android phone (scrcpy 5.x Flex Display + ADB utilities).
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ADB_BIN="${ADB_BIN:-/usr/bin/adb}"
+SCRCPY_BIN="${SCRCPY_BIN:-/usr/bin/scrcpy}"
+PHONE_MIRROR_BIN="${PHONE_MIRROR_BIN:-${SCRIPT_DIR}/phone-mirror}"
+ROFI_BIN="${ROFI_BIN:-rofi}"
+COPYQ_BIN="${COPYQ_BIN:-copyq}"
+DUNSTIFY_BIN="${DUNSTIFY_BIN:-dunstify}"
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/rofiphone"
+APP_CACHE_TTL_SECS="${ROFIPHONE_CACHE_TTL:-300}"
+
+notify() {
+    local urgency="$1"
+    local message="$2"
+    if command -v "$DUNSTIFY_BIN" >/dev/null 2>&1; then
+        "$DUNSTIFY_BIN" \
+            --app-name "Phone" \
+            --stack-tag "rofiphone" \
+            --urgency "$urgency" \
+            --timeout 3500 \
+            "Phone" "$message" >/dev/null 2>&1 || true
+    fi
+}
+
+parse_scrcpy_apps() {
+    awk '
+        /^[[:space:]]+[*+-][[:space:]]+/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            kind = substr(line, 1, 1)
+            sub(/^[*+-][[:space:]]+/, "", line)
+            if (match(line, /[[:space:]]+([A-Za-z0-9._-]+)$/, m)) {
+                pkg = m[1]
+                name = substr(line, 1, RSTART - 1)
+                gsub(/[[:space:]]+$/, "", name)
+                tag = (kind == "*") ? "user" : "sys"
+                if (length(name) == 0) {
+                    name = pkg
+                }
+                printf "%s\t%s\t%s\n", tag, name, pkg
+            }
+        }
+    '
+}
+
+refresh_app_cache() {
+    local serial="$1"
+    local cache_file="$2"
+    mkdir -p "$CACHE_DIR"
+    local tmp_file="${cache_file}.tmp.$$"
+    if "$SCRCPY_BIN" -s "$serial" --list-apps 2>/dev/null | parse_scrcpy_apps >"$tmp_file" \
+        && [[ -s "$tmp_file" ]]; then
+        mv -f "$tmp_file" "$cache_file"
+        return 0
+    fi
+    rm -f "$tmp_file"
+    notify "normal" "获取手机应用列表失败"
+    return 1
+}
+
+ensure_app_cache() {
+    local serial="$1"
+    local force="${2:-0}"
+    local safe_serial="${serial//[^A-Za-z0-9._-]/_}"
+    local cache_file="${CACHE_DIR}/apps-${safe_serial}.tsv"
+
+    if (( force )) || [[ ! -s "$cache_file" ]]; then
+        refresh_app_cache "$serial" "$cache_file" || return 1
+    else
+        local now mtime
+        now="$(date +%s)"
+        mtime="$(stat -c %Y "$cache_file" 2>/dev/null || printf '0')"
+        if (( now - mtime > APP_CACHE_TTL_SECS )); then
+            refresh_app_cache "$serial" "$cache_file" || return 1
+        fi
+    fi
+
+    printf '%s\n' "$cache_file"
+}
+
+launch_flex_app() {
+    local serial="$1"
+    local cache_file
+    cache_file="$(ensure_app_cache "$serial" 0)" || return 1
+
+    local selected
+    selected="$(
+        awk -F'\t' '{ printf "[%s] %s (%s)\n", $1, $2, $3 }' "$cache_file" \
+            | "$ROFI_BIN" -dmenu -i -p "phone app > "
+    )" || return 0
+    [[ -z "$selected" ]] && return 0
+
+    local pkg label
+    pkg="${selected##*(}"
+    pkg="${pkg%)}"
+    label="${selected#*] }"
+    label="${label% (*}"
+    [[ -z "$pkg" ]] && return 0
+
+    nohup "$PHONE_MIRROR_BIN" -s "$serial" --app "$pkg" --label "$label" >/dev/null 2>&1 &
+}
+
+screenshot_to_copyq() {
+    local serial="$1"
+    local tmp_png
+    tmp_png="$(mktemp --suffix=.png)"
+    if "$ADB_BIN" -s "$serial" exec-out screencap -p >"$tmp_png" && [[ -s "$tmp_png" ]]; then
+        if "$COPYQ_BIN" copyImage - <"$tmp_png" >/dev/null 2>&1; then
+            rm -f "$tmp_png"
+            notify "low" "手机截图已复制到 CopyQ"
+            return 0
+        fi
+    fi
+    rm -f "$tmp_png"
+    notify "critical" "手机截图失败"
+    return 1
+}
+
+push_file_to_phone() {
+    local serial="$1"
+    local -a candidates=()
+    local dir
+    for dir in "${HOME}/Downloads" "${HOME}/Desktop"; do
+        [[ -d "$dir" ]] && candidates+=("$dir")
+    done
+    (( ${#candidates[@]} == 0 )) && candidates+=("$HOME")
+
+    local picked
+    picked="$(
+        find "${candidates[@]}" -maxdepth 2 -type f -printf '%T@ %p\n' 2>/dev/null \
+            | sort -rn \
+            | head -n 120 \
+            | cut -d' ' -f2- \
+            | "$ROFI_BIN" -dmenu -i -p "push to phone > "
+    )" || return 0
+    [[ -z "$picked" || ! -f "$picked" ]] && return 0
+
+    local base dest
+    base="$(basename -- "$picked")"
+    dest="/sdcard/Download/${base}"
+    if "$ADB_BIN" -s "$serial" push "$picked" "$dest" >/dev/null 2>&1; then
+        "$ADB_BIN" -s "$serial" shell am broadcast \
+            -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+            -d "file://${dest}" >/dev/null 2>&1 || true
+        notify "low" "已推送到手机 Download: ${base}"
+        return 0
+    fi
+    notify "critical" "推送文件失败: ${base}"
+    return 1
+}
+
+pull_latest_media() {
+    local serial="$1"
+    local remote_path
+    remote_path="$(
+        "$ADB_BIN" -s "$serial" shell \
+            'ls -t /sdcard/Pictures/Screenshots/* /sdcard/DCIM/Screenshots/* /sdcard/DCIM/Camera/* 2>/dev/null | head -n 1' \
+            | tr -d '\r'
+    )"
+    if [[ -z "$remote_path" ]]; then
+        notify "normal" "未在手机找到最近截图或照片"
+        return 1
+    fi
+
+    local out_dir="${HOME}/Downloads"
+    mkdir -p "$out_dir"
+    local base="${remote_path##*/}"
+    local local_path="${out_dir}/${base}"
+    if "$ADB_BIN" -s "$serial" pull "$remote_path" "$local_path" >/dev/null 2>&1; then
+        if [[ "${base,,}" == *.png || "${base,,}" == *.jpg || "${base,,}" == *.jpeg ]]; then
+            "$COPYQ_BIN" copyImage - <"$local_path" >/dev/null 2>&1 || true
+        fi
+        notify "low" "已拉取到 Downloads 并写入剪贴板: ${base}"
+        return 0
+    fi
+    notify "critical" "拉取手机图片失败: ${base}"
+    return 1
+}
+
+run_action() {
+    local action="$1"
+    local serial="$2"
+    case "$action" in
+        app)
+            launch_flex_app "$serial"
+            ;;
+        mirror)
+            nohup "$PHONE_MIRROR_BIN" -s "$serial" >/dev/null 2>&1 &
+            ;;
+        audio)
+            nohup "$PHONE_MIRROR_BIN" -s "$serial" --audio --replace >/dev/null 2>&1 &
+            notify "low" "已切换为带音频的 USB 投屏"
+            ;;
+        screenshot)
+            screenshot_to_copyq "$serial"
+            ;;
+        push)
+            push_file_to_phone "$serial"
+            ;;
+        pull)
+            pull_latest_media "$serial"
+            ;;
+        wake)
+            "$ADB_BIN" -s "$serial" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
+            ;;
+        sleep)
+            "$ADB_BIN" -s "$serial" shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1
+            ;;
+        refresh)
+            ensure_app_cache "$serial" 1 >/dev/null && notify "low" "已刷新手机应用列表缓存"
+            ;;
+        *)
+            printf 'rofiphone: unknown action: %s\n' "$action" >&2
+            return 2
+            ;;
+    esac
+}
+
+main() {
+    local serial rc=0
+    serial="$("$PHONE_MIRROR_BIN" --resolve-serial)" || rc=$?
+    if (( rc != 0 )); then
+        exit "$rc"
+    fi
+    [[ -z "$serial" ]] && exit 0
+
+    if (( $# > 0 )); then
+        run_action "$1" "$serial"
+        exit $?
+    fi
+
+    local choice
+    choice="$(
+        cat <<'EOF' | "$ROFI_BIN" -dmenu -i -p "phone > "
+app         Launch App (Flex Display window)
+screenshot  Screenshot -> CopyQ
+audio       Mirror with Audio (restart scrcpy-phone)
+push        Push File -> /sdcard/Download
+pull        Pull Latest Screenshot/Photo -> ~/Downloads + CopyQ
+wake        Wake Phone Screen
+sleep       Lock / Sleep Phone Screen
+refresh     Refresh App List Cache
+EOF
+    )" || exit 0
+    [[ -z "$choice" ]] && exit 0
+
+    run_action "${choice%% *}" "$serial"
+}
+
+main "$@"

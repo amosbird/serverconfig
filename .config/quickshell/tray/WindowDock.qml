@@ -1,3 +1,4 @@
+import QtQml
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Window
@@ -8,7 +9,6 @@ Scope {
     required property var backend
     required property var clock
     required property var thirdPartyItems
-    property bool trayOpen: false
     property bool clockDrawerOpen: false
 
     // Single warm persistent FloatingWindow state shared across screens (small card-sized surface,
@@ -21,10 +21,37 @@ Scope {
     property var activeOverflowItems: []
     property var activeScreenObj: null
     property var activeAnchorItem: null
-    property int activeBarHeight: 34
+    readonly property int barHeight: 40
+    readonly property int chipHeight: 30
+    property int activeBarHeight: barHeight
 
-    onTrayOpenChanged: {
-        if (trayOpen) closeDrawer()
+    signal trayMetadataChanged()
+
+    function activateSniItem(item) {
+        if (!item) return
+        item.activate()
+        dockRoot.backend.send({ action: "dock.activate_sni", id: item.id || "" })
+    }
+
+    Timer {
+        id: trayMetadataDebounce
+        interval: 16
+        onTriggered: dockRoot.trayMetadataChanged()
+    }
+
+    Instantiator {
+        model: dockRoot.thirdPartyItems
+        delegate: Connections {
+            required property var modelData
+            target: modelData
+            ignoreUnknownSignals: true
+            function onTitleChanged() {
+                trayMetadataDebounce.restart()
+            }
+            function onTooltipTitleChanged() {
+                trayMetadataDebounce.restart()
+            }
+        }
     }
 
     Timer {
@@ -88,6 +115,7 @@ Scope {
         drawerFocusArmed = false
         drawerMode = ""
         activeAnchorItem = null
+        activeScreenObj = null
         clockDrawerOpen = false
         if (wasOpen) {
             tipSuppressed = true
@@ -99,7 +127,7 @@ Scope {
     }
 
     function toggleDrawer(name, screenObj, anchorItem, barH, overflowItems) {
-        if (drawerMode === name) {
+        if (drawerMode === name && activeScreenObj === screenObj) {
             closeDrawer()
         } else {
             const wasSysmon = (drawerMode === "sysmon")
@@ -108,7 +136,7 @@ Scope {
             tipCooldownTimer.stop()
             activeScreenObj = screenObj
             activeAnchorItem = anchorItem
-            activeBarHeight = barH || 34
+            activeBarHeight = barH || dockRoot.barHeight
             if (name === "overflow") {
                 activeOverflowItems = overflowItems || []
             }
@@ -125,7 +153,8 @@ Scope {
     }
 
     function openSniDrawer(sniItem, screenObj, anchorItem, barH) {
-        if (drawerMode === "sni" && dockDrawer.sniItem === sniItem) {
+        if (drawerMode === "sni" && dockDrawer.sniItem === sniItem
+                && (!screenObj || activeScreenObj === screenObj)) {
             closeDrawer()
         } else {
             const wasSysmon = (drawerMode === "sysmon")
@@ -166,6 +195,7 @@ Scope {
     FloatingWindow {
         id: dockPopupWin
         title: "quickshell-dock-popup"
+        screen: dockRoot.activeScreenObj || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
         visible: dockRoot.popupMapped
         color: "transparent"
 
@@ -310,11 +340,11 @@ Scope {
                                             if (item.hasMenu && item.menu) {
                                                 dockRoot.openSniDrawer(item)
                                             } else {
-                                                item.activate()
+                                                dockRoot.activateSniItem(item)
                                                 dockRoot.closeDrawer()
                                             }
                                         } else {
-                                            item.activate()
+                                            dockRoot.activateSniItem(item)
                                             dockRoot.closeDrawer()
                                         }
                                     }
@@ -358,12 +388,36 @@ Scope {
                 if (list.length === 1 && Quickshell.screens.length === 1)
                     return list[0]
                 const dpr = modelData.devicePixelRatio || 1
+                const rx = Math.round(modelData.x)
+                const ry = Math.round(modelData.y)
                 const sx = Math.round(modelData.x * dpr)
                 const sy = Math.round(modelData.y * dpr)
+                const pw = Math.round(modelData.width * dpr)
+                const ph = Math.round(modelData.height * dpr)
+                const posMatches = s =>
+                    (Math.abs(s.x - rx) <= 4 && Math.abs(s.y - ry) <= 4)
+                    || (Math.abs(s.x - sx) <= 4 && Math.abs(s.y - sy) <= 4)
+                const sizeMatches = s =>
+                    s.width > 0 && s.height > 0
+                    && Math.abs(s.width - pw) <= 4 && Math.abs(s.height - ph) <= 4
                 for (let i = 0; i < list.length; i++) {
-                    if (Math.abs(list[i].x - sx) <= 4 && Math.abs(list[i].y - sy) <= 4)
+                    if (posMatches(list[i]) && sizeMatches(list[i]))
                         return list[i]
                 }
+                for (let i = 0; i < list.length; i++) {
+                    if (posMatches(list[i]))
+                        return list[i]
+                }
+                let uniqueSizeMatch = null
+                let sizeMatchCount = 0
+                for (let i = 0; i < list.length; i++) {
+                    if (sizeMatches(list[i])) {
+                        uniqueSizeMatch = list[i]
+                        sizeMatchCount++
+                    }
+                }
+                if (sizeMatchCount === 1)
+                    return uniqueSizeMatch
                 const scrIdx = Quickshell.screens.indexOf(modelData)
                 return (scrIdx >= 0 && scrIdx < list.length) ? list[scrIdx] : null
             }
@@ -380,15 +434,45 @@ Scope {
             readonly property bool isDesktopMode: wsMode === "desktop"
             readonly property bool showCenterWindows: isDesktopMode || dockWindows.length >= 2
 
-            // Separate dynamic SNI icons:
+            // Stable sorted app signature so focus/title updates never rebuild SNI tray delegates.
+            readonly property string dockAppsKey: {
+                const seen = {}
+                const apps = []
+                for (let i = 0; i < dockWindows.length; i++) {
+                    const app = (dockWindows[i].app || "").toLowerCase()
+                    if (app.length >= 3 && !seen[app]) {
+                        seen[app] = true
+                        apps.push(app)
+                    }
+                }
+                apps.sort()
+                return apps.join("|")
+            }
+
+            // Separate dynamic SNI icons without churning Repeater models on every focus change:
             // - Always pin WeCom & WeChat directly on the bar across every workspace so
             //   unread message tray-icon flashing is always visible at a glance.
             // - Also surface any SNI icon belonging to an app currently open on this workspace.
             // - Remaining background tray icons (iOA, Telegram, CopyQ, Flameshot, ...) tuck into ^.
-            readonly property var splitTrayItems: {
+            property var workspaceTrayItems: []
+            property var overflowTrayItems: []
+
+            function sameItemArray(a, b) {
+                if (!a || !b || a.length !== b.length)
+                    return false
+                for (let i = 0; i < a.length; i++) {
+                    if (a[i] !== b[i])
+                        return false
+                }
+                return true
+            }
+
+            function syncTrayItems() {
                 const items = dockRoot.thirdPartyItems || []
+                const apps = dockAppsKey.length > 0 ? dockAppsKey.split("|") : []
                 const pinnedWecom = []
                 const pinnedWechat = []
+                const pinnedFeishu = []
                 const wsDirect = []
                 const overflow = []
                 for (let i = 0; i < items.length; i++) {
@@ -402,6 +486,11 @@ Scope {
                         || hay.indexOf("wwmpapp") !== -1
                         || hay.indexOf("企业微信") !== -1
                     const isWechat = !isWecom && (hay.indexOf("wechat") !== -1 || hay.indexOf("微信") !== -1)
+                    const isFeishu = !isWecom && !isWechat && (
+                        hay.indexOf("feishu") !== -1
+                        || hay.indexOf("lark") !== -1
+                        || hay.indexOf("飞书") !== -1
+                    )
 
                     if (isWecom) {
                         pinnedWecom.push(it)
@@ -411,11 +500,14 @@ Scope {
                         pinnedWechat.push(it)
                         continue
                     }
+                    if (isFeishu) {
+                        pinnedFeishu.push(it)
+                        continue
+                    }
 
                     let matched = false
-                    for (let j = 0; j < dockWindows.length; j++) {
-                        const app = (dockWindows[j].app || "").toLowerCase()
-                        if (app.length >= 3 && hay.indexOf(app) !== -1) {
+                    for (let j = 0; j < apps.length; j++) {
+                        if (hay.indexOf(apps[j]) !== -1) {
                             matched = true
                             break
                         }
@@ -423,14 +515,23 @@ Scope {
                     if (matched) wsDirect.push(it)
                     else overflow.push(it)
                 }
-                return {
-                    direct: pinnedWecom.concat(pinnedWechat, wsDirect),
-                    overflow: overflow
+                const nextDirect = pinnedWecom.concat(pinnedWechat, pinnedFeishu, wsDirect)
+                if (!sameItemArray(workspaceTrayItems, nextDirect))
+                    workspaceTrayItems = nextDirect
+                if (!sameItemArray(overflowTrayItems, overflow)) {
+                    overflowTrayItems = overflow
+                    if (dockRoot.drawerMode === "overflow" && dockRoot.activeScreenObj === modelData) {
+                        dockRoot.activeOverflowItems = overflow
+                        if (overflow.length === 0) {
+                            dockRoot.closeDrawer()
+                        } else if (dockRoot.popupMapped) {
+                            Qt.callLater(dockRoot.commitAndShowPopup)
+                        }
+                    }
                 }
             }
 
-            readonly property var workspaceTrayItems: splitTrayItems.direct
-            readonly property var overflowTrayItems: splitTrayItems.overflow
+            onDockAppsKeyChanged: syncTrayItems()
 
             // V1 quiet monochrome + alert classification helpers
             readonly property string netAlertLevel: {
@@ -482,7 +583,7 @@ Scope {
             }
 
             visible: dockShown
-            implicitHeight: 34
+            implicitHeight: dockRoot.barHeight
 
             // Unified hover tooltip state
             property var tipAnchor: null
@@ -490,11 +591,19 @@ Scope {
             property int tipWid: 0
             property bool tipVisible: false
 
-            // Mirror shared drawer mode from dockRoot for chip highlight bindings
-            readonly property string drawerMode: dockRoot.drawerMode
+            // Mirror shared drawer mode from dockRoot for chip highlight bindings (active screen only)
+            readonly property string drawerMode: (dockRoot.activeScreenObj === modelData) ? dockRoot.drawerMode : ""
+
+            Component.onDestruction: {
+                if (dockRoot.activeScreenObj === modelData) {
+                    dockRoot.closeDrawer()
+                }
+            }
 
             onGroupNameChanged: {
-                if (dockRoot.drawerMode !== "") dockRoot.closeDrawer()
+                if (dockRoot.drawerMode !== "" && dockRoot.activeScreenObj === modelData) {
+                    dockRoot.closeDrawer()
+                }
             }
 
             ListModel {
@@ -603,18 +712,42 @@ Scope {
 
             function syncDockModel(list) {
                 const items = list || []
-                let sameIds = dockModel.count === items.length
-                if (sameIds) {
-                    for (let i = 0; i < items.length; i++) {
-                        if (dockModel.get(i).wid !== items[i].wid) {
-                            sameIds = false
+                const wanted = {}
+                for (let i = 0; i < items.length; i++) {
+                    wanted[items[i].wid] = true
+                }
+                // 1. Remove only closed/departed windows without touching surviving delegates.
+                for (let i = dockModel.count - 1; i >= 0; i--) {
+                    if (!wanted[dockModel.get(i).wid]) {
+                        if (tipWid === dockModel.get(i).wid) dismissTooltip()
+                        dockModel.remove(i, 1)
+                    }
+                }
+                // 2. Reorder or insert in place, updating only changed properties.
+                for (let i = 0; i < items.length; i++) {
+                    const src = items[i]
+                    let found = -1
+                    for (let j = i; j < dockModel.count; j++) {
+                        if (dockModel.get(j).wid === src.wid) {
+                            found = j
                             break
                         }
                     }
-                }
-                if (sameIds) {
-                    for (let i = 0; i < items.length; i++) {
-                        const src = items[i]
+                    if (found === -1) {
+                        dockModel.insert(i, {
+                            wid: src.wid,
+                            title: src.title || "",
+                            app: src.app || "",
+                            icon: src.icon || "",
+                            focused: !!src.focused,
+                            minimized: !!src.minimized,
+                            maximized: !!src.maximized,
+                            urgent: !!src.urgent
+                        })
+                    } else {
+                        if (found !== i) {
+                            dockModel.move(found, i, 1)
+                        }
                         const dst = dockModel.get(i)
                         if (dst.title !== (src.title || "")) dockModel.setProperty(i, "title", src.title || "")
                         if (dst.app !== (src.app || "")) dockModel.setProperty(i, "app", src.app || "")
@@ -624,49 +757,42 @@ Scope {
                         if (dst.maximized !== !!src.maximized) dockModel.setProperty(i, "maximized", !!src.maximized)
                         if (dst.urgent !== !!src.urgent) dockModel.setProperty(i, "urgent", !!src.urgent)
                     }
-                    if (tipWid > 0) {
-                        for (let i = 0; i < items.length; i++) {
-                            if (items[i].wid === tipWid) {
-                                tipLines = windowTipLines(items[i])
-                                break
-                            }
+                }
+                if (tipWid > 0) {
+                    let tipFound = false
+                    for (let i = 0; i < items.length; i++) {
+                        if (items[i].wid === tipWid) {
+                            tipLines = windowTipLines(items[i])
+                            tipFound = true
+                            break
                         }
                     }
-                    return
-                }
-                if (tipWid > 0) dismissTooltip()
-                dockModel.clear()
-                for (let i = 0; i < items.length; i++) {
-                    const src = items[i]
-                    dockModel.append({
-                        wid: src.wid,
-                        title: src.title || "",
-                        app: src.app || "",
-                        icon: src.icon || "",
-                        focused: !!src.focused,
-                        minimized: !!src.minimized,
-                        maximized: !!src.maximized,
-                        urgent: !!src.urgent
-                    })
+                    if (!tipFound) dismissTooltip()
                 }
             }
 
             onDockWindowsChanged: syncDockModel(dockWindows)
-            Component.onCompleted: syncDockModel(dockWindows)
+            Component.onCompleted: {
+                syncDockModel(dockWindows)
+                syncTrayItems()
+            }
 
             onDockShownChanged: {
                 if (!dockShown) {
                     dismissTooltip()
-                    closeDrawer()
+                    if (dockRoot.activeScreenObj === modelData) {
+                        closeDrawer()
+                    }
                 }
             }
 
             Connections {
                 target: dockRoot
-                function onTrayOpenChanged() {
-                    if (dockRoot.trayOpen) {
-                        panelWin.dismissTooltip()
-                    }
+                function onThirdPartyItemsChanged() {
+                    panelWin.syncTrayItems()
+                }
+                function onTrayMetadataChanged() {
+                    panelWin.syncTrayItems()
                 }
                 function onDrawerModeChanged() {
                     if (dockRoot.drawerMode !== "") {
@@ -697,7 +823,7 @@ Scope {
                 onTriggered: panelWin.dismissTooltip()
             }
 
-            // V1 Quiet Linear / macOS 34px bottom status bar (lifted slate-graphite surface)
+            // V1 Quiet Linear 40px bottom status bar (lifted slate-graphite surface)
             Rectangle {
                 id: taskbar
                 anchors.fill: parent
@@ -757,14 +883,15 @@ Scope {
                 RowLayout {
                     id: leftZone
                     anchors.left: parent.left
-                    anchors.leftMargin: 10
+                    anchors.leftMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 7
+                    anchors.verticalCenterOffset: 1
+                    spacing: 8
 
                     Rectangle {
-                        height: 24
-                        implicitWidth: wsChipRow.implicitWidth + 16
-                        radius: 6
+                        height: dockRoot.chipHeight
+                        implicitWidth: wsChipRow.implicitWidth + 18
+                        radius: 7
                         color: Qt.rgba(panelWin.wsAccent.r, panelWin.wsAccent.g, panelWin.wsAccent.b, 0.16)
                         border.width: 1
                         border.color: Qt.rgba(panelWin.wsAccent.r, panelWin.wsAccent.g, panelWin.wsAccent.b, 0.34)
@@ -777,10 +904,10 @@ Scope {
                             Image {
                                 visible: panelWin.wsIconPath !== ""
                                 source: panelWin.wsIconPath !== "" ? ("file://" + panelWin.wsIconPath) : ""
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
-                                sourceSize.width: 28
-                                sourceSize.height: 28
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
+                                sourceSize.width: 32
+                                sourceSize.height: 32
                                 fillMode: Image.PreserveAspectFit
                                 smooth: true
                                 mipmap: true
@@ -788,8 +915,8 @@ Scope {
 
                             StatusGlyph {
                                 visible: panelWin.wsIconPath === ""
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
                                 kind: panelWin.wsIconKind
                                 strokeColor: panelWin.wsColor
                             }
@@ -798,7 +925,7 @@ Scope {
                                 text: panelWin.displayWsName
                                 color: "#f5f8ff"
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
+                                font.pixelSize: 13
                                 font.weight: Font.DemiBold
                             }
                         }
@@ -809,7 +936,7 @@ Scope {
                         text: panelWin.dockWindows.length + " 窗口"
                         color: "#8d99b5"
                         font.family: "Noto Sans CJK SC"
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                     }
                 }
 
@@ -828,9 +955,10 @@ Scope {
                         id: tileFlick
                         visible: panelWin.showCenterWindows && dockModel.count > 0
                         anchors.verticalCenter: parent.verticalCenter
+                        anchors.verticalCenterOffset: 1
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: Math.min(parent.width, tileRow.implicitWidth)
-                        height: 26
+                        height: dockRoot.chipHeight + 2
                         contentWidth: tileRow.implicitWidth
                         contentHeight: height
                         interactive: contentWidth > width
@@ -839,7 +967,7 @@ Scope {
                         RowLayout {
                             id: tileRow
                             height: parent.height
-                            spacing: 5
+                            spacing: 6
 
                             Repeater {
                                 model: dockModel
@@ -863,48 +991,82 @@ Scope {
                                     readonly property string displayTitle: title || app || "Window"
                                     readonly property bool isHovered: tileMa.containsMouse || closeMa.containsMouse
 
-                                    Layout.preferredHeight: 24
+                                    Layout.preferredHeight: dockRoot.chipHeight
                                     Layout.alignment: Qt.AlignVCenter
                                     readonly property int targetWidth: {
                                         const count = Math.max(1, dockModel.count)
-                                        const avail = Math.max(200, centerContainer.width - (count - 1) * 5)
+                                        const avail = Math.max(200, centerContainer.width - (count - 1) * 6)
                                         const per = Math.floor(avail / count)
-                                        return Math.max(108, Math.min(196, per))
+                                        return Math.max(116, Math.min(212, per))
                                     }
                                     TextMetrics {
                                         id: titleMetrics
                                         font.family: "Noto Sans CJK SC"
-                                        font.pixelSize: 12
-                                        font.weight: tile.isFocused ? Font.Medium : Font.Normal
-                                        text: (tile.isMinimized ? "▾ " : "") + tile.displayTitle
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
+                                        text: tile.displayTitle
                                     }
                                     Layout.preferredWidth: Math.min(
                                         targetWidth,
-                                        Math.max(104, Math.ceil(titleMetrics.advanceWidth) + 54)
+                                        Math.max(108, Math.ceil(titleMetrics.advanceWidth) + 58)
                                     )
-                                    radius: 6
-                                    opacity: isMinimized ? 0.52 : 1.0
+                                    radius: 7
                                     color: isUrgent
-                                        ? "#42f87171"
+                                        ? (isHovered ? "#5c2a34" : "#4b232c")
                                         : (isFocused
-                                            ? "#323b50"
-                                            : (isHovered ? "#2b3346" : "#12ffffff"))
+                                            ? (isHovered ? "#425274" : "#3a4866")
+                                            : (isMinimized
+                                                ? (isHovered ? "#2d364c" : "#222838")
+                                                : (isHovered ? "#333d54" : "#2a3245")))
                                     border.width: 1
                                     border.color: isUrgent
-                                        ? "#aaf87171"
-                                        : (isFocused ? "#526082" : (isHovered ? "#3f4a66" : "#16ffffff"))
+                                        ? "#e06c75"
+                                        : (isFocused
+                                            ? Qt.rgba(panelWin.wsAccent.r, panelWin.wsAccent.g, panelWin.wsAccent.b, 0.58)
+                                            : (isHovered ? "#4c5c7e" : (isMinimized ? "#313a50" : "#39445e")))
 
-                                    // Crisp bottom focus bar inside active window pill
+                                    // Subtle top highlight bevel on active window pill
                                     Rectangle {
                                         visible: tile.isFocused && !tile.isUrgent
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.leftMargin: 6
+                                        anchors.rightMargin: 6
+                                        anchors.topMargin: 1
+                                        height: 1
+                                        color: "#1cffffff"
+                                        z: 2
+                                    }
+
+                                    // Unified bottom state indicator:
+                                    // - Focused: wide accent bar
+                                    // - Open (unfocused): short soft dash
+                                    // - Minimized: crisp centered dot (icon & title stay full-color)
+                                    Rectangle {
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         anchors.bottom: parent.bottom
-                                        anchors.bottomMargin: 1
-                                        width: Math.min(20, Math.max(12, parent.width * 0.22))
-                                        height: 2
-                                        radius: 1
-                                        color: panelWin.wsAccent
+                                        anchors.bottomMargin: 2
+                                        width: tile.isUrgent
+                                            ? 18
+                                            : (tile.isFocused
+                                                ? Math.min(26, Math.max(16, parent.width * 0.24))
+                                                : (tile.isMinimized ? 4 : 8))
+                                        height: (tile.isFocused || tile.isUrgent) ? 2.5 : (tile.isMinimized ? 3 : 2)
+                                        radius: height / 2
+                                        color: tile.isUrgent
+                                            ? "#f87171"
+                                            : ((tile.isFocused || tile.isHovered)
+                                                ? panelWin.wsAccent
+                                                : (tile.isMinimized ? "#93a6cb" : "#8b9bbb"))
                                         z: 2
+
+                                        Behavior on width {
+                                            NumberAnimation {
+                                                duration: 100
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
                                     }
 
                                     MouseArea {
@@ -951,18 +1113,18 @@ Scope {
 
                                     RowLayout {
                                         anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 5
+                                        anchors.leftMargin: 9
+                                        anchors.rightMargin: 6
                                         spacing: 6
                                         z: 1
 
                                         Image {
                                             visible: tile.iconPath !== ""
                                             source: tile.iconPath !== "" ? ("file://" + tile.iconPath) : ""
-                                            Layout.preferredWidth: 15
-                                            Layout.preferredHeight: 15
-                                            sourceSize.width: 30
-                                            sourceSize.height: 30
+                                            Layout.preferredWidth: 16
+                                            Layout.preferredHeight: 16
+                                            sourceSize.width: 32
+                                            sourceSize.height: 32
                                             fillMode: Image.PreserveAspectFit
                                             smooth: true
                                             mipmap: true
@@ -970,28 +1132,36 @@ Scope {
 
                                         Rectangle {
                                             visible: tile.iconPath === ""
-                                            Layout.preferredWidth: 15
-                                            Layout.preferredHeight: 15
+                                            Layout.preferredWidth: 16
+                                            Layout.preferredHeight: 16
                                             radius: 4
-                                            color: tile.isFocused ? "#3b5984" : "#2d3448"
+                                            color: tile.isFocused ? "#3b5984" : "#313b52"
 
                                             Text {
                                                 anchors.centerIn: parent
                                                 text: tile.displayTitle.length > 0 ? tile.displayTitle[0].toUpperCase() : "W"
                                                 color: "#eef3ff"
                                                 font.family: "Noto Sans CJK SC"
-                                                font.pixelSize: 9
+                                                font.pixelSize: 10
                                                 font.bold: true
                                             }
                                         }
 
                                         Text {
                                             Layout.fillWidth: true
-                                            text: (tile.isMinimized ? "▾ " : "") + tile.displayTitle
-                                            color: tile.isFocused ? "#f8faff" : "#c2cce0"
+                                            text: tile.displayTitle
+                                            color: tile.isUrgent
+                                                ? "#fff1f2"
+                                                : (tile.isFocused
+                                                    ? "#f8faff"
+                                                    : (tile.isHovered
+                                                        ? "#f3f7ff"
+                                                        : (tile.isMinimized ? "#d0daee" : "#dde5f5")))
                                             font.family: "Noto Sans CJK SC"
-                                            font.pixelSize: 12
-                                            font.weight: tile.isFocused ? Font.Medium : Font.Normal
+                                            font.pixelSize: 13
+                                            font.weight: (tile.isFocused || tile.isUrgent)
+                                                ? Font.DemiBold
+                                                : Font.Normal
                                             elide: Text.ElideRight
                                         }
 
@@ -1000,12 +1170,12 @@ Scope {
                                             Layout.preferredHeight: 16
                                             radius: 4
                                             visible: tile.isHovered
-                                            color: closeMa.containsMouse ? "#c84646" : "transparent"
+                                            color: closeMa.containsMouse ? "#d94848" : "transparent"
 
                                             Text {
                                                 anchors.centerIn: parent
                                                 text: "×"
-                                                color: closeMa.containsMouse ? "#ffffff" : "#8d98b0"
+                                                color: closeMa.containsMouse ? "#ffffff" : "#9aa7c2"
                                                 font.pixelSize: 12
                                                 font.bold: true
                                             }
@@ -1029,13 +1199,14 @@ Scope {
                     }
                 }
 
-                // RIGHT ZONE: V1 quiet monochrome status strip + ^ overflow tray + clock
+                // RIGHT ZONE: V1 quiet monochrome status strip + ^ overflow tray + phone player + clock
                 RowLayout {
                     id: rightZone
                     anchors.right: parent.right
-                    anchors.rightMargin: 10
+                    anchors.rightMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    anchors.verticalCenterOffset: 1
+                    spacing: 3
 
                     // Workspace-matched dynamic SNI icons
                     Repeater {
@@ -1046,18 +1217,18 @@ Scope {
                             readonly property var item: modelData
                             readonly property bool isActive: panelWin.drawerMode === "sni" && dockDrawer.sniItem === item
 
-                            implicitWidth: 26
-                            implicitHeight: 24
-                            radius: 6
+                            implicitWidth: 30
+                            implicitHeight: dockRoot.chipHeight
+                            radius: 7
                             color: isActive ? "#364059" : (wsSniMa.containsMouse ? "#1affffff" : "transparent")
 
                             Image {
                                 anchors.centerIn: parent
-                                width: 16
-                                height: 16
+                                width: 18
+                                height: 18
                                 source: item.icon || ""
-                                sourceSize.width: 32
-                                sourceSize.height: 32
+                                sourceSize.width: 36
+                                sourceSize.height: 36
                                 fillMode: Image.PreserveAspectFit
                                 smooth: true
                                 mipmap: true
@@ -1087,11 +1258,12 @@ Scope {
                                         if (item.hasMenu && item.menu) {
                                             panelWin.openSniDrawer(item, wsSniTile)
                                         } else {
-                                            item.activate()
+                                            panelWin.closeDrawer()
+                                            dockRoot.activateSniItem(item)
                                         }
                                     } else {
                                         panelWin.closeDrawer()
-                                        item.activate()
+                                        dockRoot.activateSniItem(item)
                                     }
                                 }
                                 onWheel: wheel => {
@@ -1106,17 +1278,17 @@ Scope {
                     Rectangle {
                         id: overflowBtn
                         visible: panelWin.overflowTrayItems.length > 0
-                        implicitWidth: 24
-                        implicitHeight: 24
-                        radius: 6
+                        implicitWidth: 26
+                        implicitHeight: dockRoot.chipHeight
+                        radius: 7
                         color: panelWin.drawerMode === "overflow"
                             ? "#364059"
                             : (ovMa.containsMouse ? "#1affffff" : "transparent")
 
                         StatusGlyph {
                             anchors.centerIn: parent
-                            width: 13
-                            height: 13
+                            width: 14
+                            height: 14
                             kind: "chevron"
                             strokeColor: (panelWin.drawerMode === "overflow" || ovMa.containsMouse) ? "#f8faff" : "#a9b6d0"
                         }
@@ -1141,7 +1313,7 @@ Scope {
                     Rectangle {
                         visible: panelWin.workspaceTrayItems.length > 0 || panelWin.overflowTrayItems.length > 0
                         implicitWidth: 1
-                        implicitHeight: 14
+                        implicitHeight: 16
                         color: "#28ffffff"
                         Layout.leftMargin: 4
                         Layout.rightMargin: 4
@@ -1157,16 +1329,16 @@ Scope {
                         readonly property string memLvl: (sm && sm.mem_level) ? sm.mem_level : "normal"
                         readonly property string dskLvl: (sm && sm.disk_level) ? sm.disk_level : "normal"
 
-                        implicitHeight: 24
-                        implicitWidth: Math.ceil(v1SysmonRow.implicitWidth) + 12
-                        radius: 6
+                        implicitHeight: dockRoot.chipHeight
+                        implicitWidth: Math.ceil(v1SysmonRow.implicitWidth) + 14
+                        radius: 7
                         color: isOpen ? "#364059" : (isHov ? "#1affffff" : "transparent")
 
                         TextMetrics {
                             id: sysPctMetrics
                             text: "100%"
                             font.family: "monospace"
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             font.weight: Font.Medium
                         }
                         readonly property int fixedPctW: Math.ceil(sysPctMetrics.advanceWidth)
@@ -1176,11 +1348,11 @@ Scope {
                             anchors.centerIn: parent
                             spacing: 6
 
-                            // CPU: live 26x13 sparkline + fixed-width tabular %
+                            // CPU: live 28x14 sparkline + fixed-width tabular %
                             Rectangle {
-                                implicitHeight: 20
+                                implicitHeight: 22
                                 implicitWidth: Math.ceil(cpuSubRow.implicitWidth) + 8
-                                radius: 4
+                                radius: 5
                                 color: v1SysmonChip.cpuLvl === "danger"
                                     ? "#33f87171"
                                     : (v1SysmonChip.cpuLvl === "warn" ? "#2ef59e0b" : "transparent")
@@ -1191,8 +1363,8 @@ Scope {
                                     spacing: 4
 
                                     SysmonSparkline {
-                                        Layout.preferredWidth: 26
-                                        Layout.preferredHeight: 13
+                                        Layout.preferredWidth: 28
+                                        Layout.preferredHeight: 14
                                         samples: v1SysmonChip.sm ? (v1SysmonChip.sm.cpu_history || []) : []
                                         maxPoints: 20
                                         strokeWidth: 1.4
@@ -1209,7 +1381,7 @@ Scope {
                                         text: (v1SysmonChip.sm && v1SysmonChip.sm.cpu_pct != null ? v1SysmonChip.sm.cpu_pct : 0) + "%"
                                         color: panelWin.chipFg(v1SysmonChip.cpuLvl, v1SysmonChip.isHov, v1SysmonChip.isOpen)
                                         font.family: "monospace"
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         font.weight: v1SysmonChip.cpuLvl === "normal" ? Font.Medium : Font.DemiBold
                                     }
                                 }
@@ -1217,9 +1389,9 @@ Scope {
 
                             // Memory: live filled RAM icon + fixed-width tabular %
                             Rectangle {
-                                implicitHeight: 20
+                                implicitHeight: 22
                                 implicitWidth: Math.ceil(memSubRow.implicitWidth) + 8
-                                radius: 4
+                                radius: 5
                                 color: v1SysmonChip.memLvl === "danger"
                                     ? "#33f87171"
                                     : (v1SysmonChip.memLvl === "warn" ? "#2ef59e0b" : "transparent")
@@ -1227,11 +1399,11 @@ Scope {
                                 RowLayout {
                                     id: memSubRow
                                     anchors.centerIn: parent
-                                    spacing: 3
+                                    spacing: 4
 
                                     StatusGlyph {
-                                        Layout.preferredWidth: 13
-                                        Layout.preferredHeight: 13
+                                        Layout.preferredWidth: 14
+                                        Layout.preferredHeight: 14
                                         kind: "memory"
                                         state: v1SysmonChip.sm || ({})
                                         strokeColor: panelWin.chipFg(v1SysmonChip.memLvl, v1SysmonChip.isHov, v1SysmonChip.isOpen)
@@ -1243,7 +1415,7 @@ Scope {
                                         text: (v1SysmonChip.sm && v1SysmonChip.sm.mem_pct != null ? v1SysmonChip.sm.mem_pct : 0) + "%"
                                         color: panelWin.chipFg(v1SysmonChip.memLvl, v1SysmonChip.isHov, v1SysmonChip.isOpen)
                                         font.family: "monospace"
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         font.weight: v1SysmonChip.memLvl === "normal" ? Font.Medium : Font.DemiBold
                                     }
                                 }
@@ -1251,9 +1423,9 @@ Scope {
 
                             // Disk: circular capacity ring gauge + I/O dot + fixed-width tabular %
                             Rectangle {
-                                implicitHeight: 20
+                                implicitHeight: 22
                                 implicitWidth: Math.ceil(dskSubRow.implicitWidth) + 8
-                                radius: 4
+                                radius: 5
                                 color: v1SysmonChip.dskLvl === "danger"
                                     ? "#33f87171"
                                     : (v1SysmonChip.dskLvl === "warn" ? "#2ef59e0b" : "transparent")
@@ -1261,11 +1433,11 @@ Scope {
                                 RowLayout {
                                     id: dskSubRow
                                     anchors.centerIn: parent
-                                    spacing: 3
+                                    spacing: 4
 
                                     StatusGlyph {
-                                        Layout.preferredWidth: 13
-                                        Layout.preferredHeight: 13
+                                        Layout.preferredWidth: 14
+                                        Layout.preferredHeight: 14
                                         kind: "disk_ring"
                                         state: v1SysmonChip.sm || ({})
                                         strokeColor: panelWin.chipFg(v1SysmonChip.dskLvl, v1SysmonChip.isHov, v1SysmonChip.isOpen)
@@ -1277,7 +1449,7 @@ Scope {
                                         text: (v1SysmonChip.sm && v1SysmonChip.sm.disk_pct != null ? v1SysmonChip.sm.disk_pct : 0) + "%"
                                         color: panelWin.chipFg(v1SysmonChip.dskLvl, v1SysmonChip.isHov, v1SysmonChip.isOpen)
                                         font.family: "monospace"
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         font.weight: v1SysmonChip.dskLvl === "normal" ? Font.Medium : Font.DemiBold
                                     }
                                 }
@@ -1304,10 +1476,399 @@ Scope {
                         }
                     }
 
-                    // Divider between system telemetry and hardware chips
+                    // Divider between system telemetry and phone player / hardware chips
                     Rectangle {
                         implicitWidth: 1
-                        implicitHeight: 14
+                        implicitHeight: 16
+                        color: "#28ffffff"
+                        Layout.leftMargin: 4
+                        Layout.rightMargin: 4
+                    }
+
+                    // Dedicated USB Phone Media & Call Bar (positioned right of CPU/MEM/DISK telemetry)
+                    Rectangle {
+                        id: phoneMediaChip
+                        readonly property var pm: dockRoot.backend.phoneMedia
+                        readonly property string status: (pm && pm.status) ? pm.status : ((pm && pm.connected) ? "ready" : "disconnected")
+                        readonly property bool isConnected: status === "ready"
+                        readonly property bool isPlaying: isConnected && !!(pm && pm.playing)
+                        readonly property string callState: (pm && pm.call_state) ? pm.call_state : "idle"
+                        readonly property bool isRinging: isConnected && callState === "ringing"
+                        readonly property bool isOffhook: isConnected && callState === "offhook"
+                        readonly property string lvl: (pm && pm.level) ? pm.level : "normal"
+                        readonly property bool anyHover: pmInfoMa.containsMouse || pmStatusMa.containsMouse
+                            || pmPrevBtn.isHov || pmToggleBtn.isHov || pmNextBtn.isHov
+
+                        property real alertFlash: 0.0
+                        property real shakeOffset: 0.0
+                        property string flashLabel: ""
+
+                        visible: true
+                        implicitHeight: dockRoot.chipHeight
+                        implicitWidth: Math.ceil(isConnected ? phoneMediaRow.implicitWidth : phoneStatusRow.implicitWidth) + 14
+                        radius: 7
+                        transform: Translate { x: phoneMediaChip.shakeOffset }
+
+                        Behavior on implicitWidth {
+                            NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                        }
+
+                        color: !isConnected
+                            ? (lvl === "danger"
+                                ? (anyHover ? "#45f87171" : "#30f87171")
+                                : (lvl === "warn"
+                                    ? (anyHover ? "#40f59e0b" : "#2af59e0b")
+                                    : (anyHover ? "#1e2638" : "#141a26")))
+                            : (isRinging
+                                ? "#3822c55e"
+                                : (isOffhook
+                                    ? "#36f59e0b"
+                                    : (isPlaying
+                                        ? (anyHover ? "#2d3b56" : "#253047")
+                                        : (anyHover ? "#263044" : "#1c2333"))))
+                        border.width: 1
+                        border.color: !isConnected
+                            ? (lvl === "danger"
+                                ? "#f87171"
+                                : (lvl === "warn"
+                                    ? "#fbbf24"
+                                    : (anyHover ? "#3f4c69" : "#273044")))
+                            : (isRinging
+                                ? "#4ade80"
+                                : (isOffhook
+                                    ? "#fbbf24"
+                                    : (isPlaying
+                                        ? "#4c6a99"
+                                        : (anyHover ? "#455270" : "#323c54"))))
+
+                        Behavior on color {
+                            ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+                        }
+                        Behavior on border.color {
+                            ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+                        }
+
+                        // Soft amber/red flash overlay when a hotkey or click hits disconnected/error state
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: parent.radius
+                            color: phoneMediaChip.lvl === "danger" ? "#3df87171" : "#36f59e0b"
+                            border.width: 1
+                            border.color: phoneMediaChip.lvl === "danger" ? "#fca5a5" : "#fcd34d"
+                            opacity: phoneMediaChip.alertFlash
+                        }
+
+                        SequentialAnimation {
+                            id: alertShakeAnim
+                            NumberAnimation { target: phoneMediaChip; property: "shakeOffset"; to: -4.0; duration: 48; easing.type: Easing.OutQuad }
+                            NumberAnimation { target: phoneMediaChip; property: "shakeOffset"; to: 4.0; duration: 58; easing.type: Easing.InOutQuad }
+                            NumberAnimation { target: phoneMediaChip; property: "shakeOffset"; to: -2.4; duration: 52; easing.type: Easing.InOutQuad }
+                            NumberAnimation { target: phoneMediaChip; property: "shakeOffset"; to: 2.0; duration: 48; easing.type: Easing.InOutQuad }
+                            NumberAnimation { target: phoneMediaChip; property: "shakeOffset"; to: 0.0; duration: 60; easing.type: Easing.OutCubic }
+                        }
+
+                        SequentialAnimation {
+                            id: alertFlashAnim
+                            NumberAnimation { target: phoneMediaChip; property: "alertFlash"; to: 1.0; duration: 80; easing.type: Easing.OutQuad }
+                            PauseAnimation { duration: 220 }
+                            NumberAnimation { target: phoneMediaChip; property: "alertFlash"; to: 0.0; duration: 460; easing.type: Easing.OutCubic }
+                        }
+
+                        Timer {
+                            id: flashLabelTimer
+                            interval: 1500
+                            onTriggered: phoneMediaChip.flashLabel = ""
+                        }
+
+                        Connections {
+                            target: dockRoot.backend
+                            function onPhoneMediaPulse(button) {
+                                if (!phoneMediaChip.isConnected) return
+                                if (button === "prev") pmPrevBtn.triggerPulse()
+                                else if (button === "toggle") pmToggleBtn.triggerPulse()
+                                else if (button === "next") pmNextBtn.triggerPulse()
+                            }
+                            function onPhoneMediaAlert(reason, detail) {
+                                if (reason === "disconnected") phoneMediaChip.flashLabel = "请连接 USB"
+                                else if (reason === "unauthorized") phoneMediaChip.flashLabel = "请在手机授权"
+                                else if (reason === "no_permissions") phoneMediaChip.flashLabel = "无 USB 权限"
+                                else if (reason === "offline") phoneMediaChip.flashLabel = "手机已离线"
+                                else phoneMediaChip.flashLabel = "控制异常"
+                                flashLabelTimer.restart()
+                                alertShakeAnim.restart()
+                                alertFlashAnim.restart()
+                            }
+                        }
+
+                        // Compact modern disconnected / error status pill
+                        RowLayout {
+                            id: phoneStatusRow
+                            visible: !phoneMediaChip.isConnected
+                            anchors.centerIn: parent
+                            spacing: 5
+
+                            StatusGlyph {
+                                Layout.preferredWidth: 14
+                                Layout.preferredHeight: 14
+                                kind: "phone_device"
+                                state: phoneMediaChip.pm || ({ status: "disconnected" })
+                                strokeColor: phoneMediaChip.lvl === "danger"
+                                    ? "#fca5a5"
+                                    : (phoneMediaChip.lvl === "warn"
+                                        ? "#fcd34d"
+                                        : (phoneMediaChip.alertFlash > 0.1
+                                            ? "#fcd34d"
+                                            : (phoneMediaChip.anyHover ? "#cbd5e1" : "#7c89a3")))
+                            }
+
+                            Text {
+                                text: phoneMediaChip.flashLabel !== ""
+                                    ? phoneMediaChip.flashLabel
+                                    : ((phoneMediaChip.pm && phoneMediaChip.pm.display_text) ? phoneMediaChip.pm.display_text : "未连接")
+                                color: phoneMediaChip.lvl === "danger"
+                                    ? "#fecaca"
+                                    : (phoneMediaChip.lvl === "warn"
+                                        ? "#fde68a"
+                                        : (phoneMediaChip.flashLabel !== ""
+                                            ? "#fde68a"
+                                            : (phoneMediaChip.anyHover ? "#d4def0" : "#8794ae")))
+                                font.family: "Noto Sans CJK SC"
+                                font.pixelSize: 12
+                                font.weight: (phoneMediaChip.lvl !== "normal" || phoneMediaChip.flashLabel !== "")
+                                    ? Font.DemiBold : Font.Normal
+                            }
+                        }
+
+                        MouseArea {
+                            id: pmStatusMa
+                            anchors.fill: parent
+                            visible: !phoneMediaChip.isConnected
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: panelWin.showTipFor(
+                                phoneMediaChip,
+                                (phoneMediaChip.pm && phoneMediaChip.pm.tooltip) ? phoneMediaChip.pm.tooltip : [],
+                                0
+                            )
+                            onExited: panelWin.leaveTipFor(phoneMediaChip)
+                            onPressed: panelWin.dismissTooltip()
+                            onClicked: {
+                                panelWin.dismissTooltip()
+                                dockRoot.backend.send({ action: "phone_media.reconnect" })
+                            }
+                        }
+
+                        RowLayout {
+                            id: phoneMediaRow
+                            visible: phoneMediaChip.isConnected
+                            anchors.centerIn: parent
+                            spacing: 4
+
+                            // Track / Call status region (click to toggle, right-click to refresh)
+                            Item {
+                                id: pmInfoBox
+                                Layout.preferredHeight: 24
+                                Layout.preferredWidth: Math.min(186, Math.ceil(pmInfoInner.implicitWidth) + 8)
+
+                                Behavior on Layout.preferredWidth {
+                                    NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                }
+
+                                RowLayout {
+                                    id: pmInfoInner
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 4
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 4
+                                    spacing: 6
+
+                                    // Mini 3-bar live equalizer (animates only while playing) / call indicator dot
+                                    Item {
+                                        Layout.preferredWidth: 12
+                                        Layout.preferredHeight: 12
+
+                                        Item {
+                                            visible: !phoneMediaChip.isRinging && !phoneMediaChip.isOffhook
+                                            anchors.centerIn: parent
+                                            width: 11
+                                            height: 11
+
+                                            Repeater {
+                                                model: 3
+                                                delegate: Rectangle {
+                                                    required property int index
+                                                    x: index * 4.2
+                                                    width: 2.4
+                                                    radius: 1.2
+                                                    anchors.bottom: parent.bottom
+                                                    color: phoneMediaChip.isPlaying ? "#60a5fa" : "#64748b"
+                                                    height: phoneMediaChip.isPlaying ? animH : (index === 1 ? 6 : 3.5)
+
+                                                    property real animH: index === 0 ? 5 : (index === 1 ? 10 : 7)
+
+                                                    SequentialAnimation on animH {
+                                                        running: phoneMediaChip.isConnected && phoneMediaChip.isPlaying && panelWin.dockShown
+                                                        loops: Animation.Infinite
+                                                        NumberAnimation {
+                                                            to: index === 0 ? 11 : (index === 1 ? 4.5 : 10)
+                                                            duration: index === 0 ? 360 : (index === 1 ? 290 : 410)
+                                                            easing.type: Easing.InOutSine
+                                                        }
+                                                        NumberAnimation {
+                                                            to: index === 0 ? 4 : (index === 1 ? 11 : 4.5)
+                                                            duration: index === 0 ? 320 : (index === 1 ? 350 : 310)
+                                                            easing.type: Easing.InOutSine
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            visible: phoneMediaChip.isRinging || phoneMediaChip.isOffhook
+                                            anchors.centerIn: parent
+                                            width: 8
+                                            height: 8
+                                            radius: 4
+                                            color: phoneMediaChip.isRinging ? "#4ade80" : "#fbbf24"
+                                            SequentialAnimation on opacity {
+                                                running: phoneMediaChip.isRinging && panelWin.dockShown
+                                                loops: Animation.Infinite
+                                                NumberAnimation { to: 0.25; duration: 420 }
+                                                NumberAnimation { to: 1.0; duration: 420 }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        Layout.maximumWidth: 162
+                                        text: (phoneMediaChip.pm && phoneMediaChip.pm.display_text)
+                                            ? phoneMediaChip.pm.display_text : "Phone"
+                                        color: phoneMediaChip.isRinging
+                                            ? "#dcfce7"
+                                            : (phoneMediaChip.isOffhook
+                                                ? "#fef3c7"
+                                                : (phoneMediaChip.isPlaying ? "#f1f5ff" : "#b8c4dc"))
+                                        font.family: "Noto Sans CJK SC"
+                                        font.pixelSize: 12
+                                        font.weight: (phoneMediaChip.isPlaying || phoneMediaChip.isRinging || phoneMediaChip.isOffhook)
+                                            ? Font.DemiBold : Font.Normal
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: pmInfoMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    cursorShape: Qt.PointingHandCursor
+                                    onEntered: panelWin.showTipFor(
+                                        phoneMediaChip,
+                                        (phoneMediaChip.pm && phoneMediaChip.pm.tooltip) ? phoneMediaChip.pm.tooltip : [],
+                                        0
+                                    )
+                                    onExited: panelWin.leaveTipFor(phoneMediaChip)
+                                    onPressed: panelWin.dismissTooltip()
+                                    onClicked: mouse => {
+                                        panelWin.dismissTooltip()
+                                        if (mouse.button === Qt.RightButton) {
+                                            dockRoot.backend.send({ action: "phone_media.refresh" })
+                                        } else {
+                                            dockRoot.backend.send({ action: "phone_media.control", cmd: "toggle" })
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Subtle internal divider between track text and transport buttons
+                            Rectangle {
+                                implicitWidth: 1
+                                implicitHeight: 14
+                                color: "#26ffffff"
+                            }
+
+                            PhoneTransportButton {
+                                id: pmPrevBtn
+                                Layout.preferredWidth: 23
+                                Layout.preferredHeight: 23
+                                glyphKind: "media_prev"
+                                glyphSize: 12
+                                pressBg: "#4e6fa8"
+                                glowColor: "#93c5fd"
+                                onHovered: target => panelWin.showTipFor(target, ["上一首  (Ctrl+Alt+Z)"], 0)
+                                onUnhovered: target => panelWin.leaveTipFor(target)
+                                onPressStarted: panelWin.dismissTooltip()
+                                onTriggered: dockRoot.backend.send({ action: "phone_media.control", cmd: "prev" })
+                            }
+
+                            PhoneTransportButton {
+                                id: pmToggleBtn
+                                Layout.preferredWidth: 25
+                                Layout.preferredHeight: 23
+                                glyphSize: 13
+                                glyphKind: phoneMediaChip.isRinging
+                                    ? "phone_call"
+                                    : (phoneMediaChip.isOffhook
+                                        ? "phone_hangup"
+                                        : (phoneMediaChip.isPlaying ? "media_pause" : "media_play"))
+                                restBg: phoneMediaChip.isRinging
+                                    ? "#4022c55e"
+                                    : (phoneMediaChip.isOffhook
+                                        ? "#40ef4444"
+                                        : (phoneMediaChip.isPlaying ? "#2a60a5fa" : "#14ffffff"))
+                                hoverBg: phoneMediaChip.isRinging
+                                    ? "#22c55e"
+                                    : (phoneMediaChip.isOffhook ? "#ef4444" : "#2bffffff")
+                                pressBg: phoneMediaChip.isRinging
+                                    ? "#16a34a"
+                                    : (phoneMediaChip.isOffhook ? "#dc2626" : "#3b82f6")
+                                glowColor: phoneMediaChip.isRinging
+                                    ? "#86efac"
+                                    : (phoneMediaChip.isOffhook ? "#fca5a5" : "#93c5fd")
+                                restFg: (phoneMediaChip.isRinging || phoneMediaChip.isOffhook || phoneMediaChip.isPlaying)
+                                    ? "#f8faff" : "#d0dbf0"
+                                onHovered: target => panelWin.showTipFor(
+                                    target,
+                                    [
+                                        phoneMediaChip.isRinging
+                                            ? "接听来电  (Ctrl+Alt+X)"
+                                            : (phoneMediaChip.isOffhook
+                                                ? "挂断通话  (Ctrl+Alt+X)"
+                                                : (phoneMediaChip.isPlaying
+                                                    ? "暂停播放  (Ctrl+Alt+X)"
+                                                    : "继续播放  (Ctrl+Alt+X)"))
+                                    ],
+                                    0
+                                )
+                                onUnhovered: target => panelWin.leaveTipFor(target)
+                                onPressStarted: panelWin.dismissTooltip()
+                                onTriggered: dockRoot.backend.send({ action: "phone_media.control", cmd: "toggle" })
+                            }
+
+                            PhoneTransportButton {
+                                id: pmNextBtn
+                                Layout.preferredWidth: 23
+                                Layout.preferredHeight: 23
+                                glyphKind: "media_next"
+                                glyphSize: 12
+                                pressBg: "#4e6fa8"
+                                glowColor: "#93c5fd"
+                                onHovered: target => panelWin.showTipFor(target, ["下一首  (Ctrl+Alt+C)"], 0)
+                                onUnhovered: target => panelWin.leaveTipFor(target)
+                                onPressStarted: panelWin.dismissTooltip()
+                                onTriggered: dockRoot.backend.send({ action: "phone_media.control", cmd: "next" })
+                            }
+                        }
+                    }
+
+                    // Divider between phone player and hardware chips
+                    Rectangle {
+                        visible: phoneMediaChip.visible
+                        implicitWidth: 1
+                        implicitHeight: 16
                         color: "#28ffffff"
                         Layout.leftMargin: 4
                         Layout.rightMargin: 4
@@ -1317,9 +1878,9 @@ Scope {
                     Rectangle {
                         id: v1ImeChip
                         readonly property string lvl: dockRoot.backend.fcitx5.running === false ? "danger" : "normal"
-                        implicitHeight: 24
-                        implicitWidth: Math.max(26, Math.ceil(v1ImeText.implicitWidth) + 14)
-                        radius: 6
+                        implicitHeight: dockRoot.chipHeight
+                        implicitWidth: Math.max(30, Math.ceil(v1ImeText.implicitWidth) + 14)
+                        radius: 7
                         color: panelWin.chipBg(lvl, v1ImeMa.containsMouse, panelWin.drawerMode === "fcitx5")
 
                         Text {
@@ -1328,7 +1889,7 @@ Scope {
                             text: dockRoot.backend.fcitx5.label || "—"
                             color: panelWin.chipFg(v1ImeChip.lvl, v1ImeMa.containsMouse, panelWin.drawerMode === "fcitx5")
                             font.family: "Noto Sans CJK SC"
-                            font.pixelSize: 12
+                            font.pixelSize: 13
                             font.weight: Font.Medium
                         }
 
@@ -1357,19 +1918,19 @@ Scope {
                         id: v1NetChip
                         readonly property string lvl: panelWin.netAlertLevel
                         readonly property color fg: panelWin.chipFg(lvl, v1NetMa.containsMouse, panelWin.drawerMode === "network")
-                        implicitHeight: 24
+                        implicitHeight: dockRoot.chipHeight
                         implicitWidth: Math.ceil(v1NetRow.implicitWidth) + 14
-                        radius: 6
+                        radius: 7
                         color: panelWin.chipBg(lvl, v1NetMa.containsMouse, panelWin.drawerMode === "network")
 
                         RowLayout {
                             id: v1NetRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 5
 
                             StatusGlyph {
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
+                                Layout.preferredWidth: 15
+                                Layout.preferredHeight: 15
                                 kind: "network"
                                 state: dockRoot.backend.network
                                 strokeColor: v1NetChip.fg
@@ -1378,7 +1939,7 @@ Scope {
                                 text: dockRoot.backend.network.label || "OFF"
                                 color: v1NetChip.fg
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
+                                font.pixelSize: 13
                                 font.weight: v1NetChip.lvl === "normal" ? Font.Normal : Font.DemiBold
                             }
                         }
@@ -1408,19 +1969,19 @@ Scope {
                         id: v1BtChip
                         readonly property string lvl: panelWin.btAlertLevel
                         readonly property color fg: panelWin.chipFg(lvl, v1BtMa.containsMouse, panelWin.drawerMode === "bluetooth")
-                        implicitHeight: 24
+                        implicitHeight: dockRoot.chipHeight
                         implicitWidth: Math.ceil(v1BtRow.implicitWidth) + 14
-                        radius: 6
+                        radius: 7
                         color: panelWin.chipBg(lvl, v1BtMa.containsMouse, panelWin.drawerMode === "bluetooth")
 
                         RowLayout {
                             id: v1BtRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 5
 
                             StatusGlyph {
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
+                                Layout.preferredWidth: 15
+                                Layout.preferredHeight: 15
                                 kind: "bluetooth"
                                 state: dockRoot.backend.bluetooth
                                 strokeColor: v1BtChip.fg
@@ -1429,7 +1990,7 @@ Scope {
                                 text: dockRoot.backend.bluetooth.label || "OFF"
                                 color: v1BtChip.fg
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
+                                font.pixelSize: 13
                                 font.weight: v1BtChip.lvl === "normal" ? Font.Normal : Font.DemiBold
                             }
                         }
@@ -1452,19 +2013,19 @@ Scope {
                         id: v1GpuChip
                         readonly property string lvl: panelWin.gpuAlertLevel
                         readonly property color fg: panelWin.chipFg(lvl, v1GpuMa.containsMouse, panelWin.drawerMode === "gpu")
-                        implicitHeight: 24
+                        implicitHeight: dockRoot.chipHeight
                         implicitWidth: Math.ceil(v1GpuRow.implicitWidth) + 14
-                        radius: 6
+                        radius: 7
                         color: panelWin.chipBg(lvl, v1GpuMa.containsMouse, panelWin.drawerMode === "gpu")
 
                         RowLayout {
                             id: v1GpuRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 5
 
                             StatusGlyph {
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
+                                Layout.preferredWidth: 15
+                                Layout.preferredHeight: 15
                                 kind: "gpu"
                                 state: dockRoot.backend.gpu
                                 strokeColor: v1GpuChip.fg
@@ -1473,7 +2034,7 @@ Scope {
                                 text: panelWin.gpuCompactLabel
                                 color: v1GpuChip.fg
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
+                                font.pixelSize: 13
                                 font.weight: v1GpuChip.lvl === "normal" ? Font.Normal : Font.DemiBold
                             }
                         }
@@ -1496,19 +2057,19 @@ Scope {
                         id: v1BatChip
                         readonly property string lvl: panelWin.batAlertLevel
                         readonly property color fg: panelWin.chipFg(lvl, v1BatMa.containsMouse, panelWin.drawerMode === "battery")
-                        implicitHeight: 24
+                        implicitHeight: dockRoot.chipHeight
                         implicitWidth: Math.ceil(v1BatRow.implicitWidth) + 14
-                        radius: 6
+                        radius: 7
                         color: panelWin.chipBg(lvl, v1BatMa.containsMouse, panelWin.drawerMode === "battery")
 
                         RowLayout {
                             id: v1BatRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 5
 
                             StatusGlyph {
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
+                                Layout.preferredWidth: 15
+                                Layout.preferredHeight: 15
                                 kind: "battery"
                                 state: dockRoot.backend.battery
                                 strokeColor: v1BatChip.fg
@@ -1517,7 +2078,7 @@ Scope {
                                 text: panelWin.batCompactLabel
                                 color: v1BatChip.fg
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
+                                font.pixelSize: 13
                                 font.weight: v1BatChip.lvl === "normal" ? Font.Normal : Font.DemiBold
                             }
                         }
@@ -1538,7 +2099,7 @@ Scope {
                     // Divider before clock
                     Rectangle {
                         implicitWidth: 1
-                        implicitHeight: 14
+                        implicitHeight: 16
                         color: "#28ffffff"
                         Layout.leftMargin: 4
                         Layout.rightMargin: 4
@@ -1547,9 +2108,9 @@ Scope {
                     // 6. CLOCK (always last)
                     Rectangle {
                         id: v1ClockChip
-                        implicitHeight: 24
+                        implicitHeight: dockRoot.chipHeight
                         implicitWidth: Math.ceil(v1ClockRow.implicitWidth) + 16
-                        radius: 6
+                        radius: 7
                         color: panelWin.drawerMode === "clock"
                             ? "#364059"
                             : (v1ClkMa.containsMouse ? "#1affffff" : "transparent")
@@ -1557,20 +2118,21 @@ Scope {
                         RowLayout {
                             id: v1ClockRow
                             anchors.centerIn: parent
+                            anchors.verticalCenterOffset: -1
                             spacing: 6
 
                             Text {
                                 text: panelWin.pad2(dockRoot.clock.hours) + ":" + panelWin.pad2(dockRoot.clock.minutes)
                                 color: "#f5f8ff"
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 12
-                                font.weight: Font.Medium
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
                             }
                             Text {
                                 text: panelWin.shortDateZh(dockRoot.clock.date)
                                 color: "#9ba8c4"
                                 font.family: "Noto Sans CJK SC"
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                             }
                         }
 
@@ -1581,7 +2143,7 @@ Scope {
                             anchors.leftMargin: 8
                             anchors.rightMargin: 8
                             anchors.bottom: parent.bottom
-                            anchors.bottomMargin: 1
+                            anchors.bottomMargin: 2
                             height: 2
                             radius: 1
                             color: "#26ffffff"
@@ -1665,7 +2227,7 @@ Scope {
             // Brief floating toast above right tray (e.g. "Copied: ...") when standalone tray popup is closed
             PopupWindow {
                 id: dockToastWin
-                visible: panelWin.dockShown && !dockRoot.trayOpen && dockRoot.backend.toastText !== ""
+                visible: panelWin.dockShown && dockRoot.backend.toastText !== ""
                 color: "transparent"
                 grabFocus: false
 

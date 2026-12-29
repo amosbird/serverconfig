@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+version=1
+name=rmi-smbus-fix
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source_dir=/usr/src/$name-$version
+reload=1
+
+if [[ ${1:-} == --no-reload ]]; then
+    reload=0
+    shift
+fi
+if (( $# > 0 )); then
+    printf 'usage: %s [--no-reload]\n' "$0" >&2
+    exit 2
+fi
+
+if (( EUID != 0 )); then
+    if (( reload == 0 )); then
+        exec sudo -- "$0" --no-reload
+    fi
+    exec sudo -- "$0"
+fi
+
+install -d "$source_dir"
+install -m644 "$script_dir"/{Makefile,dkms.conf,rmi_smbus.c} "$source_dir"/
+
+dkms remove "$name/$version" --all 2>/dev/null || true
+rm -rf "/var/lib/dkms/$name/$version"
+
+dkms add "$name/$version"
+for modules_dir in /usr/lib/modules/*; do
+    kernel=${modules_dir##*/}
+    [[ -f $modules_dir/build/Makefile ]] || continue
+    dkms install "$name/$version" -k "$kernel"
+done
+
+if (( reload == 0 )); then
+    exit 0
+fi
+
+if [[ ! -r /sys/bus/serio/devices/serio1/firmware_id ]] ||
+    ! grep -qw LEN040f /sys/bus/serio/devices/serio1/firmware_id; then
+    printf 'Skipping live reload: LEN040f not present on serio1\n' >&2
+    exit 0
+fi
+
+ensure_psmouse_bound() {
+    if [[ ! -L /sys/bus/serio/devices/serio1/driver ]]; then
+        printf 'psmouse' > /sys/bus/serio/devices/serio1/drvctl 2>/dev/null || true
+    fi
+}
+trap ensure_psmouse_bound EXIT
+
+printf 'none' > /sys/bus/serio/devices/serio1/drvctl
+sleep 0.2
+modprobe -r rmi_smbus 2>/dev/null || true
+modprobe rmi_smbus
+if ! printf 'psmouse' > /sys/bus/serio/devices/serio1/drvctl; then
+    sleep 1
+    printf 'psmouse' > /sys/bus/serio/devices/serio1/drvctl
+fi
+
+for _ in {1..40}; do
+    if [[ -L /sys/bus/serio/devices/serio1/driver ]] &&
+        grep -q 'Synaptics TM3625-010' /proc/bus/input/devices &&
+        grep -q 'TPPS/2 Elan TrackPoint' /proc/bus/input/devices; then
+        printf 'Hot-swapped rmi_smbus: %s\n' "$(modinfo -n rmi_smbus)"
+        exit 0
+    fi
+    sleep 0.1
+done
+
+printf 'touchpad or trackpoint input device did not reappear\n' >&2
+exit 1

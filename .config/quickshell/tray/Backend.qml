@@ -53,6 +53,17 @@ Scope {
         tooltip: ["System telemetry  loading…"]
     })
 
+    property var phoneMedia: ({
+        connected: false, status: "disconnected", serial: "", error_text: "",
+        call_state: "idle", playback: "idle", playing: false,
+        title: "", artist: "", app: "", package: "",
+        display_text: "未连接", level: "normal",
+        tooltip: ["USB 手机未连接", "插入数据线后自动显示播放控制与来电状态"]
+    })
+
+    signal phoneMediaPulse(string button)
+    signal phoneMediaAlert(string reason, string detail)
+
     property var dock: ({
         screens: []
     })
@@ -103,6 +114,15 @@ Scope {
                     else if (msg.type === "gpu") root.gpu = msg.data
                     else if (msg.type === "battery") root.battery = msg.data
                     else if (msg.type === "sysmon") root.sysmon = msg.data
+                    else if (msg.type === "phone_media") root.phoneMedia = msg.data
+                    else if (msg.type === "phone_media_pulse") {
+                        if (msg.data && msg.data.button)
+                            root.phoneMediaPulse(msg.data.button)
+                    }
+                    else if (msg.type === "phone_media_alert") {
+                        if (msg.data)
+                            root.phoneMediaAlert(msg.data.reason || "error", msg.data.detail || "")
+                    }
                     else if (msg.type === "dock") root.dock = msg.data
                 } catch (e) {
                     console.warn("tray-backend parse error:", e)

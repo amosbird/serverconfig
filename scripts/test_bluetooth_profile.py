@@ -45,6 +45,7 @@ class AudioControlTest(unittest.TestCase):
             "rfkill",
             "systemctl",
             "parecord",
+            "dunstify",
         ):
             self.assertNotIn(command, script)
 
@@ -82,10 +83,19 @@ class AudioControlTest(unittest.TestCase):
         self.assertIn("Core.timeout_add", script)
         self.assertIn('find_node ("freeclip_stable_output"), 0.5', script)
         self.assertIn('set_node_volume (output, 1.0)', script)
+        self.assertIn('if output then ensure_unmuted (output) end', script)
         self.assertIn('local function is_local_speaker (node, route)', script)
+        self.assertIn('local function is_freeclip_output (node)', script)
+        self.assertIn('local function route_matches_node (node, route)', script)
+        self.assertIn('local function should_normalize_route_volume (node, route)', script)
         self.assertIn('props ["device.api"] == "bluez5"', script)
-        self.assertIn('if is_local_speaker (node, route)', script)
+        self.assertIn('if should_normalize_route_volume (node, route)', script)
         self.assertIn('pod_props.channelVolumes = Pod.Array (unity_volumes)', script)
+        self.assertIn('set_backend_muted = function (muted)', script)
+        self.assertIn('local function cancel_settle_timer ()', script)
+        self.assertIn('local function wait_for_profile (mode, remaining, tx_gen)', script)
+        self.assertIn('publish ("transport-dead", "")', script)
+        self.assertIn('if state:find ("_RECONNECTING$") then', script)
         self.assertNotIn("set-sink-input-volume", script)
         for command in ("bluetoothctl", "rfkill", "systemctl", "parecord"):
             self.assertNotIn(command, script)

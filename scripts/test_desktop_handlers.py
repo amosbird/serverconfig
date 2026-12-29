@@ -16,6 +16,7 @@ APPS_DIR = ROOT / ".local" / "share" / "applications"
 MIMEAPPS = ROOT / ".config" / "mimeapps.list"
 WIN_HANDLER = ROOT / "scripts" / "win-handler.sh"
 UNIWECOM_OPEN = ROOT / "scripts" / "uniwecom-open"
+FEISHU_OPEN = ROOT / "scripts" / "feishu-open"
 MYFEH = ROOT / "scripts" / "myfeh"
 ZATHURA = ROOT / "scripts" / "zathura"
 
@@ -134,6 +135,42 @@ class DesktopRegistrationTest(unittest.TestCase):
             self.assertEqual(qtile_log.read_text(encoding="utf-8").strip(),
                              "cmd-obj -o group 2 -f toscreen")
             self.assertEqual(wecom_log.read_text(encoding="utf-8").strip(), uri)
+
+    def test_feishu_schemes_route_to_native_feishu_handler(self):
+        mimeapps = parse_desktop(MIMEAPPS)
+        for section in ("Added Associations", "Default Applications"):
+            for scheme in ("feishu", "feishu-open", "lark", "x-feishu"):
+                self.assertEqual(
+                    mimeapps[section][f"x-scheme-handler/{scheme}"],
+                    "feishu.desktop;",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = pathlib.Path(tmp)
+            bin_dir = tmpdir / "bin"
+            bin_dir.mkdir()
+            qtile_log = tmpdir / "qtile.log"
+            feishu_log = tmpdir / "feishu.log"
+            make_stub(bin_dir, "qtile", f'printf "%s\\n" "$*" > "{qtile_log}"\n')
+            feishu_stub = make_stub(
+                bin_dir, "feishu", f'printf "%s\\n" "$@" > "{feishu_log}"\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FEISHU_BIN": str(feishu_stub),
+            }
+            uri = "feishu://client/chat/open?openChatId=oc_12345"
+            proc = subprocess.run(
+                [str(FEISHU_OPEN), uri],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(qtile_log.read_text(encoding="utf-8").strip(),
+                             "cmd-obj -o group 4 -f toscreen")
+            self.assertEqual(feishu_log.read_text(encoding="utf-8").strip(), uri)
 
     def test_zathura_resolves_helper_relative_to_script_dir(self):
         text = ZATHURA.read_text(encoding="utf-8")

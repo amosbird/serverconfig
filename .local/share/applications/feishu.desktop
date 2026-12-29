@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=Feishu
+Name[zh_CN]=飞书
+Comment=Feishu
+Comment[zh_CN]=飞书
+Icon=/usr/share/icons/hicolor/256x256/apps/feishu.png
+TryExec=/usr/bin/feishu
+Exec=/home/amos/scripts/feishu-open %U
+StartupWMClass=feishu
+Categories=Office;Network;InstantMessaging;
+MimeType=x-scheme-handler/feishu;x-scheme-handler/feishu-open;x-scheme-handler/lark;x-scheme-handler/x-feishu;

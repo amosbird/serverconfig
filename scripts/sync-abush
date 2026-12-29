@@ -1,0 +1,1564 @@
+#!/usr/bin/env python3
+"""Smart, zero-argument, observable Abush sync / build / deploy orchestrator.
+
+Run `sync-abush` with no arguments to automatically:
+  1. Inspect & safely fast-forward sync `master` between local and remote (alerts on dirty/conflict/divergence).
+  2. Build `release-dist` on the remote 90-core host only when Rust sources changed since the built binary.
+  3. Atomically pull & verify the `release-dist/abush` binary back to local.
+  4. Probe both local and remote running `abush-daemon` processes (read-only) to report whether restart is needed.
+  5. Build the signed Android release APK on remote only when `mobile/android` changed.
+  6. Update the connected USB Android phone only when the phone's APK differs (alerts if an update is pending but cannot install).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HOST = os.environ.get("ABUSH_BUILD_HOST", "9.134.215.72")
+DEFAULT_REMOTE_REPO = os.environ.get("ABUSH_REMOTE_REPO", "/data/home/amos/git/abush")
+DEFAULT_LOCAL_REPO = os.environ.get("ABUSH_LOCAL_REPO", str(Path.home() / "git" / "abush"))
+REMOTE_PATH_PREFIX = "$HOME/.local/bin:$HOME/.mambatools/bin"
+
+STATE_DIR = Path.home() / ".local" / "state" / "abush"
+CACHE_DIR = Path.home() / ".cache" / "abush"
+LOG_FILE = STATE_DIR / "sync-abush.log"
+STATE_FILE = STATE_DIR / "sync-abush-state.json"
+LOCK_FILE = STATE_DIR / "sync-abush.lock"
+
+RUST_INPUT_PATHS = [
+    "crates",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "sdk",
+    "support",
+]
+MOBILE_INPUT_PATHS = ["mobile/android"]
+PACKAGE_NAME = "com.abush.mobile"
+REMOTE_APK_REL = "mobile/android/app/build/outputs/apk/release/app-release.apk"
+REMOTE_APK_STAMP_REL = "mobile/android/app/build/outputs/apk/release/.built-mobile-commit"
+REMOTE_BIN_REL = "target/release-dist/abush"
+
+VERSION_SHA_RE = re.compile(r"\(([0-9a-f]{7,40})\b")
+
+
+@dataclass
+class StageResult:
+    name: str
+    status: str  # OK | UPDATED | SKIP | WARN | FAIL
+    summary: str
+    detail: str = ""
+    short: str = ""  # concise <=28-char summary for 400px dunst popup
+
+
+class Logger:
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.use_color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+        self._fp = log_path.open("a", encoding="utf-8")
+        self._fp.write(f"\n===== sync-abush run {dt.datetime.now().isoformat(timespec='seconds')} =====\n")
+        self._fp.flush()
+
+    def close(self) -> None:
+        self._fp.close()
+
+    def _color(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.use_color else text
+
+    def badge(self, status: str) -> str:
+        palette = {
+            "OK": "32",       # green
+            "UPDATED": "36",  # cyan
+            "SKIP": "90",     # dim gray
+            "WARN": "33",     # yellow
+            "FAIL": "31;1",   # bold red
+        }
+        return self._color(palette.get(status, "0"), f"[{status:7}]")
+
+    def step(self, title: str) -> None:
+        ts = dt.datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] ==> {title}"
+        print(self._color("1;34", line), flush=True)
+        self._fp.write(line + "\n")
+        self._fp.flush()
+
+    def info(self, msg: str) -> None:
+        print(f"    {msg}", flush=True)
+        self._fp.write(f"    {msg}\n")
+        self._fp.flush()
+
+    def raw_line(self, line: str) -> None:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        self._fp.write(line)
+        self._fp.flush()
+
+    def record(self, res: StageResult) -> None:
+        line = f"{self.badge(res.status)} {res.name:<14} {res.summary}"
+        print(line, flush=True)
+        self._fp.write(f"[{res.status:7}] {res.name:<14} {res.summary}\n")
+        if res.detail:
+            for dline in res.detail.splitlines():
+                print(f"            {dline}", flush=True)
+                self._fp.write(f"            {dline}\n")
+        self._fp.flush()
+
+
+NOTIFY_REPLACE_ID = "71842"
+
+
+def send_notification(
+    title: str,
+    body: str,
+    *,
+    urgency: str = "normal",
+    timeout_ms: int | None = None,
+    enabled: bool = True,
+) -> None:
+    if not enabled:
+        return
+    dunstify = shutil.which("dunstify")
+    notify = shutil.which("notify-send")
+    if dunstify:
+        cmd = [dunstify, "-a", "sync-abush", "-u", urgency, "-r", NOTIFY_REPLACE_ID]
+        if timeout_ms is not None:
+            cmd.extend(["-t", str(timeout_ms)])
+        elif urgency == "normal":
+            cmd.extend(["-t", "10000"])
+        cmd.extend([title, body])
+    elif notify:
+        cmd = [notify, "-a", "sync-abush", "-u", urgency, "-r", NOTIFY_REPLACE_ID]
+        if timeout_ms is not None:
+            cmd.extend(["-t", str(timeout_ms)])
+        elif urgency == "normal":
+            cmd.extend(["-t", "10000"])
+        cmd.extend([title, body])
+    else:
+        return
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except Exception:
+        pass
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_cmd_streaming(
+    cmd: list[str],
+    log: Logger,
+    *,
+    cwd: Path | None = None,
+    timeout: int = 1800,
+) -> tuple[int, list[str]]:
+    tail: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    deadline = time.monotonic() + timeout
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            log.raw_line(line)
+            stripped = line.rstrip("\n")
+            if stripped:
+                tail.append(stripped)
+                if len(tail) > 25:
+                    tail.pop(0)
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                tail.append(f"command timed out after {timeout}s")
+                return 124, tail
+        rc = proc.wait(timeout=max(1, int(deadline - time.monotonic())))
+        return rc, tail
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        tail.append(f"command timed out after {timeout}s")
+        return 124, tail
+
+
+def ssh_base(host: str, connect_timeout: int = 8) -> list[str]:
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        host,
+    ]
+
+
+def ssh_run(host: str, script: str, *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    wrapped = f'export PATH="{REMOTE_PATH_PREFIX}:$PATH"\n{script}'
+    return run_cmd(ssh_base(host) + [wrapped], timeout=timeout)
+
+
+def ssh_run_streaming(
+    host: str,
+    script: str,
+    log: Logger,
+    *,
+    timeout: int = 1800,
+) -> tuple[int, list[str]]:
+    wrapped = f'export PATH="{REMOTE_PATH_PREFIX}:$PATH"\n{script}'
+    return run_cmd_streaming(ssh_base(host) + [wrapped], log, timeout=timeout)
+
+
+def extract_version_sha(version_line: str) -> str | None:
+    m = VERSION_SHA_RE.search(version_line)
+    return m.group(1) if m else None
+
+
+def probe_local_daemon(sock_path: Path) -> dict[str, Any] | None:
+    if not sock_path.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(str(sock_path))
+        raw = json.dumps("SyncRequest").encode("utf-8")
+        s.sendall(struct.pack(">I", len(raw)) + raw)
+        hdr = b""
+        while len(hdr) < 4:
+            chunk = s.recv(4 - len(hdr))
+            if not chunk:
+                return None
+            hdr += chunk
+        length = struct.unpack(">I", hdr)[0]
+        if length > 64 * 1024 * 1024:
+            return None
+        buf = b""
+        while len(buf) < length:
+            chunk = s.recv(min(65536, length - len(buf)))
+            if not chunk:
+                return None
+            buf += chunk
+        msg = json.loads(buf)
+        hello = msg.get("Snapshot", {}).get("hello")
+        if isinstance(hello, dict):
+            return {
+                "build_id": hello.get("build_id"),
+                "protocol_version": hello.get("protocol_version"),
+                "executable_id": hello.get("executable_id"),
+            }
+        return None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def probe_remote_daemon(host: str) -> dict[str, Any] | None:
+    py_probe = r'''
+import json, os, socket, struct
+sock = os.path.expanduser("~/.local/share/abush/daemon.sock")
+if not os.path.exists(sock):
+    print("null")
+    raise SystemExit(0)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sock)
+    raw = json.dumps("SyncRequest").encode()
+    s.sendall(struct.pack(">I", len(raw)) + raw)
+    hdr = b""
+    while len(hdr) < 4:
+        c = s.recv(4 - len(hdr))
+        if not c:
+            print("null"); raise SystemExit(0)
+        hdr += c
+    n = struct.unpack(">I", hdr)[0]
+    buf = b""
+    while len(buf) < n:
+        c = s.recv(min(65536, n - len(buf)))
+        if not c:
+            print("null"); raise SystemExit(0)
+        buf += c
+    h = json.loads(buf).get("Snapshot", {}).get("hello")
+    if isinstance(h, dict):
+        print(json.dumps({
+            "build_id": h.get("build_id"),
+            "protocol_version": h.get("protocol_version"),
+            "executable_id": h.get("executable_id"),
+        }))
+    else:
+        print("null")
+except Exception:
+    print("null")
+finally:
+    s.close()
+'''
+    res = ssh_run(host, f"python3 -c {shlex.quote(py_probe)}", timeout=15)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def find_local_adb() -> str | None:
+    sdk_adb = Path.home() / "Android" / "Sdk" / "platform-tools" / "adb"
+    if sdk_adb.is_file() and os.access(sdk_adb, os.X_OK):
+        return str(sdk_adb)
+    return shutil.which("adb")
+
+
+def list_adb_devices(adb_bin: str) -> tuple[list[dict[str, str]], str | None]:
+    res = run_cmd([adb_bin, "devices", "-l"], timeout=15)
+    if res.returncode != 0:
+        return [], (res.stderr.strip() or res.stdout.strip() or "adb devices failed")
+    devices: list[dict[str, str]] = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            model = ""
+            for p in parts[2:]:
+                if p.startswith("model:"):
+                    model = p.split(":", 1)[1]
+            devices.append({"serial": parts[0], "state": parts[1], "model": model})
+    return devices, None
+
+
+def get_phone_apk_sha256(adb_bin: str, serial: str) -> tuple[str | None, str | None]:
+    pm = run_cmd([adb_bin, "-s", serial, "shell", "pm", "path", PACKAGE_NAME], timeout=15)
+    if pm.returncode != 0:
+        return None, (pm.stderr.strip() or pm.stdout.strip() or "pm path failed")
+    paths = [
+        line.split(":", 1)[1].strip()
+        for line in pm.stdout.splitlines()
+        if line.startswith("package:")
+    ]
+    if not paths:
+        return None, None  # not installed yet
+    base_apk = next((p for p in paths if p.endswith("base.apk")), paths[0])
+    sh = run_cmd([adb_bin, "-s", serial, "shell", "sha256sum", base_apk], timeout=20)
+    if sh.returncode != 0:
+        return None, (sh.stderr.strip() or sh.stdout.strip() or "sha256sum on phone failed")
+    tokens = sh.stdout.strip().split()
+    if tokens and re.fullmatch(r"[0-9a-f]{64}", tokens[0]):
+        return tokens[0], None
+    return None, f"unexpected sha256sum output: {sh.stdout.strip()}"
+
+
+def stage_git_sync(
+    host: str,
+    remote_repo: str,
+    local_repo: Path,
+    check_only: bool,
+    log: Logger,
+) -> tuple[StageResult, dict[str, Any]]:
+    log.step("1/6 Checking & syncing git state (local <-> remote)")
+
+    # Inspect local state.
+    local_branch = run_cmd(["git", "branch", "--show-current"], cwd=local_repo).stdout.strip()
+    local_dirty = run_cmd(["git", "status", "--porcelain"], cwd=local_repo).stdout.strip()
+    local_master = run_cmd(["git", "rev-parse", "refs/heads/master"], cwd=local_repo).stdout.strip()
+
+    # Inspect remote state.
+    remote_inspect = ssh_run(
+        host,
+        f"""
+set -euo pipefail
+cd {shlex.quote(remote_repo)}
+printf 'BRANCH=%s\n' "$(git branch --show-current)"
+printf 'MASTER=%s\n' "$(git rev-parse refs/heads/master)"
+printf 'HEAD=%s\n' "$(git rev-parse HEAD)"
+printf 'DIRTY=%s\n' "$(git status --porcelain | wc -l | tr -d ' ')"
+""",
+        timeout=30,
+    )
+    if remote_inspect.returncode != 0:
+        return (
+            StageResult(
+                "git-sync",
+                "FAIL",
+                "failed to inspect remote git state",
+                remote_inspect.stderr.strip() or remote_inspect.stdout.strip(),
+            ),
+            {},
+        )
+    rinfo: dict[str, str] = {}
+    for line in remote_inspect.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            rinfo[k] = v.strip()
+
+    remote_branch = rinfo.get("BRANCH", "")
+    remote_master = rinfo.get("MASTER", "")
+    remote_dirty_count = int(rinfo.get("DIRTY", "0") or "0")
+
+    # Fetch remote master into refs/remotes/r72/master.
+    fetch = run_cmd(
+        ["git", "fetch", f"ssh://{host}{remote_repo}", "refs/heads/master:refs/remotes/r72/master"],
+        cwd=local_repo,
+        timeout=60,
+    )
+    if fetch.returncode != 0:
+        return (
+            StageResult(
+                "git-sync",
+                "FAIL",
+                "git fetch from remote failed",
+                fetch.stderr.strip() or fetch.stdout.strip(),
+            ),
+            {},
+        )
+
+    counts = run_cmd(
+        ["git", "rev-list", "--left-right", "--count", "refs/heads/master...refs/remotes/r72/master"],
+        cwd=local_repo,
+    ).stdout.strip().split()
+    local_ahead = int(counts[0]) if len(counts) == 2 else 0
+    remote_ahead = int(counts[1]) if len(counts) == 2 else 0
+
+    meta: dict[str, Any] = {
+        "local_branch": local_branch,
+        "local_dirty": bool(local_dirty),
+        "remote_branch": remote_branch,
+        "remote_dirty_count": remote_dirty_count,
+        "local_master": local_master,
+        "remote_master": remote_master,
+    }
+
+    if local_ahead == 0 and remote_ahead == 0:
+        extra = []
+        if local_dirty:
+            extra.append("local working tree dirty")
+        if remote_dirty_count > 0:
+            extra.append(f"remote has {remote_dirty_count} uncommitted change(s)")
+        if remote_branch != "master":
+            extra.append(f"remote on branch '{remote_branch}'")
+        if extra:
+            return (
+                StageResult(
+                    "git-sync",
+                    "WARN",
+                    f"master synced @ {remote_master[:8]}, but {', '.join(extra)}",
+                ),
+                meta,
+            )
+        return (
+            StageResult(
+                "git-sync",
+                "OK",
+                f"local & remote master synced @ {remote_master[:8]}",
+                short=f"synced {remote_master[:8]}",
+            ),
+            meta,
+        )
+
+    # Case 1: Remote ahead -> fast-forward local.
+    if local_ahead == 0 and remote_ahead > 0:
+        if check_only:
+            return (
+                StageResult(
+                    "git-sync",
+                    "WARN",
+                    f"remote ahead by {remote_ahead} commit(s) ({local_master[:8]} -> {remote_master[:8]}) [check-only]",
+                ),
+                meta,
+            )
+        if local_branch != "master" or local_dirty:
+            reason = (
+                f"local on branch '{local_branch}'"
+                if local_branch != "master"
+                else "local working tree is dirty"
+            )
+            return (
+                StageResult(
+                    "git-sync",
+                    "WARN",
+                    f"remote ahead by {remote_ahead} commit(s) ({remote_master[:8]}), skipped local ff ({reason})",
+                ),
+                meta,
+            )
+        ff = run_cmd(["git", "merge", "--ff-only", "refs/remotes/r72/master"], cwd=local_repo)
+        if ff.returncode != 0:
+            return (
+                StageResult(
+                    "git-sync",
+                    "FAIL",
+                    "local fast-forward failed",
+                    ff.stderr.strip() or ff.stdout.strip(),
+                ),
+                meta,
+            )
+        meta["local_master"] = remote_master
+        return (
+            StageResult(
+                "git-sync",
+                "UPDATED",
+                f"local master ff +{remote_ahead} ({local_master[:8]} -> {remote_master[:8]})",
+                short=f"local +{remote_ahead} ({remote_master[:8]})",
+            ),
+            meta,
+        )
+
+    # Case 2: Local ahead -> fast-forward remote.
+    if local_ahead > 0 and remote_ahead == 0:
+        if check_only:
+            return (
+                StageResult(
+                    "git-sync",
+                    "WARN",
+                    f"local ahead by {local_ahead} commit(s) ({remote_master[:8]} -> {local_master[:8]}) [check-only]",
+                ),
+                meta,
+            )
+        if remote_branch != "master" or remote_dirty_count > 0:
+            reason = (
+                f"remote on branch '{remote_branch}'"
+                if remote_branch != "master"
+                else f"remote has {remote_dirty_count} uncommitted change(s)"
+            )
+            return (
+                StageResult(
+                    "git-sync",
+                    "FAIL",
+                    f"local ahead by {local_ahead} commit(s), cannot ff remote ({reason})",
+                ),
+                meta,
+            )
+        push = run_cmd(
+            [
+                "git",
+                "push",
+                f"ssh://{host}{remote_repo}",
+                "refs/heads/master:refs/heads/_sync-abush-tmp",
+            ],
+            cwd=local_repo,
+            timeout=60,
+        )
+        if push.returncode != 0:
+            return (
+                StageResult(
+                    "git-sync",
+                    "FAIL",
+                    "failed to push local commits to remote",
+                    push.stderr.strip() or push.stdout.strip(),
+                ),
+                meta,
+            )
+        rff = ssh_run(
+            host,
+            f"""
+set -euo pipefail
+cd {shlex.quote(remote_repo)}
+trap 'git branch -D _sync-abush-tmp >/dev/null 2>&1 || true' EXIT
+test "$(git branch --show-current)" = "master"
+test -z "$(git status --porcelain)"
+git merge --ff-only _sync-abush-tmp
+""",
+            timeout=60,
+        )
+        if rff.returncode != 0:
+            return (
+                StageResult(
+                    "git-sync",
+                    "FAIL",
+                    "remote fast-forward failed",
+                    rff.stderr.strip() or rff.stdout.strip(),
+                ),
+                meta,
+            )
+        run_cmd(
+            ["git", "fetch", f"ssh://{host}{remote_repo}", "refs/heads/master:refs/remotes/r72/master"],
+            cwd=local_repo,
+            timeout=30,
+        )
+        meta["remote_master"] = local_master
+        return (
+            StageResult(
+                "git-sync",
+                "UPDATED",
+                f"remote master ff +{local_ahead} ({remote_master[:8]} -> {local_master[:8]})",
+                short=f"remote +{local_ahead} ({local_master[:8]})",
+            ),
+            meta,
+        )
+
+    # Case 3: Diverged (both sides have unique commits). Dry-run merge-tree to detect exact conflicts.
+    mt = run_cmd(
+        ["git", "merge-tree", "--write-tree", "--name-only", "refs/heads/master", "refs/remotes/r72/master"],
+        cwd=local_repo,
+    )
+    local_log = run_cmd(
+        ["git", "--no-pager", "log", "--oneline", "refs/remotes/r72/master..refs/heads/master"],
+        cwd=local_repo,
+    ).stdout.strip()
+    remote_log = run_cmd(
+        ["git", "--no-pager", "log", "--oneline", "refs/heads/master..refs/remotes/r72/master"],
+        cwd=local_repo,
+    ).stdout.strip()
+
+    detail_lines = [
+        f"local only (+{local_ahead}):",
+        *(f"  {l}" for l in local_log.splitlines()[:5]),
+        f"remote only (+{remote_ahead}):",
+        *(f"  {l}" for l in remote_log.splitlines()[:5]),
+    ]
+    if mt.returncode != 0:
+        conflict_files = [
+            l.strip()
+            for l in mt.stdout.splitlines()[1:]
+            if l.strip() and not l.startswith("Auto-merging") and not l.startswith("CONFLICT")
+        ]
+        summary = (
+            f"CONFLICT: master diverged (local +{local_ahead}, remote +{remote_ahead}; "
+            f"{len(conflict_files)} conflicting file(s))"
+        )
+        short = f"CONFLICT (+{local_ahead}/-{remote_ahead}, {len(conflict_files)}f)"
+        if conflict_files:
+            detail_lines.append("conflicts: " + ", ".join(conflict_files[:8]))
+    else:
+        summary = (
+            f"DIVERGED: master has commits on both sides (local +{local_ahead}, remote +{remote_ahead}; "
+            "no textual conflict — merge manually before building)"
+        )
+        short = f"DIVERGED (+{local_ahead}/-{remote_ahead})"
+    return StageResult("git-sync", "FAIL", summary, "\n".join(detail_lines), short=short), meta
+
+
+def query_remote_artifacts(host: str, remote_repo: str) -> tuple[dict[str, str], str | None]:
+    rust_paths = " ".join(shlex.quote(p) for p in RUST_INPUT_PATHS)
+    mobile_paths = " ".join(shlex.quote(p) for p in MOBILE_INPUT_PATHS)
+    script = f"""
+set -euo pipefail
+cd {shlex.quote(remote_repo)}
+head_sha="$(git rev-parse HEAD)"
+rust_sha="$(git rev-list -1 HEAD -- {rust_paths})"
+mobile_sha="$(git rev-list -1 HEAD -- {mobile_paths})"
+dirty_cnt="$(git status --porcelain | wc -l | tr -d ' ')"
+printf 'HEAD=%s\n' "$head_sha"
+printf 'RUST_COMMIT=%s\n' "$rust_sha"
+printf 'MOBILE_COMMIT=%s\n' "$mobile_sha"
+printf 'DIRTY=%s\n' "$dirty_cnt"
+
+if [ -x {shlex.quote(REMOTE_BIN_REL)} ]; then
+    bin_ver="$({shlex.quote(REMOTE_BIN_REL)} --version 2>/dev/null || true)"
+    bin_sha="$(sha256sum {shlex.quote(REMOTE_BIN_REL)} | awk '{{print $1}}')"
+    printf 'BIN_EXISTS=1\n'
+    printf 'BIN_VER=%s\n' "$bin_ver"
+    printf 'BIN_SHA=%s\n' "$bin_sha"
+    bin_commit="$(printf '%s' "$bin_ver" | sed -n 's/.*(\\([0-9a-f]\\{{7,40\\}}\\).*/\\1/p')"
+    if [ -n "$bin_commit" ] \
+       && git merge-base --is-ancestor "$rust_sha" "$bin_commit" 2>/dev/null \
+       && git merge-base --is-ancestor "$bin_commit" "$head_sha" 2>/dev/null; then
+        printf 'BIN_UP_TO_DATE=1\n'
+    else
+        printf 'BIN_UP_TO_DATE=0\n'
+    fi
+else
+    printf 'BIN_EXISTS=0\n'
+    printf 'BIN_UP_TO_DATE=0\n'
+fi
+
+if [ -f {shlex.quote(REMOTE_APK_REL)} ]; then
+    apk_sha="$(sha256sum {shlex.quote(REMOTE_APK_REL)} | awk '{{print $1}}')"
+    printf 'APK_EXISTS=1\n'
+    printf 'APK_SHA=%s\n' "$apk_sha"
+    if [ -f {shlex.quote(REMOTE_APK_STAMP_REL)} ]; then
+        stamp_commit="$(awk '{{print $1}}' {shlex.quote(REMOTE_APK_STAMP_REL)})"
+        stamp_sha="$(awk '{{print $2}}' {shlex.quote(REMOTE_APK_STAMP_REL)})"
+        if [ "$stamp_commit" = "$mobile_sha" ] && [ "$stamp_sha" = "$apk_sha" ]; then
+            printf 'APK_UP_TO_DATE=1\n'
+        else
+            printf 'APK_UP_TO_DATE=0\n'
+        fi
+    else
+        printf 'APK_UP_TO_DATE=0\n'
+    fi
+else
+    printf 'APK_EXISTS=0\n'
+    printf 'APK_UP_TO_DATE=0\n'
+fi
+"""
+    res = ssh_run(host, script, timeout=45)
+    if res.returncode != 0:
+        return {}, (res.stderr.strip() or res.stdout.strip() or "remote artifact probe failed")
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v.strip()
+    return out, None
+
+
+def stage_rust_build(
+    host: str,
+    remote_repo: str,
+    info: dict[str, str],
+    *,
+    check_only: bool,
+    force_build: bool,
+    notify_enabled: bool,
+    log: Logger,
+) -> tuple[StageResult, dict[str, str]]:
+    log.step("2/6 Checking & building remote release-dist binary")
+    rust_commit = info.get("RUST_COMMIT", "")[:8]
+    head_short = info.get("HEAD", "")[:8]
+    bin_ver = info.get("BIN_VER", "(missing)")
+    up_to_date = info.get("BIN_UP_TO_DATE") == "1" and not force_build
+
+    if up_to_date:
+        return (
+            StageResult(
+                "rust-build",
+                "SKIP",
+                f"remote binary up-to-date ({bin_ver}; covers rust {rust_commit})",
+                short=f"skip (covers {rust_commit})",
+            ),
+            info,
+        )
+
+    if check_only:
+        return (
+            StageResult(
+                "rust-build",
+                "WARN",
+                f"rebuild needed (current: {bin_ver}, rust HEAD: {rust_commit}) [check-only]",
+            ),
+            info,
+        )
+
+    if info.get("REMOTE_BRANCH") and info.get("REMOTE_BRANCH") != "master":
+        return (
+            StageResult(
+                "rust-build",
+                "WARN",
+                f"remote checkout is on '{info.get('REMOTE_BRANCH')}' (not master); skipped unattended build",
+            ),
+            info,
+        )
+
+    if int(info.get("DIRTY", "0") or "0") > 0:
+        return (
+            StageResult(
+                "rust-build",
+                "WARN",
+                f"remote working tree is dirty; refusing unattended release-dist build (current: {bin_ver})",
+            ),
+            info,
+        )
+
+    log.info(f"Building release-dist on {host} for {head_short} (rust {rust_commit})...")
+    send_notification(
+        "Abush Syncing…",
+        f"2/6 Building release-dist ({head_short}) on {host}",
+        urgency="low",
+        timeout_ms=15000,
+        enabled=notify_enabled,
+    )
+    started = time.monotonic()
+    rc, tail = ssh_run_streaming(
+        host,
+        f"set -euo pipefail; cd {shlex.quote(remote_repo)}; CARGO_INCREMENTAL=0 cargo build --profile release-dist -p abush",
+        log,
+        timeout=2400,
+    )
+    elapsed = int(time.monotonic() - started)
+    if rc != 0:
+        return (
+            StageResult(
+                "rust-build",
+                "FAIL",
+                f"remote release-dist build failed (exit {rc}, {elapsed}s)",
+                "\n".join(tail[-8:]),
+                short=f"FAIL exit {rc} ({elapsed}s)",
+            ),
+            info,
+        )
+
+    refreshed, err = query_remote_artifacts(host, remote_repo)
+    if err or refreshed.get("BIN_EXISTS") != "1":
+        return (
+            StageResult(
+                "rust-build",
+                "FAIL",
+                "build succeeded but failed to verify remote binary",
+                err or "missing binary",
+                short="FAIL verify binary",
+            ),
+            info,
+        )
+    built_sha = extract_version_sha(refreshed.get("BIN_VER", "")) or head_short
+    return (
+        StageResult(
+            "rust-build",
+            "UPDATED",
+            f"built {refreshed.get('BIN_VER', '?')} in {elapsed}s",
+            short=f"built {built_sha} ({elapsed}s)",
+        ),
+        refreshed,
+    )
+
+
+def stage_bin_sync(
+    host: str,
+    remote_repo: str,
+    local_repo: Path,
+    info: dict[str, str],
+    *,
+    check_only: bool,
+    log: Logger,
+) -> StageResult:
+    log.step("3/6 Syncing release-dist binary to local")
+    remote_sha = info.get("BIN_SHA", "")
+    remote_ver = info.get("BIN_VER", "")
+    if not remote_sha:
+        return StageResult("bin-sync", "FAIL", "remote release-dist binary missing")
+
+    local_dir = local_repo / "target" / "release-dist"
+    local_bin = local_dir / "abush"
+    local_rel = local_repo / "target" / "release" / "abush"
+
+    local_sha = sha256_file(local_bin) if local_bin.is_file() else ""
+    local_ver = ""
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        local_ver = run_cmd([str(local_bin), "--version"], timeout=10).stdout.strip()
+
+    if local_sha == remote_sha:
+        short_sha = extract_version_sha(local_ver or remote_ver) or remote_sha[:8]
+        return StageResult(
+            "bin-sync",
+            "OK",
+            f"local binary already matches remote ({local_ver or remote_ver})",
+            short=f"synced {short_sha}",
+        )
+
+    if check_only:
+        return StageResult(
+            "bin-sync",
+            "WARN",
+            f"local binary behind (local: {local_ver or 'missing'}, remote: {remote_ver}) [check-only]",
+        )
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".abush.sync.", dir=str(local_dir))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        rc, tail = run_cmd_streaming(
+            ["rsync", "-az", "--info=progress2", f"{host}:{remote_repo}/{REMOTE_BIN_REL}", str(tmp_path)],
+            log,
+            timeout=300,
+        )
+        if rc != 0:
+            return StageResult("bin-sync", "FAIL", f"rsync failed (exit {rc})", "\n".join(tail[-5:]))
+        os.chmod(tmp_path, 0o755)
+        got_sha = sha256_file(tmp_path)
+        if got_sha != remote_sha:
+            return StageResult(
+                "bin-sync",
+                "FAIL",
+                f"SHA-256 mismatch after rsync (got {got_sha[:12]}, expected {remote_sha[:12]})",
+            )
+        ver_check = run_cmd([str(tmp_path), "--version"], timeout=10)
+        if ver_check.returncode != 0:
+            return StageResult(
+                "bin-sync",
+                "FAIL",
+                "synced binary failed --version self-check",
+                ver_check.stderr.strip() or ver_check.stdout.strip(),
+            )
+        os.replace(tmp_path, local_bin)
+        if local_rel.is_file() and local_rel.stat().st_mtime > local_bin.stat().st_mtime:
+            os.utime(local_bin, None)
+        short_sha = extract_version_sha(ver_check.stdout.strip()) or remote_sha[:8]
+        return StageResult(
+            "bin-sync",
+            "UPDATED",
+            f"synced {ver_check.stdout.strip()} [{remote_sha[:12]}]",
+            short=f"pulled {short_sha}",
+        )
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def stage_daemon_status(
+    host: str,
+    local_repo: Path,
+    info: dict[str, str],
+    log: Logger,
+) -> tuple[StageResult, StageResult]:
+    log.step("4/6 Probing running abush-daemon versions (read-only)")
+    local_bin = local_repo / "target" / "release-dist" / "abush"
+    local_disk_sha = sha256_file(local_bin) if local_bin.is_file() else ""
+    remote_disk_sha = info.get("BIN_SHA", "")
+
+    disk_sha_short = extract_version_sha(info.get("BIN_VER", "")) or "?"
+    local_hello = probe_local_daemon(Path.home() / ".local" / "share" / "abush" / "daemon.sock")
+    if local_hello is None:
+        local_res = StageResult("local-daemon", "SKIP", "not running", short="not running")
+    elif local_disk_sha and local_hello.get("executable_id") == local_disk_sha:
+        run_sha = extract_version_sha(str(local_hello.get("build_id", ""))) or disk_sha_short
+        local_res = StageResult(
+            "local-daemon",
+            "OK",
+            f"running latest ({local_hello.get('build_id')}, proto {local_hello.get('protocol_version')})",
+            short=f"running {run_sha}",
+        )
+    else:
+        run_sha = extract_version_sha(str(local_hello.get("build_id", ""))) or "?"
+        local_res = StageResult(
+            "local-daemon",
+            "WARN",
+            f"restart needed: running {local_hello.get('build_id')} (proto {local_hello.get('protocol_version')}) vs disk {info.get('BIN_VER', '?')}",
+            short=f"old {run_sha} → {disk_sha_short}",
+        )
+
+    remote_hello = probe_remote_daemon(host)
+    if remote_hello is None:
+        remote_res = StageResult("remote-daemon", "SKIP", "not running", short="not running")
+    elif remote_disk_sha and remote_hello.get("executable_id") == remote_disk_sha:
+        run_sha = extract_version_sha(str(remote_hello.get("build_id", ""))) or disk_sha_short
+        remote_res = StageResult(
+            "remote-daemon",
+            "OK",
+            f"running latest ({remote_hello.get('build_id')}, proto {remote_hello.get('protocol_version')})",
+            short=f"running {run_sha}",
+        )
+    else:
+        run_sha = extract_version_sha(str(remote_hello.get("build_id", ""))) or "?"
+        remote_res = StageResult(
+            "remote-daemon",
+            "WARN",
+            f"restart needed: running {remote_hello.get('build_id')} (proto {remote_hello.get('protocol_version')}) vs disk {info.get('BIN_VER', '?')}",
+            short=f"old {run_sha} → {disk_sha_short}",
+        )
+    return local_res, remote_res
+
+
+def stage_android_apk(
+    host: str,
+    remote_repo: str,
+    info: dict[str, str],
+    *,
+    check_only: bool,
+    force_apk: bool,
+    notify_enabled: bool,
+    log: Logger,
+) -> tuple[StageResult, dict[str, str]]:
+    log.step("5/6 Checking & building Android release APK on remote")
+    mobile_commit = info.get("MOBILE_COMMIT", "")
+    mobile_short = mobile_commit[:8]
+    up_to_date = info.get("APK_UP_TO_DATE") == "1" and not force_apk
+
+    if up_to_date:
+        return (
+            StageResult(
+                "android-apk",
+                "SKIP",
+                f"APK already built for mobile {mobile_short} [{info.get('APK_SHA', '')[:12]}]",
+                short=f"skip ({mobile_short} current)",
+            ),
+            info,
+        )
+
+    if check_only:
+        return (
+            StageResult(
+                "android-apk",
+                "WARN",
+                f"APK build needed for mobile {mobile_short} [check-only]",
+            ),
+            info,
+        )
+
+    if info.get("REMOTE_BRANCH") and info.get("REMOTE_BRANCH") != "master":
+        return (
+            StageResult(
+                "android-apk",
+                "WARN",
+                f"remote checkout is on '{info.get('REMOTE_BRANCH')}' (not master); skipped unattended APK build",
+            ),
+            info,
+        )
+
+    if int(info.get("DIRTY", "0") or "0") > 0:
+        return (
+            StageResult(
+                "android-apk",
+                "WARN",
+                "remote working tree is dirty; skipped unattended APK build",
+            ),
+            info,
+        )
+
+    log.info(f"Building signed release APK on {host} for mobile commit {mobile_short}...")
+    send_notification(
+        "Abush Syncing…",
+        f"5/6 Building release APK ({mobile_short}) on {host}",
+        urgency="low",
+        timeout_ms=15000,
+        enabled=notify_enabled,
+    )
+    started = time.monotonic()
+    rc, tail = ssh_run_streaming(
+        host,
+        f"set -euo pipefail; cd {shlex.quote(remote_repo)}; scripts/mobile.sh android build release",
+        log,
+        timeout=900,
+    )
+    elapsed = int(time.monotonic() - started)
+    if rc != 0:
+        return (
+            StageResult(
+                "android-apk",
+                "FAIL",
+                f"remote Android APK build failed (exit {rc}, {elapsed}s)",
+                "\n".join(tail[-8:]),
+                short=f"FAIL exit {rc} ({elapsed}s)",
+            ),
+            info,
+        )
+
+    # Stamp built commit + sha256 on remote.
+    stamp_res = ssh_run(
+        host,
+        f"""
+set -euo pipefail
+cd {shlex.quote(remote_repo)}
+apk_sha="$(sha256sum {shlex.quote(REMOTE_APK_REL)} | awk '{{print $1}}')"
+printf '%s %s\n' {shlex.quote(mobile_commit)} "$apk_sha" > {shlex.quote(REMOTE_APK_STAMP_REL)}
+printf '%s\n' "$apk_sha"
+""",
+        timeout=20,
+    )
+    if stamp_res.returncode != 0:
+        return (
+            StageResult(
+                "android-apk",
+                "FAIL",
+                "APK built but failed to compute SHA-256 / stamp",
+                stamp_res.stderr.strip(),
+            ),
+            info,
+        )
+    new_sha = stamp_res.stdout.strip().splitlines()[-1]
+    updated = dict(info)
+    updated["APK_EXISTS"] = "1"
+    updated["APK_SHA"] = new_sha
+    updated["APK_UP_TO_DATE"] = "1"
+    return (
+        StageResult(
+            "android-apk",
+            "UPDATED",
+            f"built release APK for {mobile_short} in {elapsed}s [{new_sha[:12]}]",
+            short=f"built {mobile_short} ({elapsed}s)",
+        ),
+        updated,
+    )
+
+
+def stage_phone_install(
+    host: str,
+    remote_repo: str,
+    info: dict[str, str],
+    state: dict[str, Any],
+    *,
+    serial_override: str | None,
+    check_only: bool,
+    log: Logger,
+) -> StageResult:
+    log.step("6/6 Checking & updating Android phone via ADB")
+    mobile_commit = info.get("MOBILE_COMMIT", "")
+    mobile_short = mobile_commit[:8]
+    apk_sha = info.get("APK_SHA", "")
+    if info.get("APK_EXISTS") != "1" or not apk_sha:
+        return StageResult("phone-install", "WARN", "no release APK available to check/install")
+
+    last_installed_commit = state.get("last_installed_mobile_commit", "")
+    last_installed_sha = state.get("last_installed_apk_sha256", "")
+    update_pending = (last_installed_commit != mobile_commit) or (last_installed_sha != apk_sha)
+
+    adb_bin = find_local_adb()
+    if not adb_bin:
+        if update_pending:
+            return StageResult(
+                "phone-install",
+                "FAIL",
+                f"new APK ({mobile_short}) ready, but local `adb` not found",
+            )
+        return StageResult("phone-install", "SKIP", "adb not found and no APK update pending")
+
+    devices, adb_err = list_adb_devices(adb_bin)
+    if adb_err:
+        if update_pending:
+            return StageResult(
+                "phone-install",
+                "FAIL",
+                f"new APK ({mobile_short}) ready, but `adb devices` failed: {adb_err}",
+            )
+        return StageResult("phone-install", "WARN", f"adb error (no APK update pending): {adb_err}")
+
+    ready = [d for d in devices if d["state"] == "device"]
+    other = [d for d in devices if d["state"] != "device"]
+
+    target_serial: str | None = None
+    if serial_override:
+        if any(d["serial"] == serial_override for d in ready):
+            target_serial = serial_override
+        else:
+            return StageResult(
+                "phone-install",
+                "FAIL",
+                f"requested device {serial_override} is not connected/ready",
+            )
+    elif len(ready) == 1:
+        target_serial = ready[0]["serial"]
+    elif len(ready) == 0:
+        if not update_pending:
+            return StageResult(
+                "phone-install",
+                "SKIP",
+                f"no APK update since {mobile_short} (phone not connected)",
+                short="skip (no update, no USB)",
+            )
+        extra = (
+            f" (saw {', '.join(d['serial'] + ':' + d['state'] for d in other)})"
+            if other
+            else ""
+        )
+        short_extra = f"({other[0]['state']})" if other else "(no USB)"
+        return StageResult(
+            "phone-install",
+            "WARN",
+            f"new APK ({mobile_short}) ready, but no authorized Android phone connected{extra}",
+            short=f"NEW {mobile_short} {short_extra}!",
+        )
+    else:
+        # Multiple ready devices: check if any is behind.
+        outdated: list[str] = []
+        for dev in ready:
+            psha, _ = get_phone_apk_sha256(adb_bin, dev["serial"])
+            if psha != apk_sha:
+                outdated.append(dev["serial"])
+        if not outdated:
+            state["last_installed_mobile_commit"] = mobile_commit
+            state["last_installed_apk_sha256"] = apk_sha
+            save_state(state)
+            return StageResult(
+                "phone-install",
+                "OK",
+                f"all {len(ready)} connected device(s) already on APK {mobile_short}",
+            )
+        return StageResult(
+            "phone-install",
+            "WARN",
+            f"multiple devices connected ({', '.join(outdated)} outdated); run `sync-abush --serial <ID>`",
+        )
+
+    # Single target device: verify live base.apk SHA-256 on the phone.
+    phone_sha, sha_err = get_phone_apk_sha256(adb_bin, target_serial)
+    if sha_err:
+        return StageResult(
+            "phone-install",
+            "FAIL",
+            f"failed to inspect installed APK on {target_serial}: {sha_err}",
+        )
+    if phone_sha == apk_sha:
+        state["last_installed_mobile_commit"] = mobile_commit
+        state["last_installed_apk_sha256"] = apk_sha
+        state.setdefault("devices", {})[target_serial] = {
+            "mobile_commit": mobile_commit,
+            "apk_sha256": apk_sha,
+            "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        save_state(state)
+        return StageResult(
+            "phone-install",
+            "OK",
+            f"phone {target_serial} already has latest APK ({mobile_short})",
+            short=f"up-to-date ({target_serial})",
+        )
+
+    if check_only:
+        return StageResult(
+            "phone-install",
+            "WARN",
+            f"phone {target_serial} needs APK update -> {mobile_short} [check-only]",
+        )
+
+    # Pull APK to local cache & install via local ADB (fast & independent of reverse tunnel).
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached_apk = CACHE_DIR / "app-release.apk"
+    if not (cached_apk.is_file() and sha256_file(cached_apk) == apk_sha):
+        fd, tmp_name = tempfile.mkstemp(prefix=".app-release.", suffix=".apk", dir=str(CACHE_DIR))
+        os.close(fd)
+        tmp_apk = Path(tmp_name)
+        try:
+            rc, tail = run_cmd_streaming(
+                ["rsync", "-az", f"{host}:{remote_repo}/{REMOTE_APK_REL}", str(tmp_apk)],
+                log,
+                timeout=180,
+            )
+            if rc != 0:
+                return StageResult(
+                    "phone-install",
+                    "FAIL",
+                    f"failed to pull APK from {host} (exit {rc})",
+                    "\n".join(tail[-5:]),
+                )
+            got_sha = sha256_file(tmp_apk)
+            if got_sha != apk_sha:
+                return StageResult(
+                    "phone-install",
+                    "FAIL",
+                    f"APK SHA-256 mismatch after rsync (got {got_sha[:12]}, expected {apk_sha[:12]})",
+                )
+            os.replace(tmp_apk, cached_apk)
+        finally:
+            if tmp_apk.exists():
+                try:
+                    tmp_apk.unlink()
+                except OSError:
+                    pass
+
+    log.info(f"Installing APK ({mobile_short}) to device {target_serial}...")
+    inst = run_cmd([adb_bin, "-s", target_serial, "install", "-r", str(cached_apk)], timeout=120)
+    if inst.returncode != 0:
+        return StageResult(
+            "phone-install",
+            "FAIL",
+            f"adb install to {target_serial} failed (exit {inst.returncode})",
+            (inst.stderr.strip() or inst.stdout.strip()),
+            short=f"FAIL install ({target_serial})",
+        )
+
+    state["last_installed_mobile_commit"] = mobile_commit
+    state["last_installed_apk_sha256"] = apk_sha
+    state.setdefault("devices", {})[target_serial] = {
+        "mobile_commit": mobile_commit,
+        "apk_sha256": apk_sha,
+        "installed_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    save_state(state)
+    return StageResult(
+        "phone-install",
+        "UPDATED",
+        f"installed release APK ({mobile_short}) to phone {target_serial}",
+        short=f"installed → {target_serial}",
+    )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="sync-abush",
+        description="Smart, zero-argument, observable Abush sync / remote-build / phone-deploy tool.",
+    )
+    p.add_argument("--check", action="store_true", help="Read-only inspection of all stages without mutating anything.")
+    p.add_argument("--force-build", action="store_true", help="Force remote release-dist rebuild even if Rust commit unchanged.")
+    p.add_argument("--force-apk", action="store_true", help="Force remote Android APK rebuild even if mobile/android unchanged.")
+    p.add_argument("--serial", help="Target ADB device serial when multiple phones are attached.")
+    p.add_argument("--host", default=DEFAULT_HOST, help=f"Remote build host (default: {DEFAULT_HOST}).")
+    p.add_argument("--no-notify", action="store_true", help="Suppress desktop notifications.")
+    # Backwards-compatible aliases from earlier CLI (no-ops since smart mode does them automatically).
+    p.add_argument("--build", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--git", action="store_true", help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    notify_enabled = not args.no_notify
+    local_repo = Path(DEFAULT_LOCAL_REPO)
+    remote_repo = DEFAULT_REMOTE_REPO
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fp = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        msg = "another sync-abush instance is already running"
+        print(f"sync-abush: {msg}", file=sys.stderr)
+        send_notification("Abush Sync Busy", msg, urgency="normal", enabled=notify_enabled)
+        return 2
+
+    log = Logger(LOG_FILE)
+    results: list[StageResult] = []
+    started_all = time.monotonic()
+
+    try:
+        # Preflight SSH reachability.
+        ping = ssh_run(args.host, "true", timeout=12)
+        if ping.returncode != 0:
+            res = StageResult(
+                "ssh-check",
+                "FAIL",
+                f"cannot reach {args.host}",
+                ping.stderr.strip() or ping.stdout.strip(),
+            )
+            results.append(res)
+            log.record(res)
+            send_notification(
+                "Abush Sync Failed: SSH",
+                f"Cannot reach {args.host}: {res.detail[:180]}",
+                urgency="critical",
+                enabled=notify_enabled,
+            )
+            return 1
+
+        # 1. Bidirectional git sync.
+        git_res, git_meta = stage_git_sync(args.host, remote_repo, local_repo, args.check, log)
+        results.append(git_res)
+        log.record(git_res)
+        if git_res.status == "FAIL":
+            return print_summary_and_exit(results, started_all, log, notify_enabled)
+
+        # Query remote artifacts after git sync.
+        info, err = query_remote_artifacts(args.host, remote_repo)
+        if err:
+            res = StageResult("remote-probe", "FAIL", "failed to inspect remote artifacts", err)
+            results.append(res)
+            log.record(res)
+            return print_summary_and_exit(results, started_all, log, notify_enabled)
+        info["REMOTE_BRANCH"] = str(git_meta.get("remote_branch", ""))
+
+        # 2. Smart Rust release-dist build on remote.
+        build_res, info = stage_rust_build(
+            args.host,
+            remote_repo,
+            info,
+            check_only=args.check,
+            force_build=args.force_build,
+            notify_enabled=notify_enabled,
+            log=log,
+        )
+        results.append(build_res)
+        log.record(build_res)
+        if build_res.status != "FAIL":
+            # 3. Binary sync to local.
+            bin_res = stage_bin_sync(
+                args.host,
+                remote_repo,
+                local_repo,
+                info,
+                check_only=args.check,
+                log=log,
+            )
+            results.append(bin_res)
+            log.record(bin_res)
+
+        # 4. Live daemon status (both hosts, read-only).
+        local_d, remote_d = stage_daemon_status(args.host, local_repo, info, log)
+        results.extend([local_d, remote_d])
+        log.record(local_d)
+        log.record(remote_d)
+
+        # 5. Smart Android APK build on remote.
+        apk_res, info = stage_android_apk(
+            args.host,
+            remote_repo,
+            info,
+            check_only=args.check,
+            force_apk=args.force_apk,
+            notify_enabled=notify_enabled,
+            log=log,
+        )
+        results.append(apk_res)
+        log.record(apk_res)
+        if apk_res.status != "FAIL":
+            # 6. Smart phone install via local ADB.
+            state = load_state()
+            phone_res = stage_phone_install(
+                args.host,
+                remote_repo,
+                info,
+                state,
+                serial_override=args.serial,
+                check_only=args.check,
+                log=log,
+            )
+            results.append(phone_res)
+            log.record(phone_res)
+
+        return print_summary_and_exit(results, started_all, log, notify_enabled)
+    finally:
+        log.close()
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fp.close()
+
+
+ALL_STAGES = [
+    ("git-sync", "Git"),
+    ("rust-build", "Build"),
+    ("bin-sync", "Binary"),
+    ("local-daemon", "L.Daemon"),
+    ("remote-daemon", "R.Daemon"),
+    ("android-apk", "APK"),
+    ("phone-install", "Phone"),
+]
+
+# Colors tuned for Gruvbox dark (#181818 / #E3C7AF) in ~/.config/dunst/dunstrc.
+STATUS_STYLE = {
+    "OK": ("✓", "#8EC07C"),
+    "UPDATED": ("⬆", "#83A598"),
+    "SKIP": ("–", "#928374"),
+    "WARN": ("⚠", "#FABD2F"),
+    "FAIL": ("✗", "#FB4934"),
+}
+
+
+def _fit_text(text: str, max_len: int) -> str:
+    return text if len(text) <= max_len else text[: max_len - 1] + "…"
+
+
+def format_notification_body(results: list[StageResult], elapsed: int) -> str:
+    """Render an aligned 7-row Pango table sized to fit 400px Ubuntu Mono 13 dunst without wrapping."""
+    by_name = {r.name: r for r in results}
+    # 384px usable width / ~9.5px per Ubuntu Mono 13 glyph -> 38 chars fits cleanly on 1 line.
+    label_width = 8
+    msg_width = 26
+    rows: list[str] = []
+
+    known = {key for key, _ in ALL_STAGES}
+    for r in results:
+        if r.name not in known:
+            glyph, color = STATUS_STYLE.get(r.status, ("•", "#E3C7AF"))
+            msg = _fit_text(r.short or r.summary, msg_width).ljust(msg_width)
+            label = _fit_text(r.name, label_width).ljust(label_width)
+            rows.append(
+                f'<span foreground="{color}">{glyph}</span> '
+                f'<b>{html.escape(label)}</b>  {html.escape(msg)}'
+            )
+
+    for key, label in ALL_STAGES:
+        r = by_name.get(key)
+        if r is not None:
+            glyph, color = STATUS_STYLE.get(r.status, ("•", "#E3C7AF"))
+            text = _fit_text(r.short or r.summary, msg_width).ljust(msg_width)
+        else:
+            glyph, color = STATUS_STYLE["SKIP"]
+            text = _fit_text("skip (blocked above)", msg_width).ljust(msg_width)
+        rows.append(
+            f'<span foreground="{color}">{glyph}</span> '
+            f'<b>{html.escape(label.ljust(label_width))}</b>  {html.escape(text)}'
+        )
+
+    if any(r.status == "FAIL" for r in results):
+        footer = _fit_text(f"log: {LOG_FILE}", 38).ljust(38)
+        rows.append(f'<span foreground="#FB4934">{html.escape(footer)}</span>')
+    else:
+        footer = f"done in {elapsed}s".ljust(38)
+        rows.append(f'<span foreground="#928374">{html.escape(footer)}</span>')
+    return "\n".join(rows)
+
+
+def print_summary_and_exit(
+    results: list[StageResult],
+    started_all: float,
+    log: Logger,
+    notify_enabled: bool,
+) -> int:
+    elapsed = int(time.monotonic() - started_all)
+    print("\n================ Abush Sync Summary ================", flush=True)
+    for r in results:
+        print(f"  {log.badge(r.status)} {r.name:<14} {r.summary}", flush=True)
+    print(f"  elapsed: {elapsed}s   log: {LOG_FILE}", flush=True)
+    print("====================================================", flush=True)
+
+    fails = [r for r in results if r.status == "FAIL"]
+    warns = [r for r in results if r.status == "WARN"]
+    updated = [r for r in results if r.status == "UPDATED"]
+    # Distinguish actionable alerts (git/build/bin/apk/phone warnings) from informational daemon restart hints.
+    actionable_warns = [r for r in warns if r.name not in ("local-daemon", "remote-daemon")]
+    daemon_restarts = [r for r in warns if r.name in ("local-daemon", "remote-daemon")]
+
+    body = format_notification_body(results, elapsed)
+    if fails:
+        send_notification("Abush Sync Failed", body, urgency="critical", enabled=notify_enabled)
+    elif actionable_warns:
+        send_notification("Abush Sync Warning", body, urgency="critical", enabled=notify_enabled)
+    elif updated:
+        send_notification("Abush Synced", body, urgency="normal", enabled=notify_enabled)
+    elif daemon_restarts:
+        send_notification("Abush Up-to-Date (Restart Pending)", body, urgency="normal", enabled=notify_enabled)
+    else:
+        send_notification("Abush Up-to-Date", body, urgency="normal", enabled=notify_enabled)
+
+    if fails:
+        return 1
+    if actionable_warns:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

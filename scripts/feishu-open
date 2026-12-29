@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+qtile cmd-obj -o group 4 -f toscreen >/dev/null 2>&1 || true
+exec "${FEISHU_BIN:-/usr/bin/feishu}" "$@"

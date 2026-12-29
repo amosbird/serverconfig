@@ -2,14 +2,15 @@
 
 from importlib.metadata import version
 import copy
+import time
 
 import xcffib.xproto
 from libqtile import hook
 from libqtile.backend.base import Internal as QtileInternal, Window as QtileWindow
 from libqtile.backend.base.window import FloatStates
-from libqtile.backend.x11 import core as x11_core
+from libqtile.backend.x11 import core as x11_core, xcbq
 from libqtile.backend.x11.window import IconicState, NormalState, Static as _X11Static, Window, XWindow, _Window
-from libqtile.config import ScreenRect
+from libqtile.config import Screen, ScreenRect
 from libqtile.group import _Group
 from libqtile.layout.floating import Floating
 from libqtile.core.manager import Qtile
@@ -20,9 +21,11 @@ from . import bindings, runtime, scratchpads
 
 
 # Chromium/Ozone only throttles background rendering on _NET_WM_STATE_HIDDEN,
-# while FreeRDP suppresses remote frame updates on UnmapNotify + IconicState.
-# Keep main browser profiles out so background browser automation stays intact.
-HIDDEN_STATE_CLASSES = frozenset({"chatgpt", "webchat", "xfreerdp"})
+# FreeRDP suppresses remote frame updates on UnmapNotify + IconicState, and
+# Qt5/iOALinux needs IconicState + _NET_WM_STATE_HIDDEN to stay synchronized
+# when hidden in ScratchPad. Keep main browser profiles out so background
+# browser automation stays intact.
+HIDDEN_STATE_CLASSES = frozenset({"chatgpt", "webchat", "xfreerdp", "iOALinux"})
 
 
 def manages_hidden_state(win):
@@ -86,6 +89,9 @@ def _resource_id_mask(conn):
 
 
 def _window_prop_int(win, prop, prop_type):
+    cache = getattr(win, "_amos_immutable_props", None)
+    if isinstance(cache, dict) and prop in cache:
+        return cache[prop]
     xwin = getattr(win, "window", None)
     if xwin is None:
         return None
@@ -93,10 +99,22 @@ def _window_prop_int(win, prop, prop_type):
         values = xwin.get_property(prop, prop_type, unpack=int) or ()
     except Exception:
         return None
-    return values[0] if values else None
+    val = values[0] if values else None
+    if val is not None:
+        try:
+            if not isinstance(cache, dict):
+                cache = {}
+                win._amos_immutable_props = cache
+            cache[prop] = val
+        except Exception:
+            pass
+    return val
 
 
 def _window_prop_str(win, prop, prop_type):
+    cache = getattr(win, "_amos_immutable_props", None)
+    if isinstance(cache, dict) and prop in cache:
+        return cache[prop]
     xwin = getattr(win, "window", None)
     if xwin is None:
         return None
@@ -104,7 +122,16 @@ def _window_prop_str(win, prop, prop_type):
         value = xwin.get_property(prop, prop_type, unpack=str)
     except Exception:
         return None
-    return value or None
+    val = value or None
+    if val is not None:
+        try:
+            if not isinstance(cache, dict):
+                cache = {}
+                win._amos_immutable_props = cache
+            cache[prop] = val
+        except Exception:
+            pass
+    return val
 
 
 def dedup_focused_state(win):
@@ -192,7 +219,21 @@ new_urgent = property(new_urgent_get, new_urgent_set)
 def new_update_hints(self):
     was_hint_urgent = bool((getattr(self, "hints", None) or {}).get("urgent", False))
     result = self._amos_update_hints()
-    now_hint_urgent = bool((getattr(self, "hints", None) or {}).get("urgent", False))
+    hints = getattr(self, "hints", None)
+    if isinstance(hints, dict):
+        flags = hints.get("flags")
+        if isinstance(flags, set) and "PAspect" in flags:
+            min_aspect = hints.get("min_aspect")
+            max_aspect = hints.get("max_aspect")
+            aspect_values = (
+                *(min_aspect if isinstance(min_aspect, (tuple, list)) else (0,)),
+                *(max_aspect if isinstance(max_aspect, (tuple, list)) else (0,)),
+            )
+            if len(aspect_values) < 4 or any(
+                not isinstance(v, (int, float)) or v <= 0 for v in aspect_values
+            ):
+                flags.discard("PAspect")
+    now_hint_urgent = bool((hints or {}).get("urgent", False))
     if was_hint_urgent and not now_hint_urgent and bool(getattr(self, "urgent", False)):
         clear_demands_attention_state(self)
         self.urgent = False
@@ -200,7 +241,7 @@ def new_update_hints(self):
 
 
 def new_can_steal_focus_get(self):
-    if runtime.desktop.is_app_overlay(self):
+    if runtime.desktop.is_app_overlay(self) or runtime.desktop.is_suppressed_meeting_popup(self):
         return False
     return _Window._amos_can_steal_focus.fget(self)
 
@@ -228,7 +269,7 @@ _MOVERESIZE_CANCEL = 11
 
 
 def ensure_moveresize_supported(manager) -> None:
-    """Advertise _NET_WM_MOVERESIZE in _NET_SUPPORTED so Qt/CEF CSD apps use WM resize/move."""
+    """Advertise _NET_WM_MOVERESIZE and _NET_WORKAREA in _NET_SUPPORTED for Qt/CEF/Electron apps."""
     core = getattr(manager, "core", None)
     conn = getattr(core, "conn", None)
     root = getattr(core, "_root", None)
@@ -236,16 +277,69 @@ def ensure_moveresize_supported(manager) -> None:
     if root is None or atoms is None:
         return
     try:
-        atom = atoms["_NET_WM_MOVERESIZE"]
+        wanted = []
+        for name in ("_NET_WM_MOVERESIZE", "_NET_WORKAREA"):
+            atom = _atom(conn, name)
+            if atom is not None:
+                wanted.append(atom)
         current = list(root.get_property("_NET_SUPPORTED", "ATOM", unpack=int) or ())
-        if atom not in current:
-            current.append(atom)
+        changed = False
+        for atom in wanted:
+            if atom not in current:
+                current.append(atom)
+                changed = True
+        if changed:
             root.set_property("_NET_SUPPORTED", current)
             flush = getattr(conn, "flush", None)
             if callable(flush):
                 flush()
     except Exception:
         pass
+
+
+def publish_ewmh_workarea(manager, *, force: bool = False) -> tuple[int, ...] | None:
+    """Publish EWMH _NET_WORKAREA on the X11 root window so Qt/GTK/Electron popups avoid the dock."""
+    if manager is None:
+        return None
+    core = getattr(manager, "core", None)
+    conn = getattr(core, "conn", None)
+    root = getattr(core, "_root", None)
+    if root is None or not callable(getattr(root, "set_property", None)):
+        return None
+    groups = list(getattr(manager, "groups", ()) or ())
+    screens = [s for s in (getattr(manager, "screens", ()) or ()) if hasattr(s, "width")]
+    if not groups or not screens:
+        return None
+    fallback_screen = getattr(manager, "current_screen", None)
+    if fallback_screen is None or not hasattr(fallback_screen, "width"):
+        fallback_screen = screens[0]
+    values: list[int] = []
+    for group in groups:
+        scr = getattr(group, "screen", None)
+        if scr is None or not hasattr(scr, "width"):
+            scr = fallback_screen
+        sx = int(getattr(scr, "dx", getattr(scr, "x", 0)) or 0)
+        sy = int(getattr(scr, "dy", getattr(scr, "y", 0)) or 0)
+        sw = int(getattr(scr, "dwidth", getattr(scr, "width", 0)) or 0)
+        sh = int(getattr(scr, "dheight", getattr(scr, "height", 0)) or 0)
+        rect = ScreenRect(sx, sy, max(1, sw), max(1, sh))
+        dl = runtime.desktop.get_desktop_layout(group)
+        if dl is not None:
+            rect = dl.work_area(rect)
+        values.extend((rect.x, rect.y, max(1, rect.width), max(1, rect.height)))
+    payload = tuple(values)
+    state = runtime.get_state(manager)
+    if not force and state.get("ewmh_workarea") == payload:
+        return payload
+    try:
+        root.set_property("_NET_WORKAREA", list(payload))
+        flush = getattr(conn, "flush", None)
+        if callable(flush):
+            flush()
+        state["ewmh_workarea"] = payload
+    except Exception:
+        return None
+    return payload
 
 
 def _desktop_work_area_for_window(window):
@@ -269,15 +363,225 @@ def _desktop_work_area_for_window(window):
     return dl.work_area(rect)
 
 
+def _resolve_border_width(bw, window) -> int:
+    if hasattr(bw, "get_border_for_window"):
+        bw = bw.get_border_for_window(window)
+    return max(0, int(bw or 0))
+
+
+def _is_window_being_dragged(manager, window) -> bool:
+    if manager is None or window is None:
+        return False
+    return bool(
+        (getattr(manager, "_drag", None) and getattr(manager, "current_window", None) is window)
+        or (
+            getattr(manager, "_amos_moveresize", None)
+            and manager._amos_moveresize.get("window") is window
+        )
+    )
+
+
+def cancel_window_resize_nudge(window) -> None:
+    if window is None:
+        return
+    timer = getattr(window, "_amos_nudge_timer", None)
+    if timer is not None:
+        cancel = getattr(timer, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+    try:
+        window._amos_nudge_timer = None
+        window._amos_needs_resize_nudge = False
+        window._amos_nudge_gen = int(getattr(window, "_amos_nudge_gen", 0) or 0) + 1
+    except Exception:
+        pass
+
+
+def _target_maximized_or_fullscreen_rect(window):
+    group = getattr(window, "group", None)
+    screen = getattr(group, "screen", None) if group is not None else None
+    if screen is None:
+        return None
+    fl = getattr(group, "floating_layout", None)
+    if getattr(window, "fullscreen", False):
+        sw = int(getattr(screen, "width", 0) or 0)
+        sh = int(getattr(screen, "height", 0) or 0)
+        if sw <= 0 or sh <= 0:
+            return None
+        bw = _resolve_border_width(getattr(fl, "fullscreen_border_width", 0), window)
+        target = (int(screen.x), int(screen.y), max(1, sw - 2 * bw), max(1, sh - 2 * bw))
+    elif getattr(window, "maximized", False):
+        rect = ScreenRect(
+            int(getattr(screen, "dx", getattr(screen, "x", 0)) or 0),
+            int(getattr(screen, "dy", getattr(screen, "y", 0)) or 0),
+            int(getattr(screen, "dwidth", getattr(screen, "width", 0)) or 0),
+            int(getattr(screen, "dheight", getattr(screen, "height", 0)) or 0),
+        )
+        dl = runtime.desktop.get_desktop_layout(window)
+        if dl is not None:
+            rect = dl.work_area(rect)
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+        bw = _resolve_border_width(getattr(fl, "max_border_width", 0), window)
+        target = (rect.x, rect.y, max(1, rect.width - 2 * bw), max(1, rect.height - 2 * bw))
+    else:
+        return None
+    # Respect hint-constrained placed geometry (e.g. terminal PResizeInc or PMaxSize)
+    # when the window already sits within the target bounds, avoiding X11/Qtile desync.
+    hints = getattr(window, "hints", None)
+    flags = hints.get("flags", ()) if isinstance(hints, dict) else ()
+    if ("PResizeInc" in flags or "PMaxSize" in flags):
+        wx = int(getattr(window, "x", 0) or 0)
+        wy = int(getattr(window, "y", 0) or 0)
+        ww = int(getattr(window, "width", 0) or 0)
+        wh = int(getattr(window, "height", 0) or 0)
+        tx, ty, tw, th = target
+        if ww > 0 and wh > 0 and wx >= tx and wy >= ty and wx + ww <= tx + tw and wy + wh <= ty + th:
+            return (wx, wy, ww, wh)
+    return target
+
+
+def nudge_window_geometry(window, *, delay: float = 0.05) -> bool:
+    """Emit a real X11 ConfigureNotify size transition (h-step -> h) for Chromium/Electron.
+
+    Chromium's Ozone/X11 GeometryCache ignores synthetic ConfigureNotify (send_event=true)
+    and no-op same-size ConfigureWindow calls. After XRandR monitor switches or rejected
+    ConfigureRequests (e.g. Feishu's OnDisplayMetricsChanged handler), a brief 1-step
+    height nudge forces Xorg to deliver two real ConfigureNotify events separated across
+    event-loop ticks so Chromium relayouts and repaints the full maximized surface.
+    """
+    if window is None or runtime.desktop.is_exempt_floating_window(window):
+        return False
+    if getattr(window, "minimized", False) or getattr(window, "hidden", False):
+        return False
+    manager = getattr(window, "qtile", None)
+    if _is_window_being_dragged(manager, window):
+        return False
+    xwin = getattr(window, "window", None)
+    configure = getattr(xwin, "configure", None)
+    if not callable(configure):
+        return False
+    rect = _target_maximized_or_fullscreen_rect(window)
+    if rect is None:
+        return False
+    x, y, w, h = rect
+    hints = getattr(window, "hints", None)
+    h_inc = int(hints.get("height_inc") or 1) if isinstance(hints, dict) else 1
+    step = h_inc if 1 <= h_inc <= 4 else 1
+    min_h = int(hints.get("min_height") or 0) if isinstance(hints, dict) else 0
+    if h <= max(min_h, 64) + step:
+        return False
+
+    cancel_window_resize_nudge(window)
+    gen = int(getattr(window, "_amos_nudge_gen", 0) or 0)
+    conn = getattr(getattr(manager, "core", None), "conn", None)
+    flush = getattr(conn, "flush", None)
+
+    try:
+        configure(x=x, y=y, width=w, height=h - step)
+        if callable(flush):
+            flush()
+    except Exception:
+        return False
+
+    def _restore():
+        if getattr(window, "_amos_nudge_gen", None) != gen:
+            return
+        try:
+            window._amos_nudge_timer = None
+        except Exception:
+            pass
+        if manager is not None:
+            windows_map = getattr(manager, "windows_map", None)
+            if isinstance(windows_map, dict) and windows_map.get(getattr(window, "wid", None)) is not window:
+                return
+        if getattr(window, "minimized", False):
+            return
+        if getattr(window, "hidden", False):
+            try:
+                window._amos_needs_resize_nudge = True
+            except Exception:
+                pass
+            return
+        if _is_window_being_dragged(manager, window):
+            return
+        live = _target_maximized_or_fullscreen_rect(window)
+        if live is None:
+            return
+        lx, ly, lw, lh = live
+        try:
+            configure(x=lx, y=ly, width=lw, height=lh)
+            send_notify = getattr(window, "send_configure_notify", None)
+            if callable(send_notify):
+                send_notify(lx, ly, lw, lh)
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    call_later = getattr(manager, "call_later", None)
+    if delay > 0 and callable(call_later):
+        try:
+            window._amos_nudge_timer = call_later(delay, _restore)
+            return True
+        except Exception:
+            pass
+    _restore()
+    return True
+
+
+def reconcile_maximized_after_screen_change(manager) -> None:
+    """Nudge visible maximized/fullscreen windows and arm off-screen ones after XRandR changes."""
+    if manager is None:
+        return
+    windows_map = getattr(manager, "windows_map", None)
+    if not isinstance(windows_map, dict):
+        return
+    live_screens = [s for s in (getattr(manager, "screens", None) or ()) if hasattr(s, "group")]
+    live_ids = {id(s) for s in live_screens}
+    for win in list(windows_map.values()):
+        if not isinstance(win, QtileWindow):
+            continue
+        if runtime.desktop.is_exempt_floating_window(win):
+            continue
+        if getattr(win, "minimized", False):
+            continue
+        if not (getattr(win, "maximized", False) or getattr(win, "fullscreen", False)):
+            continue
+        group = getattr(win, "group", None)
+        screen = getattr(group, "screen", None) if group is not None else None
+        is_visible = (
+            screen is not None
+            and id(screen) in live_ids
+            and getattr(screen, "group", None) is group
+            and not getattr(win, "hidden", False)
+        )
+        if is_visible:
+            nudge_window_geometry(win)
+        else:
+            try:
+                win._amos_needs_resize_nudge = True
+            except Exception:
+                pass
+
+
 def new_reconfigure_floating(
     self, x=None, y=None, w=None, h=None, new_float_state=FloatStates.FLOATING
 ):
+    if new_float_state not in (FloatStates.MAXIMIZED, FloatStates.FULLSCREEN):
+        cancel_window_resize_nudge(self)
     dl = runtime.desktop.get_desktop_layout(self)
     if dl is not None and new_float_state == FloatStates.MAXIMIZED and h is not None:
         area = _desktop_work_area_for_window(self)
         if area is not None:
             group = getattr(self, "group", None)
-            bw = getattr(getattr(group, "floating_layout", None), "max_border_width", 0)
+            bw = _resolve_border_width(
+                getattr(getattr(group, "floating_layout", None), "max_border_width", 0),
+                self,
+            )
             max_h = max(1, area.height - 2 * bw)
             h = min(h, max_h)
     result = self._amos_reconfigure_floating(
@@ -503,18 +807,197 @@ def new_process_button_release(self, button_code: int, modmask: int) -> bool:
     return self._amos_process_button_release(button_code, modmask)
 
 
+def new_atom_get_name(self, atom):
+    """Guard all libqtile X11 AtomCache.get_name() callers against invalid/uninterned atoms."""
+    if not isinstance(atom, int) or atom <= 0:
+        return ""
+    try:
+        return self._amos_get_name(atom)
+    except xcffib.xproto.AtomError:
+        return ""
+
+
+def _valid_x11_atom(atoms, atom) -> bool:
+    if not isinstance(atom, int) or atom <= 0:
+        return False
+    get_name = getattr(atoms, "get_name", None)
+    if not callable(get_name):
+        return True
+    try:
+        return bool(get_name(atom))
+    except xcffib.xproto.AtomError:
+        return False
+
+
+def new_get_wm_hints(self):
+    """Guard XWindow.get_wm_hints against truncated WM_HINTS properties."""
+    try:
+        return self._amos_get_wm_hints()
+    except IndexError:
+        return None
+
+
+def new_get_wm_normal_hints(self):
+    """Guard XWindow.get_wm_normal_hints against truncated WM_NORMAL_HINTS properties."""
+    try:
+        return self._amos_get_wm_normal_hints()
+    except IndexError:
+        return None
+
+
+def new_get_net_wm_state(self):
+    """Read _NET_WM_STATE while ignoring invalid/uninterned X11 atom IDs (Qt/WeChat AtomError)."""
+    r = self.get_property("_NET_WM_STATE", "ATOM", unpack=int)
+    if not r:
+        return []
+    names = []
+    for atom in r:
+        if not isinstance(atom, int) or atom <= 0:
+            continue
+        try:
+            name = self.conn.atoms.get_name(atom)
+        except xcffib.xproto.AtomError:
+            continue
+        if name:
+            names.append(name)
+    return [xcbq.WindowStates.get(name, name) for name in names]
+
+
+def _purge_orphan_group_window(manager, wid: int) -> bool:
+    """Remove any half-constructed window leaked into group.windows without windows_map entry."""
+    if manager is None or not wid:
+        return False
+    windows_map = getattr(manager, "windows_map", None)
+    if isinstance(windows_map, dict) and wid in windows_map:
+        return False
+    purged = False
+    affected_groups = []
+    for group in list(getattr(manager, "groups", ()) or ()):
+        group_touched = False
+        for win in list(getattr(group, "windows", ()) or ()):
+            if getattr(win, "wid", None) != wid:
+                continue
+            purged = True
+            group_touched = True
+            cancel_window_resize_nudge(win)
+            try:
+                group.windows.remove(win)
+            except ValueError:
+                pass
+            if getattr(group, "last_focused", None) is win:
+                try:
+                    group.last_focused = None
+                except Exception:
+                    pass
+            for seq_name in ("focus_history", "tiled_windows"):
+                seq = getattr(group, seq_name, None)
+                if isinstance(seq, set):
+                    seq.discard(win)
+                elif isinstance(seq, list):
+                    while win in seq:
+                        seq.remove(win)
+            fl = getattr(group, "floating_layout", None)
+            if fl is not None:
+                remove_fl = getattr(fl, "remove", None)
+                if callable(remove_fl):
+                    try:
+                        remove_fl(win)
+                    except Exception:
+                        pass
+            for layout in getattr(group, "layouts", ()) or ():
+                remove_l = getattr(layout, "remove", None)
+                if callable(remove_l):
+                    try:
+                        remove_l(win)
+                    except Exception:
+                        pass
+            try:
+                win.group = None
+            except Exception:
+                pass
+        if group_touched:
+            affected_groups.append(group)
+    for group in affected_groups:
+        if getattr(group, "screen", None) is not None:
+            layout_all = getattr(group, "layout_all", None)
+            if callable(layout_all):
+                try:
+                    layout_all()
+                except Exception:
+                    pass
+    if purged:
+        runtime.desktop.publish_desktop_dock(manager)
+    return purged
+
+
+def new_window_init(self, window, qtile):
+    """Roll back group/layout membership if Window.__init__ aborts before qtile.manage()."""
+    try:
+        return self._amos_window_init(window, qtile)
+    except Exception:
+        wid = getattr(window, "wid", None)
+        if wid is not None:
+            _purge_orphan_group_window(qtile, wid)
+        raise
+
+
+def new_unmanage(self, wid: int) -> None:
+    Qtile._amos_unmanage(self, wid)
+    _purge_orphan_group_window(self, wid)
+
+
 def new_handle_ClientMessage(self, event):
+    conn = getattr(getattr(getattr(self, "qtile", None), "core", None), "conn", None)
+    active_atom = _atom(conn, "_NET_ACTIVE_WINDOW")
+    if active_atom is not None and active_atom == event.type:
+        source = event.data.data32[0]
+        if source == 2:
+            if not isinstance(getattr(self, "group", None), ScratchPad):
+                runtime.desktop.activate_window_from_tray(self.qtile, self)
+                return
+        elif runtime.desktop.consume_tray_activation(
+            self.qtile, self, record_if_blocked=True
+        ):
+            return
+    atoms = getattr(conn, "atoms", None)
     dl = runtime.desktop.get_desktop_layout(self)
-    if dl is not None:
-        conn = getattr(getattr(getattr(self, "qtile", None), "core", None), "conn", None)
-        atoms = getattr(conn, "atoms", None)
-        if atoms is not None:
-            opcode = event.type
-            data32 = event.data.data32
-            if atoms["_NET_WM_MOVERESIZE"] == opcode:
+    if atoms is not None:
+        opcode = event.type
+        data32 = event.data.data32
+        state_atom = _atom(conn, "_NET_WM_STATE")
+        if state_atom is not None and state_atom == opcode:
+            raw_props = (data32[1], data32[2])
+            has_invalid_prop = any(p and not _valid_x11_atom(atoms, p) for p in raw_props)
+            if has_invalid_prop:
+                xwin = getattr(self, "window", None)
+                if xwin is not None:
+                    prev_state = xwin.get_property("_NET_WM_STATE", "ATOM", unpack=int) or ()
+                    current_state = {p for p in prev_state if _valid_x11_atom(atoms, p)}
+                    action = data32[0]
+                    for prop in raw_props:
+                        if not _valid_x11_atom(atoms, prop):
+                            continue
+                        if action == 0:  # _NET_WM_STATE_REMOVE
+                            current_state.discard(prop)
+                        elif action == 1:  # _NET_WM_STATE_ADD
+                            current_state.add(prop)
+                        elif action == 2:  # _NET_WM_STATE_TOGGLE
+                            current_state ^= {prop}
+                    xwin.set_property("_NET_WM_STATE", list(current_state))
+                result = None
+            else:
+                result = self._amos_handle_ClientMessage(event)
+            if dl is not None:
+                self.update_state()
+                runtime.desktop.publish_desktop_dock(self.qtile)
+            return result
+        if dl is not None:
+            moveresize_atom = _atom(conn, "_NET_WM_MOVERESIZE")
+            if moveresize_atom is not None and moveresize_atom == opcode:
                 _start_desktop_moveresize(self, data32[0], data32[1], data32[2])
                 return
-            if atoms["WM_CHANGE_STATE"] == opcode:
+            change_state_atom = _atom(conn, "WM_CHANGE_STATE")
+            if change_state_atom is not None and change_state_atom == opcode:
                 req = data32[0]
                 if req == IconicState:
                     runtime.desktop.minimize_desktop_window(self)
@@ -522,23 +1005,27 @@ def new_handle_ClientMessage(self, event):
                     return
                 if req == NormalState:
                     if getattr(self, "minimized", False):
+                        group = getattr(self, "group", None)
+                        on_screen = group is not None and getattr(group, "screen", None) is not None
                         runtime.desktop.restore_desktop_window(self)
-                        if self.group is not None:
-                            self.group.focus(self, False)
-                        if getattr(self, "floating", False):
-                            self.bring_to_front()
-                        runtime.desktop.raise_static_docks(self.qtile)
+                        if on_screen:
+                            group.focus(self, False)
+                            if getattr(self, "floating", False):
+                                self.bring_to_front()
+                            runtime.desktop.raise_static_docks(self.qtile)
                         runtime.desktop.publish_desktop_dock(self.qtile)
                     return
-            if atoms["_NET_WM_STATE"] == opcode:
-                result = self._amos_handle_ClientMessage(event)
-                self.update_state()
-                runtime.desktop.publish_desktop_dock(self.qtile)
-                return result
     return self._amos_handle_ClientMessage(event)
 
 
 def new_handle_ConfigureRequest(self, event):
+    cw = xcffib.xproto.ConfigWindow
+    if (
+        (event.value_mask & cw.StackMode)
+        and getattr(event, "stack_mode", None) == xcffib.xproto.StackMode.Above
+        and runtime.desktop.consume_tray_activation(self.qtile, self, record_if_blocked=True)
+    ):
+        return False
     if runtime.desktop.get_desktop_layout(self) is None or not getattr(self, "floating", False):
         return self._amos_handle_ConfigureRequest(event)
     if getattr(self, "minimized", False):
@@ -551,25 +1038,42 @@ def new_handle_ConfigureRequest(self, event):
     ):
         return
     cw = xcffib.xproto.ConfigWindow
-    width = event.width if event.value_mask & cw.Width else self.width
-    height = event.height if event.value_mask & cw.Height else self.height
+    req_width = event.width if event.value_mask & cw.Width else self.width
+    req_height = event.height if event.value_mask & cw.Height else self.height
+    width = req_width
+    height = req_height
     x = event.x if event.value_mask & cw.X else self.x
     y = event.y if event.value_mask & cw.Y else self.y
 
     area = _desktop_work_area_for_window(self)
-    if area is not None:
+    place_bw = self.borderwidth
+    locked_mode = False
+    if getattr(self, "fullscreen", False):
+        group = getattr(self, "group", None)
+        screen = getattr(group, "screen", None) if group is not None else None
+        if screen is not None and getattr(screen, "width", 0) > 0 and getattr(screen, "height", 0) > 0:
+            locked_mode = True
+            place_bw = _resolve_border_width(
+                getattr(getattr(group, "floating_layout", None), "fullscreen_border_width", 0),
+                self,
+            )
+            x, y = screen.x, screen.y
+            width = max(1, screen.width - 2 * place_bw)
+            height = max(1, screen.height - 2 * place_bw)
+    elif area is not None:
         if getattr(self, "maximized", False):
-            # Client resized itself smaller than the work area -> cleanly exit maximized state.
-            if width < area.width - 16 or height < area.height - 16:
-                self._float_state = FloatStates.FLOATING
-                runtime.desktop.sync_ewmh_maximized_state(self, False)
-                x, y, width, height = runtime.desktop.clamp_desktop_window_geometry(
-                    x, y, width, height, area
-                )
-            else:
-                x, y = area.x, area.y
-                width = min(width, area.width)
-                height = min(height, area.height)
+            # Per EWMH, maximized windows stay locked to the screen work area across
+            # client ConfigureRequests (e.g. Chromium/Electron display-change updates);
+            # unmaximizing happens via _NET_WM_STATE ClientMessage or _NET_WM_MOVERESIZE.
+            locked_mode = True
+            group = getattr(self, "group", None)
+            place_bw = _resolve_border_width(
+                getattr(getattr(group, "floating_layout", None), "max_border_width", 0),
+                self,
+            )
+            x, y = area.x, area.y
+            width = max(1, area.width - 2 * place_bw)
+            height = max(1, area.height - 2 * place_bw)
         elif (
             y < area.y
             or y + height > area.y + area.height
@@ -579,8 +1083,27 @@ def new_handle_ConfigureRequest(self, event):
                 x, y, width, height, area
             )
 
+    size_overridden = locked_mode and (req_width != width or req_height != height)
     if self.group and self.group.screen:
-        self.place(x, y, width, height, self.borderwidth, self.bordercolor)
+        self.place(x, y, width, height, place_bw, self.bordercolor)
+        if size_overridden:
+            if not getattr(self, "hidden", False):
+                now = time.monotonic()
+                target_sig = (x, y, width, height)
+                last_ts = float(getattr(self, "_amos_last_cr_nudge_ts", 0.0) or 0.0)
+                last_sig = getattr(self, "_amos_last_cr_nudge_rect", None)
+                # Rate-limit ConfigureRequest-driven nudges per target rect so a client
+                # that replies to ConfigureNotify with another ConfigureRequest cannot loop.
+                if last_sig != target_sig or (now - last_ts) >= 0.5:
+                    if nudge_window_geometry(self):
+                        self._amos_last_cr_nudge_ts = now
+                        self._amos_last_cr_nudge_rect = target_sig
+            else:
+                self._amos_needs_resize_nudge = True
+    elif locked_mode:
+        self.x, self.y, self.width, self.height = x, y, width, height
+        if size_overridden:
+            self._amos_needs_resize_nudge = True
     if getattr(self, "_float_state", None) == FloatStates.FLOATING:
         self.base_x, self.base_y, self.base_width, self.base_height = x, y, width, height
         self.saved_float_state = FloatStates.FLOATING
@@ -589,7 +1112,7 @@ def new_handle_ConfigureRequest(self, event):
 
 
 def new_focus(self, warp=True):
-    if runtime.desktop.is_app_overlay(self):
+    if runtime.desktop.is_app_overlay(self) or runtime.desktop.is_suppressed_meeting_popup(self):
         return
     manager = getattr(self, "qtile", None)
     root = getattr(getattr(manager, "core", None), "_root", None)
@@ -608,8 +1131,7 @@ def new_focus(self, warp=True):
         and not getattr(self, "fullscreen", False)
         and callable(getattr(self, "bring_to_front", None))
     ):
-        self.bring_to_front()
-        runtime.desktop.raise_static_docks(manager)
+        runtime.desktop.raise_window_below_dock(manager, self)
     dedup_focused_state(self)
     current_wid = getattr(getattr(self, "window", None), "wid", getattr(self, "wid", None))
     if old_wid is not None and old_wid != current_wid and root is not None:
@@ -711,15 +1233,50 @@ def is_window_hidden(manager, win):
     return False
 
 
+_IGNORED_OR_WINDOW_TYPES = (
+    "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+    "_NET_WM_WINDOW_TYPE_DOCK",
+    "_NET_WM_WINDOW_TYPE_DESKTOP",
+)
+
+
+def _xwin_wm_classes(xwin):
+    get_wm_class = getattr(xwin, "get_wm_class", None)
+    if callable(get_wm_class):
+        try:
+            classes = get_wm_class()
+            if classes:
+                return tuple(c for c in classes if c)
+        except Exception:
+            pass
+    try:
+        raw = xwin.get_property("WM_CLASS", "STRING", unpack=str)
+    except Exception:
+        return ()
+    if not raw:
+        return ()
+    if isinstance(raw, (tuple, list)):
+        return tuple(str(c) for c in raw if c)
+    return tuple(part for part in str(raw).split("\0") if part)
+
+
 def read_tooltip_owner(conn, wid):
-    """Inspect an override-redirect X11 window; return owner metadata only for tooltips."""
+    """Inspect an override-redirect X11 window; return owner metadata for tooltips and app popups."""
     tooltip_atom = _atom(conn, "_NET_WM_WINDOW_TYPE_TOOLTIP")
     if tooltip_atom is None:
         return None
     xwin = XWindow(conn, wid)
     types = xwin.get_property("_NET_WM_WINDOW_TYPE", "ATOM", unpack=int) or ()
-    if tooltip_atom not in types:
-        return None
+    is_tooltip = tooltip_atom in types
+    if not is_tooltip:
+        ignored = {
+            atom for name in _IGNORED_OR_WINDOW_TYPES if (atom := _atom(conn, name)) is not None
+        }
+        if any(t in ignored for t in types):
+            return None
+        classes = _xwin_wm_classes(xwin)
+        if not any(cls in runtime.desktop.SWEEPABLE_OR_POPUP_CLASSES for cls in classes):
+            return None
     transient = xwin.get_property("WM_TRANSIENT_FOR", "WINDOW", unpack=int) or ()
     leader = xwin.get_property("WM_CLIENT_LEADER", "WINDOW", unpack=int) or ()
     pid_vals = xwin.get_property("_NET_WM_PID", "CARDINAL", unpack=int) or ()
@@ -812,8 +1369,153 @@ def sweep_orphaned_tooltips(manager):
             tooltips.pop(wid, None)
 
 
+_NON_HUD_OR_WINDOW_TYPES = (
+    *_IGNORED_OR_WINDOW_TYPES,
+    "_NET_WM_WINDOW_TYPE_TOOLTIP",
+    "_NET_WM_WINDOW_TYPE_MENU",
+    "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+    "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+    "_NET_WM_WINDOW_TYPE_COMBO",
+    "_NET_WM_WINDOW_TYPE_DND",
+    "_NET_WM_WINDOW_TYPE_SPLASH",
+)
+
+
+def is_unmanaged_meeting_hud(conn, wid):
+    """True for persistent override-redirect meeting HUDs (screen-share bar / border)."""
+    if conn is None:
+        return False
+    xwin = XWindow(conn, wid)
+    classes = _xwin_wm_classes(xwin)
+    if not any(cls in runtime.desktop.MEETING_OVERLAY_CLASSES for cls in classes):
+        return False
+    types = xwin.get_property("_NET_WM_WINDOW_TYPE", "ATOM", unpack=int) or ()
+    excluded = {
+        atom for name in _NON_HUD_OR_WINDOW_TYPES if (atom := _atom(conn, name)) is not None
+    }
+    if any(t in excluded for t in types):
+        return False
+    return True
+
+
+def raise_unmanaged_meeting_huds(manager, *, flush=False):
+    """Keep active override-redirect meeting HUDs above taskbar, desktop windows, and scratchpads."""
+    if (
+        manager is None
+        or getattr(manager, "_amos_switching_group_depth", 0)
+        or getattr(manager, "_amos_restacking_depth", 0)
+    ):
+        return False
+    state = getattr(manager, "_amos_runtime", None)
+    if not isinstance(state, dict):
+        return False
+    huds = state.get("unmanaged_meeting_huds")
+    if not huds:
+        return False
+    conn = getattr(getattr(manager, "core", None), "conn", None)
+    if conn is None:
+        return False
+    windows_map = getattr(manager, "windows_map", None) or {}
+    raised = False
+    stale = []
+    for wid in list(huds):
+        if wid in windows_map:
+            stale.append(wid)
+            continue
+        try:
+            XWindow(conn, wid).configure(stackmode=xcffib.xproto.StackMode.Above)
+            raised = True
+        except Exception:
+            stale.append(wid)
+    for wid in stale:
+        while wid in huds:
+            huds.remove(wid)
+    if raised and flush:
+        conn_flush = getattr(conn, "flush", None)
+        if callable(conn_flush):
+            conn_flush()
+    return raised
+
+
+def new_bring_to_front(self):
+    result = self._amos_bring_to_front()
+    raise_unmanaged_meeting_huds(getattr(self, "qtile", None), flush=True)
+    return result
+
+
+new_bring_to_front._cmd = True
+
+
+def new_change_layer(self, up=True, top_bottom=False):
+    try:
+        result = self._amos_change_layer(up=up, top_bottom=top_bottom)
+    except ValueError:
+        result = None
+        if up:
+            xwin = getattr(self, "window", None)
+            manager = getattr(self, "qtile", None)
+            core = getattr(manager, "core", None)
+            windows_map = getattr(manager, "windows_map", None) or {}
+            parent = None
+            stack = None
+            root = getattr(core, "_root", None)
+            if root is not None and callable(getattr(root, "query_tree", None)):
+                try:
+                    stack = set(root.query_tree())
+                except Exception:
+                    stack = None
+            if xwin is not None:
+                try:
+                    parent = xwin.get_wm_transient_for()
+                except Exception:
+                    parent = None
+                parent_in_stack = (
+                    parent
+                    and parent in windows_map
+                    and parent != getattr(xwin, "wid", None)
+                    and (stack is None or parent in stack)
+                )
+                try:
+                    if parent_in_stack:
+                        xwin.configure(
+                            stackmode=xcffib.xproto.StackMode.Above, sibling=parent
+                        )
+                    else:
+                        group = getattr(self, "group", None)
+                        screen = getattr(group, "screen", None) if group is not None else None
+                        dock_win = (
+                            None
+                            if getattr(self, "fullscreen", False)
+                            else runtime.desktop._find_visible_static_dock(manager, screen)
+                        )
+                        dock_wid = int(getattr(dock_win, "wid", 0) or 0) if dock_win is not None else 0
+                        if dock_wid > 0 and dock_wid != getattr(xwin, "wid", None):
+                            xwin.configure(
+                                stackmode=xcffib.xproto.StackMode.Below, sibling=dock_wid
+                            )
+                        else:
+                            xwin.configure(stackmode=xcffib.xproto.StackMode.Above)
+                except Exception:
+                    pass
+            raise_children = getattr(self, "raise_children", None)
+            if callable(raise_children):
+                try:
+                    raise_children()
+                except Exception:
+                    pass
+            update_lists = getattr(core, "update_client_lists", None)
+            if callable(update_lists):
+                try:
+                    update_lists()
+                except Exception:
+                    pass
+    if up:
+        raise_unmanaged_meeting_huds(getattr(self, "qtile", None), flush=True)
+    return result
+
+
 def seed_unmanaged_tooltips(manager):
-    """Passively record already-mapped override-redirect tooltips without hiding anything."""
+    """Passively record already-mapped override-redirect tooltips and meeting HUDs."""
     core = getattr(manager, "core", None)
     if getattr(core, "name", None) != "x11":
         return
@@ -822,15 +1524,18 @@ def seed_unmanaged_tooltips(manager):
     raw = getattr(conn, "conn", None)
     if raw is None or root is None:
         return
-    tooltips = runtime.get_state(manager)["unmanaged_tooltips"]
+    state = runtime.get_state(manager)
+    tooltips = state["unmanaged_tooltips"]
+    huds = state["unmanaged_meeting_huds"]
     windows_map = getattr(manager, "windows_map", None) or {}
     focus_sink = getattr(core, "_amos_focus_sink", None)
     try:
         children = raw.core.QueryTree(root.wid).reply().children
     except Exception:
         return
+    huds.clear()
     for wid in children:
-        if wid in tooltips or wid in windows_map or wid == focus_sink:
+        if wid in windows_map or wid == focus_sink:
             continue
         try:
             attrs = XWindow(conn, wid).get_attributes()
@@ -839,6 +1544,12 @@ def seed_unmanaged_tooltips(manager):
         if not attrs or not attrs.override_redirect:
             continue
         if attrs.map_state != xcffib.xproto.MapState.Viewable:
+            continue
+        if is_unmanaged_meeting_hud(conn, wid):
+            huds.append(wid)
+            tooltips.pop(wid, None)
+            continue
+        if wid in tooltips:
             continue
         owner = read_tooltip_owner(conn, wid)
         if owner is not None:
@@ -857,6 +1568,14 @@ def handle_map_notify(self, event):
     conn = getattr(self, "conn", None)
     if conn is None:
         return
+    if is_unmanaged_meeting_hud(conn, wid):
+        state = runtime.get_state(manager)
+        huds = state["unmanaged_meeting_huds"]
+        if wid in huds:
+            huds.remove(wid)
+        huds.append(wid)
+        state["unmanaged_tooltips"].pop(wid, None)
+        return
     owner = read_tooltip_owner(conn, wid)
     if owner is None:
         return
@@ -868,13 +1587,38 @@ def handle_map_notify(self, event):
     state["unmanaged_tooltips"][wid] = owner
 
 
-def handle_unmap_notify(self, event):
-    manager = getattr(self, "qtile", None)
+def _forget_unmanaged_window(manager, wid):
     state = getattr(manager, "_amos_runtime", None) if manager is not None else None
     if isinstance(state, dict):
         tooltips = state.get("unmanaged_tooltips")
         if isinstance(tooltips, dict):
-            tooltips.pop(event.window, None)
+            tooltips.pop(wid, None)
+        huds = state.get("unmanaged_meeting_huds")
+        if isinstance(huds, list):
+            while wid in huds:
+                huds.remove(wid)
+
+
+def new_core_handle_configure_request(self, event):
+    """Clamp unmanaged ConfigureRequest width/height to >= 1 to prevent X11 BadValue."""
+    cw = xcffib.xproto.ConfigWindow
+    args = {}
+    if event.value_mask & cw.X:
+        args["x"] = max(event.x, 0)
+    if event.value_mask & cw.Y:
+        args["y"] = max(event.y, 0)
+    if event.value_mask & cw.Height:
+        args["height"] = max(event.height, 1)
+    if event.value_mask & cw.Width:
+        args["width"] = max(event.width, 1)
+    if event.value_mask & cw.BorderWidth:
+        args["borderwidth"] = max(event.border_width, 0)
+    w = XWindow(self.conn, event.window)
+    w.configure(**args)
+
+
+def handle_unmap_notify(self, event):
+    _forget_unmanaged_window(getattr(self, "qtile", None), event.window)
     return x11_core.Core._amos_handle_unmap_notify(self, event)
 
 
@@ -882,13 +1626,119 @@ def new_hide(self):
     sync_hidden_state(self, True)
     clear_focused_state(self)
     result = self._amos_hide()
-    sweep_orphaned_tooltips(getattr(self, "qtile", None))
+    manager = getattr(self, "qtile", None)
+    if not getattr(manager, "_amos_switching_group_depth", 0):
+        sweep_orphaned_tooltips(manager)
     return result
 
 
 def new_unhide(self):
+    if runtime.desktop.is_suppressed_meeting_popup(self):
+        self.hidden = True
+        return
     sync_hidden_state(self, False)
     return self._amos_unhide()
+
+
+def new_raise_children(self, stack=None):
+    """Raise transient/modal descendants recursively while avoiding needless QueryTree."""
+    self_group = getattr(self, "group", None)
+    self_wid = self.window.wid
+    windows_map = self.qtile.windows_map
+    by_parent = {}
+    for k, v in windows_map.items():
+        if (
+            k == self_wid
+            or not isinstance(v, QtileWindow)
+            or (self_group is not None and getattr(v, "group", None) is not self_group)
+        ):
+            continue
+        try:
+            parent_wid = v.window.get_wm_transient_for()
+        except Exception:
+            continue
+        if parent_wid is not None and parent_wid != k:
+            by_parent.setdefault(parent_wid, []).append(k)
+    direct_children = by_parent.get(self_wid)
+    if not direct_children:
+        return
+
+    stack_set = None
+
+    def _ensure_stack():
+        nonlocal stack, stack_set
+        if stack is None:
+            try:
+                stack = list(self.qtile.core._root.query_tree())
+            except Exception:
+                return False
+        if stack_set is None:
+            stack_set = set(stack)
+        return True
+
+    visited = {self_wid}
+
+    def _raise_under(parent_wid):
+        children = [k for k in by_parent.get(parent_wid, ()) if k not in visited]
+        if not children:
+            return parent_wid
+        if len(children) > 1:
+            if not _ensure_stack():
+                return parent_wid
+            children = [k for k in children if k in stack_set]
+            if not children:
+                return parent_wid
+            children.sort(key=stack.index)
+        sibling = parent_wid
+        for child in children:
+            if child in visited:
+                continue
+            visited.add(child)
+            try:
+                windows_map[child].window.configure(
+                    stackmode=xcffib.xproto.StackMode.Above, sibling=sibling
+                )
+                sibling = child
+            except Exception:
+                continue
+            sibling = _raise_under(child)
+        return sibling
+
+    _raise_under(self_wid)
+
+
+def screen_set_group(self, new_group, save_prev=True, warp=True):
+    """Cancel active drag, pre-hide focus-lost scratchpads, batch switch work, and guard hide."""
+    manager = getattr(self, "qtile", None)
+    if manager is not None:
+        _cancel_desktop_moveresize(manager)
+    old_group = getattr(self, "group", None)
+    if new_group is None or new_group is old_group:
+        return Screen._amos_set_group(self, new_group, save_prev=save_prev, warp=warp)
+    switching = old_group is not None and getattr(new_group, "screen", None) != self
+    if manager is not None:
+        manager._amos_switching_group_depth = (
+            int(getattr(manager, "_amos_switching_group_depth", 0) or 0) + 1
+        )
+    try:
+        if switching and manager is not None:
+            scratchpads.hide_focus_lost_on_group(manager, old_group)
+        return Screen._amos_set_group(self, new_group, save_prev=save_prev, warp=warp)
+    finally:
+        if (
+            switching
+            and getattr(self, "group", None) is new_group
+            and getattr(old_group, "screen", None) is self
+        ):
+            old_group.hide()
+        if manager is not None:
+            depth = max(0, int(getattr(manager, "_amos_switching_group_depth", 1) or 1) - 1)
+            manager._amos_switching_group_depth = depth
+            if depth == 0:
+                sweep_orphaned_tooltips(manager)
+                runtime.sync_esc_close(manager)
+                runtime.desktop.publish_desktop_dock(manager)
+                raise_unmanaged_meeting_huds(manager, flush=True)
 
 
 class ConditionalBorderColor(str):
@@ -917,18 +1767,6 @@ class ConditionalBorderWidth(int):
         return self.default
 
 
-def center_tray(win):
-    if getattr(win, "name", None) != "quickshell-tray":
-        return
-    screen = (win.group.screen if win.group else None) or win.qtile.current_screen
-    if screen is None:
-        return
-    x = int(screen.x + (screen.width - win.width) / 2)
-    y = int(screen.y + (screen.height - win.height) / 2)
-    if (win.x, win.y) != (x, y):
-        win._place(x, y, win.width, win.height, win.borderwidth, win.bordercolor, above=True)
-
-
 def new_paint_borders(self, color, width):
     if hasattr(width, "get_border_for_window"):
         width = width.get_border_for_window(self)
@@ -952,9 +1790,19 @@ def new_place(self, x, y, width, height, borderwidth, bordercolor, above=False,
     self._old_bw = newborder
     if hasattr(bordercolor, "get_border_for_window"):
         bordercolor = bordercolor.get_border_for_window(self)
+    width = max(1, width)
+    height = max(1, height)
     self._place(x, y, width, height, newborder, bordercolor, above=above,
                 margin=margin, respect_hints=respect_hints)
-    center_tray(self)
+
+
+def new_current_group(self):
+    return getattr(getattr(self, "current_screen", None), "group", None)
+
+
+def new_current_window(self):
+    group = getattr(getattr(self, "current_screen", None), "group", None)
+    return getattr(group, "current_window", None)
 
 
 def process_screens(self, reloading=False):
@@ -1101,11 +1949,14 @@ def group_focus(self, *args, **kwargs):
     if "window_snapshot" in state and getattr(self.qtile, "_state", None):
         return
     win = args[0] if args else kwargs.get("win")
-    if win is not None and runtime.desktop.is_app_overlay(win):
+    _skip_focus = lambda w: (
+        runtime.desktop.is_app_overlay(w) or runtime.desktop.is_suppressed_meeting_popup(w)
+    )
+    if win is not None and _skip_focus(win):
         current = getattr(self, "current_window", None)
-        if current in self.windows and not runtime.desktop.is_app_overlay(current):
+        if current in self.windows and not _skip_focus(current):
             return
-        candidates = [w for w in self.windows if not runtime.desktop.is_app_overlay(w)]
+        candidates = [w for w in self.windows if not _skip_focus(w)]
         fallback = next(
             (w for w in candidates if runtime.desktop.is_app_primary_window(w)),
             candidates[0] if candidates else None,
@@ -1118,6 +1969,12 @@ def group_focus(self, *args, **kwargs):
 
 
 def floating_configure(self, window, screen_rect):
+    if runtime.desktop.is_suppressed_meeting_popup(window):
+        if not getattr(window, "hidden", False) and callable(getattr(window, "hide", None)):
+            window.hide()
+        else:
+            window.hidden = True
+        return
     manager = window.qtile
     state = runtime.get_state(manager)
     saved = state.get("window_snapshot", {}).get(window.wid)
@@ -1129,19 +1986,52 @@ def floating_configure(self, window, screen_rect):
     dl = runtime.desktop.get_desktop_layout(window)
     if dl is not None:
         screen_rect = dl.work_area(screen_rect)
-        dragging = (
-            (getattr(manager, "_drag", None) and getattr(manager, "current_window", None) is window)
-            or (
-                getattr(manager, "_amos_moveresize", None)
-                and manager._amos_moveresize.get("window") is window
-            )
+    dragging = (
+        (getattr(manager, "_drag", None) and getattr(manager, "current_window", None) is window)
+        or (
+            getattr(manager, "_amos_moveresize", None)
+            and manager._amos_moveresize.get("window") is window
         )
-        if (
-            not dragging
-            and not getattr(window, "maximized", False)
-            and not getattr(window, "fullscreen", False)
-            and not getattr(window, "minimized", False)
-            and not any(m.compare(window) for m in getattr(self, "no_reposition_rules", ()))
+    )
+    no_reposition = any(m.compare(window) for m in getattr(self, "no_reposition_rules", ()))
+    if (
+        not dragging
+        and not getattr(window, "minimized", False)
+        and not no_reposition
+        and not runtime.desktop.is_exempt_floating_window(window)
+    ):
+        if getattr(window, "fullscreen", False):
+            group = getattr(window, "group", None)
+            screen = getattr(group, "screen", None) if group is not None else None
+            if (
+                screen is not None
+                and getattr(screen, "width", 0) > 0
+                and getattr(screen, "height", 0) > 0
+            ):
+                bw = _resolve_border_width(
+                    getattr(self, "fullscreen_border_width", 0), window
+                )
+                window.x = screen.x
+                window.y = screen.y
+                window.width = max(1, screen.width - 2 * bw)
+                window.height = max(1, screen.height - 2 * bw)
+                window.float_x = 0
+                window.float_y = 0
+        elif getattr(window, "maximized", False):
+            if screen_rect.width > 0 and screen_rect.height > 0:
+                bw = _resolve_border_width(
+                    getattr(self, "max_border_width", 0), window
+                )
+                window.x = screen_rect.x
+                window.y = screen_rect.y
+                window.width = max(1, screen_rect.width - 2 * bw)
+                window.height = max(1, screen_rect.height - 2 * bw)
+                group = getattr(window, "group", None)
+                screen = getattr(group, "screen", None) if group is not None else None
+                window.float_x = screen_rect.x - screen.x if screen is not None else 0
+                window.float_y = screen_rect.y - screen.y if screen is not None else 0
+        elif (
+            dl is not None
             and getattr(window, "float_x", None) is not None
             and getattr(window, "float_y", None) is not None
         ):
@@ -1149,7 +2039,52 @@ def floating_configure(self, window, screen_rect):
                 window.x, window.y, window.width, window.height, screen_rect
             )
             window.x, window.y, window.width, window.height = cx, cy, cw, ch
-    return Floating._amos_configure(self, window, screen_rect)
+    result = Floating._amos_configure(self, window, screen_rect)
+    if (
+        no_reposition
+        and not dragging
+        and not getattr(window, "minimized", False)
+        and not getattr(window, "fullscreen", False)
+        and runtime.desktop.is_app_overlay(window)
+        and screen_rect.width > 0
+        and screen_rect.height > 0
+    ):
+        # Keep bottom-right app overlays (e.g. WeCom meeting reminders) above the bottom dock
+        # without re-centering or resizing them.
+        wy = int(getattr(window, "y", 0) or 0)
+        wh = int(getattr(window, "height", 0) or 0)
+        bottom_limit = screen_rect.y + screen_rect.height
+        if 0 < wh < screen_rect.height and wy + wh > bottom_limit:
+            new_y = max(screen_rect.y, bottom_limit - wh)
+            if new_y != wy:
+                xwin = getattr(window, "window", None)
+                configure = getattr(xwin, "configure", None)
+                if callable(configure):
+                    try:
+                        configure(y=new_y)
+                    except Exception:
+                        pass
+                window.y = new_y
+                group = getattr(window, "group", None)
+                screen = getattr(group, "screen", None) if group is not None else None
+                if screen is not None:
+                    window.float_y = new_y - screen.y
+                send_notify = getattr(window, "send_configure_notify", None)
+                if callable(send_notify):
+                    try:
+                        send_notify(window.x, new_y, window.width, wh)
+                    except Exception:
+                        pass
+    if (
+        getattr(window, "_amos_needs_resize_nudge", False)
+        and not dragging
+        and not getattr(window, "minimized", False)
+        and not no_reposition
+        and not runtime.desktop.is_exempt_floating_window(window)
+        and (getattr(window, "maximized", False) or getattr(window, "fullscreen", False))
+    ):
+        nudge_window_geometry(window)
+    return result
 
 
 def restore_state(self, state, restart):
@@ -1258,6 +2193,24 @@ def install(manager):
         ScratchPad._amos_restore_state = ScratchPad.restore_state
         ScratchPad.restore_state = restore_state
     if manager.core.name == "x11":
+        if not hasattr(xcbq.AtomCache, "_amos_get_name"):
+            xcbq.AtomCache._amos_get_name = xcbq.AtomCache.get_name
+        xcbq.AtomCache.get_name = new_atom_get_name
+        if not hasattr(XWindow, "_amos_get_net_wm_state"):
+            XWindow._amos_get_net_wm_state = XWindow.get_net_wm_state
+        XWindow.get_net_wm_state = new_get_net_wm_state
+        if not hasattr(XWindow, "_amos_get_wm_hints"):
+            XWindow._amos_get_wm_hints = XWindow.get_wm_hints
+        XWindow.get_wm_hints = new_get_wm_hints
+        if not hasattr(XWindow, "_amos_get_wm_normal_hints"):
+            XWindow._amos_get_wm_normal_hints = XWindow.get_wm_normal_hints
+        XWindow.get_wm_normal_hints = new_get_wm_normal_hints
+        if not hasattr(Window, "_amos_window_init"):
+            Window._amos_window_init = Window.__init__
+        Window.__init__ = new_window_init
+        if not hasattr(Qtile, "_amos_unmanage"):
+            Qtile._amos_unmanage = Qtile.unmanage
+        Qtile.unmanage = new_unmanage
         if not hasattr(_Window, "_place"):
             _Window._place = _Window.place
         _Window.place = new_place
@@ -1270,9 +2223,18 @@ def install(manager):
         if not hasattr(_Window, "_amos_unhide"):
             _Window._amos_unhide = _Window.unhide
         _Window.unhide = new_unhide
+        if not hasattr(_Window, "_amos_raise_children"):
+            _Window._amos_raise_children = _Window.raise_children
+        _Window.raise_children = new_raise_children
         if not hasattr(_Window, "_amos_focus"):
             _Window._amos_focus = _Window.focus
         _Window.focus = new_focus
+        if not hasattr(_Window, "_amos_bring_to_front"):
+            _Window._amos_bring_to_front = _Window.bring_to_front
+        _Window.bring_to_front = new_bring_to_front
+        if not hasattr(_Window, "_amos_change_layer"):
+            _Window._amos_change_layer = _Window.change_layer
+        _Window.change_layer = new_change_layer
         if not hasattr(_Window, "_amos_can_steal_focus"):
             _Window._amos_can_steal_focus = _Window.can_steal_focus
         _Window.can_steal_focus = new_can_steal_focus
@@ -1309,6 +2271,14 @@ def install(manager):
         if not hasattr(Qtile, "_process_screens_unpatched"):
             Qtile._process_screens_unpatched = Qtile._process_screens
         Qtile._process_screens = process_screens
+        if not hasattr(Qtile, "_amos_current_group"):
+            Qtile._amos_current_group = Qtile.current_group
+        Qtile.current_group = property(new_current_group)
+        if not hasattr(Qtile, "_amos_current_window"):
+            Qtile._amos_current_window = Qtile.current_window
+        Qtile.current_window = property(new_current_window)
+        if hasattr(x11_core.Core, "_amos_handle_KeyPress"):
+            x11_core.Core.handle_KeyPress = x11_core.Core._amos_handle_KeyPress
         x11_core._IGNORED_EVENTS.discard(xcffib.xproto.KeyReleaseEvent)
         x11_core.EVENT_TO_HANDLER[xcffib.xproto.KeyReleaseEvent] = "handle_KeyRelease"
         x11_core.Core.handle_KeyRelease = bindings.handle_key_release
@@ -1318,18 +2288,26 @@ def install(manager):
         if not hasattr(x11_core.Core, "_amos_handle_unmap_notify"):
             x11_core.Core._amos_handle_unmap_notify = x11_core.Core.handle_UnmapNotify
         x11_core.Core.handle_UnmapNotify = handle_unmap_notify
+        if not hasattr(x11_core.Core, "_amos_core_handle_configure_request"):
+            x11_core.Core._amos_core_handle_configure_request = (
+                x11_core.Core.handle_ConfigureRequest
+            )
+        x11_core.Core.handle_ConfigureRequest = new_core_handle_configure_request
         if not hasattr(x11_core.Core, "_amos_clear_focus"):
             x11_core.Core._amos_clear_focus = x11_core.Core.clear_focus
         x11_core.Core.clear_focus = clear_focus
         if not hasattr(x11_core.Core, "_amos_on_config_load"):
             x11_core.Core._amos_on_config_load = x11_core.Core.on_config_load
-            x11_core.Core.on_config_load = on_config_load
+        x11_core.Core.on_config_load = on_config_load
         if not hasattr(Qtile, "_amos_focus_screen"):
             Qtile._amos_focus_screen = Qtile.focus_screen
-            Qtile.focus_screen = focus_screen
+        Qtile.focus_screen = focus_screen
         if not hasattr(_Group, "_amos_focus"):
             _Group._amos_focus = _Group.focus
-            _Group.focus = group_focus
+        _Group.focus = group_focus
+        if not hasattr(Screen, "_amos_set_group"):
+            Screen._amos_set_group = Screen.set_group
+        Screen.set_group = screen_set_group
         if not hasattr(Floating, "_amos_configure"):
             Floating._amos_configure = Floating.configure
-            Floating.configure = floating_configure
+        Floating.configure = floating_configure

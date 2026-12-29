@@ -76,28 +76,44 @@ class QtileConfigTest(unittest.TestCase):
                 self.assertEqual(getattr(config, name), value, name)
             self.assertEqual(
                 [group.name for group in config.groups],
-                ["scratchpad", "h", "2", "3", "w", "e", "d", "f", "v", "n", "i", "o", "c"],
+                ["scratchpad", "h", "2", "3", "4", "w", "e", "d", "f", "v", "i", "o"],
             )
             self.assertIsNone(config.screens[0].top)
             super_zero = [key for key in config.keys if key.key == "0" and "mod4" in key.modifiers]
             self.assertEqual([tuple(sorted(key.modifiers)) for key in super_zero], [("mod4",)])
             self.assertEqual(super_zero[0].commands[0].name, "reload_config")
+            media_keys = {
+                key.key: key.commands[0].args[0]
+                for key in config.keys
+                if tuple(sorted(key.modifiers)) == ("control", "mod1")
+                and key.key in ("z", "x", "c")
+            }
+            self.assertEqual(
+                media_keys,
+                {
+                    "z": "phone-media prev",
+                    "x": "phone-media toggle",
+                    "c": "phone-media next",
+                },
+            )
             dropdowns = config.groups[0].dropdowns
             self.assertEqual([dd.name for dd in dropdowns], [
-                "ioa", "tdesktop", "webchat", "chatgpt", "bookmarks", "stardict",
+                "ioa", "tdesktop", "webchat", "chatgpt", "bookmarks", "stardict", "phone",
             ])
             self.assertEqual([(dd.x, dd.y, dd.width, dd.height, dd.opacity)
                               for dd in dropdowns], [
                 (0.26, 0.224, 0.8, 0.35, 1.0), (0.1, 0.1, 0.8, 0.85, 1.0),
                 (0.1, 0.1, 0.8, 0.85, 1.0), (0.1, 0.1, 0.8, 0.85, 1.0),
-                (0.1, 0.05, 0.8, 0.9, 1.0), (0.25, 0.1, 0.5, 0.8, 0.75)])
+                (0.1, 0.05, 0.8, 0.9, 1.0), (0.25, 0.1, 0.5, 0.8, 0.75),
+                (0.3806, 0.01, 0.2388, 0.98, 1.0)])
             self.assertEqual([(dd.command, dd.on_focus_lost_hide, dd.warp_pointer)
                               for dd in dropdowns], [
                 ("systemctl --user start ioagui.service", True, True),
                 ("env DESKTOPINTEGRATION=1 /opt/telegram/Telegram", False, True),
                 ("runchat", False, True),
                 ("runai", False, True), ("bookmark-manager", False, True),
-                ("kitty -T stardict -e dict.sh", True, True)])
+                ("kitty -T stardict -e dict.sh", True, True),
+                ("phone-mirror", False, True)])
 
     def test_ordinary_offline_fixture_runs_exact_ipc_without_managed_gate(self):
         fixture_path = CONFIG.parents[2] / "scripts/browser_lifecycle_native_fixture.py"
@@ -183,7 +199,7 @@ class QtileConfigTest(unittest.TestCase):
 
                 return DummyWin(), events
 
-            for wm_class in ("chatgpt", "webchat", "xfreerdp"):
+            for wm_class in ("chatgpt", "webchat", "xfreerdp", "iOALinux"):
                 win, events = make_win(("google-chrome", wm_class), [42])
                 patches.new_hide(win)
                 self.assertEqual(win.state, IconicState)
@@ -214,10 +230,11 @@ class QtileConfigTest(unittest.TestCase):
             self.assertTrue(all(isinstance(dd, DropDown) for dd in dropdowns))
 
             matches = declarations.build_matches(declarations.load())
-            self.assertIsInstance(matches["ioa"], Match)
+            self.assertIsInstance(matches["ioa"], MatchAny)
             self.assertIsInstance(matches["bookmarks"], MatchAny)
             for name, field, value in [
                 ("ioa", "title", "iOA"),
+                ("ioa", "wm_class", "iOALinux"),
                 ("tdesktop", "wm_class", "TelegramDesktop"),
                 ("webchat", "wm_class", "webchat"),
                 ("chatgpt", "wm_class", "chatgpt"),
@@ -245,7 +262,7 @@ class QtileConfigTest(unittest.TestCase):
                 invalid_variants = [
                     source + "#" * (64 * 1024),
                     source.replace('command = "runchat"', 'command = "' + "x" * 4097 + '"'),
-                    source.replace('match = [{title = "iOA"}]',
+                    source.replace('match = [{title = "iOA"}, {wm_class = "iOALinux"}]',
                                    'match = [' + ','.join('{title = "iOA"}' for _ in range(17))
                                    + ']'),
                     source + "\n[broken",
@@ -259,7 +276,7 @@ class QtileConfigTest(unittest.TestCase):
                     source.replace('name = "tdesktop"', 'name = "ioa"'),
                     source.replace('name = "ioa"', 'name = ""'),
                     source.replace('command = "runchat"', 'command = ["runchat"]'),
-                    source.replace('match = [{title = "iOA"}]', "match = []"),
+                    source.replace('match = [{title = "iOA"}, {wm_class = "iOALinux"}]', "match = []"),
                     source.replace('title = "iOA"', 'func = "arbitrary"'),
                     source.replace('title = "iOA"', 'title = 12'),
                     source.replace("x = 0.26", "unknown = 3"),
@@ -935,13 +952,144 @@ class QtileConfigTest(unittest.TestCase):
                 self.assertIs(group_3.current_window, main)
                 self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
 
-                # 3. Already on group "3" with mini-program focused: preserves focus, no spawn.
+                # 3. Switching from another group ("h") to group "3" preserves active sub-window.
                 fixture.manager.trace.clear()
                 mp.focus()
+                sent_events = []
+                main.window.wid = main.wid
+                main.window.send_event = lambda ev, mask=0: sent_events.append((ev, mask))
+                fixture.manager.core.conn = SimpleNamespace(
+                    atoms={bindings._WECHAT_NEXT_UNREAD_ATOM: 888},
+                    flush=mock.Mock(),
+                )
                 activate(fixture.manager)
                 self.assertIs(group_3.current_window, mp)
+                self.assertEqual(sent_events, [])
                 self.assertFalse(any(event[0] == "spawn" for event in fixture.manager.trace))
+
+                # 4. Already on group "3" with mini-program focused: returns focus to main window
+                #    without jumping unread yet.
+                fixture.manager.current_screen.set_group(group_3)
+                mp.focus()
+                activate(fixture.manager)
+                self.assertIs(group_3.current_window, main)
+                self.assertEqual(sent_events, [])
+
+                # 5. Already on group "3" with main window focused: sends _AMOS_WECHAT_NEXT_UNREAD
+                #    ClientMessage directly to main window (no synthetic key events).
+                activate(fixture.manager)
+                self.assertEqual(len(sent_events), 1)
+                msg_ev, msg_mask = sent_events[0]
+                self.assertEqual(msg_ev.format, 32)
+                self.assertEqual(msg_ev.window, main.window.wid)
+                self.assertEqual(msg_ev.type, 888)
+                self.assertEqual(
+                    list(msg_ev.data.data32), [bindings._WECHAT_NEXT_UNREAD_MAGIC, 0, 0, 0, 0]
+                )
+                self.assertEqual(msg_mask, 0)
+                fixture.manager.core.conn.flush.assert_called_once_with()
             self.assertEqual(desktop.WECHAT_GROUP, "3")
+
+    def test_feishu_ctrl_alt_4_workspace_rules_and_focus_or_spawn(self):
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            fixture.manager.rebuild()
+            bindings = fixture.module("bindings")
+            desktop = fixture.module("desktop")
+
+            # Group "4" uses per-workspace DesktopLayout for Feishu suite.
+            group_4_def = next(group for group in config.groups if group.name == "4")
+            self.assertEqual(group_4_def.layout, "desktop")
+            self.assertEqual([ly.name for ly in group_4_def.layouts], ["desktop"])
+            self.assertEqual(desktop.workspace_meta_for("4")["name"], "飞书")
+
+            # Ctrl+Alt+4 activates Feishu; Ctrl+Alt+Shift+4 moves windows to group "4".
+            ctrl_alt_4 = [
+                key for key in config.keys
+                if key.key == "4" and set(key.modifiers) == {"control", "mod1"}
+            ]
+            self.assertEqual(len(ctrl_alt_4), 1)
+            self.assertEqual(ctrl_alt_4[0].commands[0].name, "function")
+            self.assertTrue(any(
+                key.key == "4" and set(key.modifiers) == {"control", "mod1", "shift"}
+                for key in config.keys
+            ))
+
+            # dgroups_app_rules routes Feishu classes and /opt/bytedance/feishu/ helpers to "4".
+            feishu_rule = next(rule for rule in config.dgroups_app_rules if rule.group == "4")
+
+            def make_probe(classes, pid=0):
+                probe = SimpleNamespace(
+                    name="x", get_wm_class=lambda: classes, get_pid=lambda: pid,
+                )
+                probe.match = lambda m: m.compare(probe)
+                return probe
+
+            for classes in (
+                ("feishu", "Feishu"),
+                ("bytedance-feishu", "Bytedance-feishu"),
+                ("lark", "Lark"),
+            ):
+                self.assertTrue(feishu_rule.matches(make_probe(classes)), classes)
+            self.assertFalse(feishu_rule.matches(make_probe(("WeCom", "wecom"))))
+            self.assertFalse(feishu_rule.matches(make_probe(("wechat", "wechat"))))
+            with mock.patch.object(
+                desktop, "_read_proc_exe",
+                side_effect=lambda pid: {
+                    301: "/opt/bytedance/feishu/feishu",
+                    302: "/opt/UniWecom/WeCom",
+                }.get(pid),
+            ):
+                self.assertTrue(feishu_rule.matches(make_probe(("Helper", "Helper"), 301)))
+                self.assertFalse(feishu_rule.matches(make_probe(("Helper", "Helper"), 302)))
+
+            activate = ctrl_alt_4[0].commands[0].args[0]
+            group_4 = fixture.manager.groups_map["4"]
+            toscreen_calls = []
+            group_4.toscreen = lambda: toscreen_calls.append("4")
+
+            # 1. Cold start: shows group "4", spawns feishu once, debounces double-tap.
+            with mock.patch.object(bindings.time, "monotonic", side_effect=[30.0, 30.5, 33.0]):
+                activate(fixture.manager)
+                activate(fixture.manager)
+                self.assertEqual(toscreen_calls, ["4", "4"])
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "feishu")],
+                )
+                activate(fixture.manager)
+                self.assertEqual(
+                    [event for event in fixture.manager.trace if event[0] == "spawn"],
+                    [("spawn", "feishu"), ("spawn", "feishu")],
+                )
+
+            # 2. Existing Feishu windows migrate to group "4" and focus primary main window.
+            fixture.manager.trace.clear()
+            main = FakeWindow(fixture.manager, wid=401, group="h", name="消息 - 飞书")
+            main.get_wm_class = lambda: ("feishu", "Feishu")
+            doc = FakeWindow(fixture.manager, wid=402, group="h", name="周报 - 飞书")
+            doc.get_wm_class = lambda: ("feishu", "Feishu")
+            activate(fixture.manager)
+            self.assertEqual(main.group.name, "4")
+            self.assertEqual(doc.group.name, "4")
+            self.assertIs(group_4.current_window, main)
+            self.assertEqual(
+                desktop.resolve_dock_icon(main),
+                "/usr/share/icons/hicolor/256x256/apps/feishu.png",
+            )
+
+            # 3. Switching from another group preserves active Feishu sub-window focus.
+            doc.focus()
+            fixture.manager.current_screen.set_group(fixture.manager.groups_map["h"])
+            activate(fixture.manager)
+            self.assertIs(group_4.current_window, doc)
+
+            # 4. Already on group "4" with sub-window focused: jumps back to primary window.
+            fixture.manager.current_screen.set_group(group_4)
+            doc.focus()
+            activate(fixture.manager)
+            self.assertIs(group_4.current_window, main)
+            self.assertEqual(desktop.FEISHU_GROUP, "4")
 
     def test_esc_closes_focused_wecom_wechat_floating_popups_without_global_grab(self):
         with OfflineQtile() as fixture:
@@ -1072,8 +1220,9 @@ class QtileConfigTest(unittest.TestCase):
             runtime.finish_reload(mgr)
             self.assertIn(("Escape", ()), mgr.keys_map)
 
-            # WeChat main window grabs Escape and swallows it (never closes/hides main window),
-            # while WeChat non-main sub-windows (e.g. tiled image preview) do not grab Escape.
+            # WeChat main window handles bare Escape natively (layered Back + root absorption
+            # in libwechat_next_unread.so), so Qtile must not grab Escape on WeChat main,
+            # tiled preview, or toast overlays; focusing WeChat main releases any prior popup grab.
             wechat_main = make_win(408, "微信", ("wechat", "wechat"), floating=False)
             wechat_preview = make_win(409, "图片和视频", ("wechat", "wechat"), floating=False)
             wechat_toast = make_win(
@@ -1081,25 +1230,19 @@ class QtileConfigTest(unittest.TestCase):
                 hints={"input": 0},
                 net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
             )
-            self.assertEqual(desktop.esc_action_for_window(wechat_main), "swallow")
+            self.assertIsNone(desktop.esc_action_for_window(wechat_main))
             self.assertIsNone(desktop.esc_action_for_window(wechat_preview))
             self.assertIsNone(desktop.esc_action_for_window(wechat_toast))
 
             wechat_main.focus()
             runtime.client_focused(wechat_main)
-            self.assertIn(("Escape", ()), mgr.keys_map)
-            esc_key = mgr.keys_map[("Escape", ())]
-            self.assertTrue(esc_key.swallow)
-            esc_key.commands[0].args[0](mgr)
+            self.assertEqual(mgr.keys_map, {})
             wechat_main.kill.assert_not_called()
 
-            # Switching from WeChat main to WeChat preview or WeCom main releases Escape.
+            # Switching between WeChat main, WeChat preview, and WeCom main never grabs Escape.
             wechat_preview.focus()
             runtime.client_focused(wechat_preview)
             self.assertEqual(mgr.keys_map, {})
-            wechat_main.focus()
-            runtime.client_focused(wechat_main)
-            self.assertIn(("Escape", ()), mgr.keys_map)
             main_wecom.focus()
             runtime.client_focused(main_wecom)
             self.assertEqual(mgr.keys_map, {})
@@ -1267,19 +1410,19 @@ class QtileConfigTest(unittest.TestCase):
             patches = fixture.module("patches")
             runtime = fixture.module("runtime")
 
-            # Screens use idempotent ResponsiveBottomGap (0 X11 bar windows; 68px on 4K, 34px on 1080p).
+            # Screens use idempotent ResponsiveBottomGap (0 X11 bar windows; 80px on 4K, 40px on 1080p).
             self.assertIsNone(config.screens[0].top)
             self.assertIsInstance(config.screens[0].bottom, desktop.ResponsiveBottomGap)
             gap_4k = desktop.ResponsiveBottomGap(desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
             fake_4k = SimpleNamespace(x=0, y=0, dx=0, dy=0, width=3840, height=2160, dwidth=3840, dheight=2160, top=None, bottom=gap_4k, left=None, right=None)
             gap_4k._configure(mgr, fake_4k)
             self.assertEqual(gap_4k.size, desktop.DESKTOP_DOCK_RESERVE)
-            self.assertEqual(gap_4k.fullsize, 68)
+            self.assertEqual(gap_4k.fullsize, 80)
             gap_1080 = desktop.ResponsiveBottomGap(desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
             fake_1080 = SimpleNamespace(x=0, y=0, dx=0, dy=0, width=1920, height=1080, dwidth=1920, dheight=1080, top=None, bottom=gap_1080, left=None, right=None)
             gap_1080._configure(mgr, fake_1080)
             self.assertEqual(gap_1080.size, desktop.DESKTOP_DOCK_LOGICAL_HEIGHT)
-            self.assertEqual(gap_1080.fullsize, 34)
+            self.assertEqual(gap_1080.fullsize, 40)
 
             # Declarative per-workspace modes build distinct layout stacks.
             self.assertEqual([ly.name for ly in desktop.build_workspace_layouts("tiling")],
@@ -1294,7 +1437,7 @@ class QtileConfigTest(unittest.TestCase):
                 explicit_dl.work_area(ScreenRect(0, 0, 3840, 2160)),
                 ScreenRect(0, 0, 3840, 2160 - desktop.DESKTOP_DOCK_RESERVE),
             )
-            # 1x (1080p) screen automatically scales reserve down to 34px logical taskbar height.
+            # 1x (1080p) screen automatically scales reserve down to 40px logical taskbar height.
             self.assertEqual(
                 explicit_dl.work_area(ScreenRect(0, 0, 1920, 1080)),
                 ScreenRect(0, 0, 1920, 1080 - desktop.DESKTOP_DOCK_LOGICAL_HEIGHT),
@@ -1309,7 +1452,7 @@ class QtileConfigTest(unittest.TestCase):
             mgr.screens[1].set_group(gh)
             mgr.screens[0].set_group(g2)
 
-            # 1. Maximizing on a DesktopLayout group clamps height above effective reserve (46 on 1080p).
+            # 1. Maximizing on a DesktopLayout group clamps height above effective reserve (40 on 1080p).
             class _DeskFakeWindow(FakeWindow):
                 @property
                 def minimized(self):
@@ -1748,6 +1891,291 @@ class QtileConfigTest(unittest.TestCase):
             finally:
                 mgr.windows_map.pop(9998, None)
 
+    def test_desktop_layout_keeps_wecom_overlay_popups_above_main_and_dock(self):
+        from libqtile.backend.base import Static as QtileStatic
+        from libqtile.backend.base.window import FloatStates
+
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            g2 = mgr.groups_map["2"]
+            g2.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g2)
+            g2.floating_layout = config.floating_layout
+            mgr.screens[1].set_group(mgr.groups_map["h"])
+            mgr.screens[0].set_group(g2)
+
+            order = []
+
+            class _FakeStatic(QtileStatic):
+                wid = 9997
+
+                def bring_to_front(self):
+                    order.append("dock")
+
+                def hide(self):
+                    self.hidden = True
+
+                def unhide(self):
+                    self.hidden = False
+
+                def kill(self):
+                    pass
+
+                def place(self, *a, **kw):
+                    pass
+
+            static_dock = object.__new__(_FakeStatic)
+            static_dock.name = "quickshell"
+            static_dock.screen = mgr.screens[0]
+            static_dock.hidden = False
+            mgr.windows_map[9997] = static_dock
+
+            wecom = FakeWindow(mgr, wid=851, group="2", name="企业微信")
+            wecom.floating = True
+            wecom.get_wm_class = lambda: ("WeCom", "wecom")
+            wecom.get_wm_type = lambda: "normal"
+            wecom.hints = {"input": 1}
+            wecom._amos_focus = mock.Mock()
+            wecom.bring_to_front = mock.Mock(side_effect=lambda: order.append("wecom"))
+
+            toast = FakeWindow(mgr, wid=852, group="2", name="企业微信")
+            toast.floating = True
+            toast.get_wm_class = lambda: ("WeCom", "wecom")
+            toast.get_wm_type = lambda: "normal"
+            toast.hints = {"input": 0}
+            toast.window.get_net_wm_state = lambda: [
+                "_NET_WM_STATE_ABOVE",
+                "_NET_WM_STATE_STAYS_ON_TOP",
+            ]
+            toast.bring_to_front = mock.Mock(side_effect=lambda: order.append("toast"))
+
+            shell_win = FakeWindow(mgr, wid=853, group="2", name="urxvt_scratchpad")
+            shell_win.floating = True
+            shell_win.kept_above = True
+            shell_win.get_wm_class = lambda: ("kitty", "kitty")
+            shell_win.get_wm_type = lambda: "normal"
+            shell_win.hints = {"input": 1}
+            shell_win.bring_to_front = mock.Mock(side_effect=lambda: order.append("shell"))
+
+            try:
+                # 1. Focusing WeCom main raises main, then dock, then toast, then exempt.
+                g2.current_window = wecom
+                patches.new_focus(wecom, warp=False)
+                self.assertEqual(order, ["wecom", "dock", "toast", "shell"])
+
+                # 2. Cycling windows on DesktopLayout also keeps toast above main and dock.
+                order.clear()
+                g2.focus = mock.Mock(
+                    side_effect=lambda w, warp=True: setattr(g2, "current_window", w)
+                )
+                desktop.cycle_desktop_group(g2, "next")
+                self.assertEqual(order, ["wecom", "dock", "toast", "shell"])
+
+                # 3. Unhiding the Static dock keeps toast above dock and exempt above toast.
+                order.clear()
+                static_dock.hidden = True
+                dock_state = desktop.build_desktop_dock_state(mgr)
+                desktop._sync_static_dock_windows(mgr, dock_state)
+                self.assertEqual(order, ["dock", "toast", "shell"])
+
+                # 4. Hidden overlays and screens with a fullscreen window skip overlay raising.
+                order.clear()
+                toast.hidden = True
+                patches.new_focus(wecom, warp=False)
+                self.assertEqual(order, ["wecom", "dock", "shell"])
+
+                order.clear()
+                toast.hidden = False
+                wecom._float_state = FloatStates.FULLSCREEN
+                desktop.raise_static_docks(mgr)
+                self.assertEqual(order, ["dock", "shell"])
+
+                # 5. Even without a Static dock, overlays still re-raise above normal windows.
+                order.clear()
+                wecom._float_state = FloatStates.FLOATING
+                mgr.windows_map.pop(9997, None)
+                patches.new_focus(wecom, warp=False)
+                self.assertEqual(order, ["wecom", "toast", "shell"])
+
+                # 6. On a real Qtile manager, raise_window_below_dock stacks directly below the
+                #    visible dock via ConfigureWindow(sibling, Below) without restacking the dock.
+                order.clear()
+                import xcffib.xproto as xproto
+
+                mgr.windows_map[9997] = static_dock
+                cfg_calls = []
+                wecom.window.configure = mock.Mock(
+                    side_effect=lambda **kw: cfg_calls.append(kw)
+                )
+                with mock.patch.object(desktop, "Qtile", type(mgr)):
+                    desktop.raise_window_below_dock(mgr, wecom)
+                self.assertEqual(
+                    cfg_calls, [{"sibling": 9997, "stackmode": xproto.StackMode.Below}]
+                )
+                self.assertNotIn("dock", order)
+                self.assertEqual(order, ["toast", "shell"])
+            finally:
+                mgr.windows_map.pop(9997, None)
+
+    def test_dock_visibility_follows_ewmh_taskbar_rules(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+
+            g2 = mgr.groups_map["2"]
+            mgr.screens[1].set_group(mgr.groups_map["h"])
+            mgr.screens[0].set_group(g2)
+
+            def make_win(wid, name, wm_class, wm_type="normal", states=(), hints=None, parent=None):
+                win = FakeWindow(mgr, wid=wid, group="2", name=name)
+                win.get_wm_class = lambda: wm_class
+                win.get_wm_type = lambda: wm_type
+                win.window.get_net_wm_state = lambda: list(states)
+                win.hints = {} if hints is None else dict(hints)
+                win.is_transient_for = lambda: parent
+                return win
+
+            # Shown: normal apps, omitted input hint (Chrome), standalone dialog, interactive PiP.
+            meeting = make_win(861, "项目复盘", ("libwemeet.so", "libwemeet.so"), hints={"input": 1})
+            chrome = make_win(862, "Docs", ("google-chrome", "Google-chrome"), hints={})
+            standalone_dlg = make_win(863, "首选项", ("WeCom", "wecom"), wm_type="dialog")
+            pinned_pip = make_win(
+                864,
+                "会议画中画",
+                ("libwemeet.so", "libwemeet.so"),
+                states=("_NET_WM_STATE_STAYS_ON_TOP",),
+                hints={"input": 1},
+            )
+
+            # Hidden: utility (EmojiFloatWnd), toolbar/splash/notification, SKIP_TASKBAR,
+            # non-focusable passive overlay (any app), and transient child dialog.
+            emoji = make_win(
+                865, "EmojiFloatWnd", ("libwemeet.so", "libwemeet.so"),
+                wm_type="utility", hints={"input": 1},
+            )
+            toolbar = make_win(
+                866, "Tools", ("gimp", "Gimp"), wm_type="toolbar", hints={"input": 1},
+            )
+            splash = make_win(867, "Loading", ("app", "App"), wm_type="splash", hints={"input": 1})
+            skip_tb = make_win(
+                868, "Mini", ("app", "App"),
+                states=("_NET_WM_STATE_SKIP_TASKBAR",), hints={"input": 1},
+            )
+            passive_osd = make_win(869, "OSD", ("osd", "OSD"), hints={"input": 0})
+            child_dlg = make_win(
+                870, "保存文件", ("google-chrome", "Google-chrome"),
+                wm_type="dialog", hints={"input": 1}, parent=chrome,
+            )
+
+            for shown in (meeting, chrome, standalone_dlg, pinned_pip):
+                self.assertTrue(desktop.is_dock_visible_window(shown), shown.name)
+            for hidden in (emoji, toolbar, splash, skip_tb, passive_osd, child_dlg):
+                self.assertFalse(desktop.is_dock_visible_window(hidden), hidden.name)
+
+            # EmojiFloatWnd stays matched as part of the WeCom/meeting suite (not map-blocked).
+            self.assertTrue(desktop.WECOM_MATCH.compare(emoji))
+
+            # Focusing a transient child dialog keeps its parent taskbar button focused.
+            g2.current_window = child_dlg
+            dock_state = desktop.build_desktop_dock_state(mgr)
+            entries = dock_state["screens"][0]["windows"]
+            self.assertEqual([w["wid"] for w in entries], [861, 862, 863, 864])
+            focused_wids = [w["wid"] for w in entries if w["focused"]]
+            self.assertEqual(focused_wids, [862])
+
+    def test_ewmh_win11_alttab_integration_no_key_conflict_skip_taskbar_and_restore(self):
+        from libqtile.backend.base.window import FloatStates
+
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            # 1. Qtile leaves Alt+Tab / Alt+Shift+Tab unbound for native win11-alttab daemon.
+            alt_tabs = [
+                (tuple(sorted(k.modifiers)), k.key)
+                for k in config.keys
+                if k.key == "Tab" and "mod1" in k.modifiers
+            ]
+            self.assertEqual(alt_tabs, [])
+
+            # 2. sync_skip_taskbar_hint tags non-standard windows with _NET_WM_STATE_SKIP_TASKBAR.
+            skip_atom = 4242
+            active_atom = 9001
+            mgr.core.conn = SimpleNamespace(
+                atoms={
+                    "_NET_WM_STATE_SKIP_TASKBAR": skip_atom,
+                    "_NET_ACTIVE_WINDOW": active_atom,
+                },
+                flush=mock.Mock(),
+            )
+
+            def make_win(wid, name, wm_class, wm_type="normal", hints=None, parent=None):
+                win = FakeWindow(mgr, wid=wid, group="2", name=name)
+                win.get_wm_class = lambda: wm_class
+                win.get_wm_type = lambda: wm_type
+                win.hints = {"input": 1} if hints is None else dict(hints)
+                win.is_transient_for = lambda: parent
+                win._props = {"_NET_WM_STATE": []}
+                win.window.get_property = lambda prop, *_a, **_kw: list(win._props.get(prop, []))
+                win.window.set_property = (
+                    lambda prop, vals: win._props.__setitem__(prop, list(vals))
+                )
+                win.bring_to_front = mock.Mock()
+                win.enable_floating = mock.Mock()
+                win._reconfigure_floating = mock.Mock(
+                    side_effect=lambda *a, new_float_state=FloatStates.FLOATING, **kw: (
+                        setattr(win, "_float_state", new_float_state),
+                        setattr(win, "minimized", new_float_state == FloatStates.MINIMIZED),
+                        setattr(win, "hidden", new_float_state == FloatStates.MINIMIZED),
+                    )
+                )
+                return win
+
+            g2 = mgr.groups_map["2"]
+            g2.focus = mock.Mock(side_effect=lambda w, warp=True: setattr(g2, "current_window", w))
+            mgr.screens[1].set_group(mgr.groups_map["h"])
+            mgr.screens[0].set_group(g2)
+
+            wecom = make_win(901, "企业微信", ("WeCom", "wecom"))
+            meeting = make_win(902, "项目复盘", ("libwemeet.so", "libwemeet.so"))
+            meeting._float_state = FloatStates.MINIMIZED
+            meeting.minimized = True
+            meeting.hidden = True
+            emoji = make_win(
+                903, "EmojiFloatWnd", ("libwemeet.so", "libwemeet.so"), wm_type="utility"
+            )
+            toast = make_win(904, "Toast", ("WeCom", "wecom"), hints={"input": 0})
+            child_dlg = make_win(905, "保存", ("WeCom", "wecom"), wm_type="dialog", parent=wecom)
+
+            self.assertFalse(desktop.sync_skip_taskbar_hint(wecom))
+            self.assertNotIn(skip_atom, wecom._props["_NET_WM_STATE"])
+            for aux in (emoji, toast, child_dlg):
+                self.assertTrue(desktop.sync_skip_taskbar_hint(aux), aux.name)
+                self.assertIn(skip_atom, aux._props["_NET_WM_STATE"], aux.name)
+                # Idempotent on repeated calls.
+                self.assertFalse(desktop.sync_skip_taskbar_hint(aux), aux.name)
+
+            # 3. EWMH _NET_ACTIVE_WINDOW with source=2 (from alttab) restores minimized window.
+            ev = SimpleNamespace(
+                type=active_atom,
+                data=SimpleNamespace(data32=[2, 0, 0, 0, 0]),
+            )
+            meeting._amos_handle_ClientMessage = mock.Mock()
+            patches.new_handle_ClientMessage(meeting, ev)
+            self.assertFalse(meeting.minimized)
+            self.assertFalse(meeting.hidden)
+            self.assertIs(g2.current_window, meeting)
+            meeting._amos_handle_ClientMessage.assert_not_called()
+
     def test_urgent_state_sync_and_dock_clearing(self):
         from libqtile import hook
         from libqtile.backend.x11.window import _Window
@@ -1878,6 +2306,1124 @@ class QtileConfigTest(unittest.TestCase):
             finally:
                 mgr.windows_map.pop(901, None)
                 mgr.windows_map.pop(902, None)
+
+    def test_tray_activation_token_honors_sni_click_and_blocks_background_theft(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            fixture.manager.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+            mgr = fixture.manager
+
+            gh = mgr.groups_map["h"]
+            g2 = mgr.groups_map["2"]
+            g2.focus = mock.Mock(side_effect=lambda w, warp=True: setattr(g2, "current_window", w))
+            mgr.screens[0].set_group(gh)
+            if len(mgr.screens) > 1:
+                mgr.screens[1].set_group(mgr.groups_map["f"])
+            mgr.current_screen = mgr.screens[0]
+
+            wecom = FakeWindow(mgr, wid=951, group="2", name="企业微信")
+            wecom.floating = True
+            wecom.get_wm_class = lambda: ("WeCom", "wecom")
+            wecom._amos_handle_ClientMessage = mock.Mock()
+            mgr.windows_map[951] = wecom
+
+            mgr.core.conn = SimpleNamespace(
+                atoms={"_NET_ACTIVE_WINDOW": 99, "_NET_WM_MOVERESIZE": 10, "WM_CHANGE_STATE": 11, "_NET_WM_STATE": 12},
+                flush=mock.Mock(),
+            )
+            ev_active = SimpleNamespace(type=99, data=SimpleNamespace(data32=[1, 0, 0, 0, 0]))
+
+            # 1. Unprompted background _NET_ACTIVE_WINDOW (source=1) does NOT switch groups;
+            #    it delegates to native Qtile urgent handling and records blocked activation.
+            patches.new_handle_ClientMessage(wecom, ev_active)
+            self.assertIs(mgr.screens[0].group, gh)
+            wecom._amos_handle_ClientMessage.assert_called_once_with(ev_active)
+
+            # 2. If arm_activation arrives right after (within 150ms race window), it activates immediately.
+            res = desktop.desktop_dock_action(mgr, "arm_activation", 0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res.get("activated"), 951)
+            self.assertIs(mgr.screens[0].group, g2)
+            self.assertIs(g2.current_window, wecom)
+
+            # 3. Normal order: arm_activation -> _NET_ACTIVE_WINDOW switches group and consumes token (single-use).
+            mgr.screens[0].set_group(gh)
+            wecom._amos_handle_ClientMessage.reset_mock()
+            desktop.desktop_dock_action(mgr, "arm_activation", 0)
+            patches.new_handle_ClientMessage(wecom, ev_active)
+            self.assertIs(mgr.screens[0].group, g2)
+            self.assertIs(g2.current_window, wecom)
+            wecom._amos_handle_ClientMessage.assert_not_called()
+
+            # 4. Token was consumed — a subsequent unprompted request is blocked again.
+            mgr.screens[0].set_group(gh)
+            patches.new_handle_ClientMessage(wecom, ev_active)
+            self.assertIs(mgr.screens[0].group, gh)
+            wecom._amos_handle_ClientMessage.assert_called_once_with(ev_active)
+
+            # 5. activate_sni_pid bridges Qt5 QXcbWindow::requestActivateWindow() skipping
+            #    _NET_ACTIVE_WINDOW on unmapped (off-screen) windows via generic PID matching.
+            wecom.get_pid = lambda: 762237
+            mgr.screens[0].set_group(gh)
+            res = desktop.desktop_dock_action(mgr, "activate_sni_pid", 762237)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res.get("activated"), 951)
+            self.assertIs(mgr.screens[0].group, g2)
+            self.assertIs(g2.current_window, wecom)
+
+            # 6. Unknown PID (e.g. closed-to-tray app with 0 windows) falls back to arming token,
+            #    which is then consumed by ConfigureRequest(StackMode=Above).
+            import xcffib.xproto as xp
+            mgr.screens[0].set_group(gh)
+            res_unknown = desktop.desktop_dock_action(mgr, "activate_sni_pid", 999999)
+            self.assertEqual(res_unknown, {"ok": True, "action": "arm_activation"})
+            ev_raise = SimpleNamespace(
+                value_mask=xp.ConfigWindow.StackMode,
+                stack_mode=xp.StackMode.Above,
+                x=0, y=0, width=100, height=100,
+            )
+            patches.new_handle_ConfigureRequest(wecom, ev_raise)
+            self.assertIs(mgr.screens[0].group, g2)
+            self.assertIs(g2.current_window, wecom)
+
+            # 7. Unscoped or different-PID tray token must NOT wake a hidden ScratchPad window (e.g. iOA),
+            #    while a matching-PID SNI click may still wake it.
+            sp = mgr.groups_map["scratchpad"]
+            ioa = FakeWindow(mgr, wid=952, group="scratchpad", name="iOA")
+            ioa.floating = True
+            ioa.get_wm_class = lambda: ("iOALinux", "iOALinux")
+            ioa.get_pid = lambda: 424242
+            ioa.activate = mock.Mock(return_value=True)
+            ioa._amos_handle_ConfigureRequest = mock.Mock()
+            mgr.windows_map[952] = ioa
+
+            mgr.screens[0].set_group(gh)
+            # Another app's tray click arms token with PID 999999.
+            desktop.desktop_dock_action(mgr, "activate_sni_pid", 999999)
+            patches.new_handle_ConfigureRequest(ioa, ev_raise)
+            ioa.activate.assert_not_called()
+            # Generic arm_activation (no PID) also does not wake a hidden ScratchPad window.
+            desktop.desktop_dock_action(mgr, "arm_activation", 0)
+            patches.new_handle_ConfigureRequest(ioa, ev_raise)
+            ioa.activate.assert_not_called()
+            # Clicking iOA's own SNI icon (matching PID) does allow it to consume the token.
+            desktop.desktop_dock_action(mgr, "activate_sni_pid", 424242)
+            patches.new_handle_ConfigureRequest(ioa, ev_raise)
+            ioa.activate.assert_called_once()
+
+    def test_wecom_offscreen_restore_and_override_redirect_popups_do_not_leak_workspaces(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+            runtime = fixture.module("runtime")
+            from libqtile.backend.x11.window import NormalState
+
+            g2 = mgr.groups_map["2"]
+            gf = mgr.groups_map["f"]
+            mgr.screens[0].set_group(g2)
+            if len(mgr.screens) > 1:
+                mgr.screens[1].set_group(mgr.groups_map["h"])
+            mgr.current_screen = mgr.screens[0]
+
+            # 1. WM_CHANGE_STATE(NormalState) on an off-screen DesktopLayout window must NOT unhide or raise it.
+            g2.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g2)
+            popup = FakeWindow(mgr, wid=961, group="2", name="群公告")
+            popup.floating = True
+            from libqtile.backend.base.window import FloatStates
+            popup._float_state = FloatStates.MINIMIZED
+            popup.hidden = True
+            popup.get_wm_class = lambda: ("WeCom", "wecom")
+            popup.unhide = mock.Mock(side_effect=lambda: setattr(popup, "hidden", False))
+            popup.bring_to_front = mock.Mock()
+            popup._amos_handle_ClientMessage = mock.Mock()
+            g2.focus = mock.Mock()
+            mgr.windows_map[961] = popup
+
+            # Switch away from group "2" to group "f".
+            mgr.screens[0].set_group(gf)
+            self.assertIsNone(g2.screen)
+
+            mgr.core.conn = SimpleNamespace(
+                atoms={
+                    "_NET_ACTIVE_WINDOW": 99,
+                    "_NET_WM_MOVERESIZE": 10,
+                    "WM_CHANGE_STATE": 11,
+                    "_NET_WM_STATE": 12,
+                },
+                flush=mock.Mock(),
+            )
+            ev_normal = SimpleNamespace(type=11, data=SimpleNamespace(data32=[NormalState, 0, 0, 0, 0]))
+            patches.new_handle_ClientMessage(popup, ev_normal)
+            self.assertFalse(popup.minimized)
+            self.assertTrue(popup.hidden)
+            popup.unhide.assert_not_called()
+            popup.bring_to_front.assert_not_called()
+            g2.focus.assert_not_called()
+
+            # 2. Non-tooltip override-redirect WeCom popup (e.g. Qt::Popup / utility) is swept on hide/setgroup,
+            #    while dunst/system notifications remain untouched.
+            import xcffib.xproto as xp
+            unmapped = []
+            raised_huds = []
+            xwin_props = {
+                0x4801749: {
+                    "_NET_WM_WINDOW_TYPE": [20],  # _NET_WM_WINDOW_TYPE_UTILITY
+                    "WM_CLASS": "WeCom\0wecom",
+                    "_NET_WM_PID": [6646],
+                },
+                0x7000002: {
+                    "_NET_WM_WINDOW_TYPE": [21],  # _NET_WM_WINDOW_TYPE_NOTIFICATION
+                    "WM_CLASS": "WeCom\0wecom",
+                    "_NET_WM_PID": [6646],
+                },
+                0x8C02F5D: {
+                    "_NET_WM_WINDOW_TYPE": [20],  # _NET_WM_WINDOW_TYPE_UTILITY (screen-share bar)
+                    "WM_CLASS": "libwemeet.so\0libwemeet.so",
+                    "_NET_WM_PID": [2022907],
+                },
+                0x8C02F5F: {
+                    "_NET_WM_WINDOW_TYPE": [24],  # _NET_WM_WINDOW_TYPE_NORMAL (screen-share border)
+                    "WM_CLASS": "libwemeet.so\0libwemeet.so",
+                    "_NET_WM_PID": [2022907],
+                },
+                0x8C02F61: {
+                    "_NET_WM_WINDOW_TYPE": [11],  # _NET_WM_WINDOW_TYPE_TOOLTIP (real hover tooltip)
+                    "WM_CLASS": "libwemeet.so\0libwemeet.so",
+                    "_NET_WM_PID": [2022907],
+                },
+                0x8C02F63: {
+                    "_NET_WM_WINDOW_TYPE": [25],  # _NET_WM_WINDOW_TYPE_POPUP_MENU (ephemeral menu)
+                    "WM_CLASS": "libwemeet.so\0libwemeet.so",
+                    "_NET_WM_PID": [2022907],
+                },
+                popup.wid: {"_NET_WM_PID": [6646]},
+            }
+            xwin_attrs = {
+                0x4801749: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+                0x7000002: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+                0x8C02F5D: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+                0x8C02F5F: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+                0x8C02F61: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+                0x8C02F63: SimpleNamespace(override_redirect=True, map_state=xp.MapState.Viewable),
+            }
+
+            class FakeXWin:
+                def __init__(self, conn, wid):
+                    self.conn = conn
+                    self.wid = wid
+
+                def get_property(self, prop, prop_type=None, unpack=None):
+                    val = xwin_props.get(self.wid, {}).get(prop)
+                    if val is None:
+                        return [] if unpack is int else None
+                    return val
+
+                def get_attributes(self):
+                    return xwin_attrs.get(self.wid)
+
+                def unmap(self):
+                    unmapped.append(self.wid)
+
+                def configure(self, **kwargs):
+                    raised_huds.append((self.wid, kwargs.get("stackmode")))
+
+            raw = SimpleNamespace(
+                core=SimpleNamespace(
+                    QueryTree=lambda _r: SimpleNamespace(
+                        reply=lambda: SimpleNamespace(children=list(xwin_attrs.keys()))
+                    ),
+                    UnmapWindowUnchecked=lambda wid: unmapped.append(wid),
+                ),
+                get_setup=lambda: SimpleNamespace(resource_id_mask=0x1FFFFF),
+            )
+            conn = SimpleNamespace(
+                atoms={
+                    "_NET_WM_WINDOW_TYPE": 10,
+                    "_NET_WM_WINDOW_TYPE_TOOLTIP": 11,
+                    "_NET_WM_WINDOW_TYPE_UTILITY": 20,
+                    "_NET_WM_WINDOW_TYPE_NOTIFICATION": 21,
+                    "_NET_WM_WINDOW_TYPE_DOCK": 22,
+                    "_NET_WM_WINDOW_TYPE_DESKTOP": 23,
+                    "_NET_WM_WINDOW_TYPE_NORMAL": 24,
+                    "_NET_WM_WINDOW_TYPE_POPUP_MENU": 25,
+                    "WM_TRANSIENT_FOR": 14,
+                    "WM_CLIENT_LEADER": 15,
+                    "_NET_WM_PID": 16,
+                    "WM_CLIENT_MACHINE": 17,
+                    "WM_CLASS": 18,
+                },
+                conn=raw,
+            )
+            popup.window = FakeXWin(conn, popup.wid)
+            meeting_win = FakeWindow(mgr, wid=0x8C010BB, group="2", name="快速会议")
+            meeting_win.hidden = True
+            meeting_win.window = FakeXWin(conn, meeting_win.wid)
+            xwin_props[meeting_win.wid] = {"_NET_WM_PID": [2022907]}
+            mgr.windows_map[meeting_win.wid] = meeting_win
+            mgr.core = SimpleNamespace(name="x11", _root=SimpleNamespace(wid=0x100), conn=conn, qtile=mgr)
+            with mock.patch.object(patches, "XWindow", FakeXWin):
+                owner_popup = patches.read_tooltip_owner(conn, 0x4801749)
+                owner_notif = patches.read_tooltip_owner(conn, 0x7000002)
+                owner_share_bar = patches.read_tooltip_owner(conn, 0x8C02F5D)
+                owner_share_border = patches.read_tooltip_owner(conn, 0x8C02F5F)
+                owner_meeting_tip = patches.read_tooltip_owner(conn, 0x8C02F61)
+                self.assertIsNotNone(owner_popup)
+                self.assertEqual(owner_popup["pid"], 6646)
+                self.assertIsNone(owner_notif)
+                # Tencent Meeting screen-sharing HUDs (override-redirect UTILITY/NORMAL) must
+                # never be tracked or swept when switching away from group "2", whereas genuine
+                # _NET_WM_WINDOW_TYPE_TOOLTIP windows from libwemeet.so are still swept.
+                self.assertIsNone(owner_share_bar)
+                self.assertIsNone(owner_share_border)
+                self.assertIsNotNone(owner_meeting_tip)
+                self.assertEqual(owner_meeting_tip["pid"], 2022907)
+                runtime.get_state(mgr)["unmanaged_tooltips"] = {}
+                runtime.get_state(mgr)["unmanaged_meeting_huds"] = []
+                patches.handle_map_notify(
+                    mgr.core, SimpleNamespace(window=0x8C02F5F, override_redirect=True)
+                )
+                patches.handle_map_notify(
+                    mgr.core, SimpleNamespace(window=0x8C02F5D, override_redirect=True)
+                )
+                self.assertEqual(unmapped, [])
+                self.assertEqual(runtime.get_state(mgr)["unmanaged_tooltips"], {})
+                self.assertEqual(
+                    runtime.get_state(mgr)["unmanaged_meeting_huds"], [0x8C02F5F, 0x8C02F5D]
+                )
+                # raise_static_docks keeps active meeting HUDs above taskbar & maximized windows.
+                desktop.raise_static_docks(mgr)
+                self.assertEqual(
+                    raised_huds,
+                    [(0x8C02F5F, xp.StackMode.Above), (0x8C02F5D, xp.StackMode.Above)],
+                )
+                # Raising a window or switching to any other workspace (e.g. tiling group "f")
+                # keeps active meeting HUDs on top across workspaces.
+                raised_huds.clear()
+                other_win = FakeWindow(mgr, wid=0x6600010, group="f", name="Chrome")
+                other_win._amos_bring_to_front = mock.Mock()
+                other_win._amos_change_layer = mock.Mock()
+                patches.new_bring_to_front(other_win)
+                self.assertEqual(
+                    raised_huds,
+                    [(0x8C02F5F, xp.StackMode.Above), (0x8C02F5D, xp.StackMode.Above)],
+                )
+                raised_huds.clear()
+                patches.new_change_layer(other_win, up=False)
+                self.assertEqual(raised_huds, [])
+                patches.new_change_layer(other_win, up=True)
+                self.assertEqual(
+                    raised_huds,
+                    [(0x8C02F5F, xp.StackMode.Above), (0x8C02F5D, xp.StackMode.Above)],
+                )
+                raised_huds.clear()
+                scr0 = mgr.screens[0]
+                scr0.qtile = mgr
+                g_from = mgr.groups_map["2"]
+                g_to = mgr.groups_map["f"]
+                scr0.group = g_from
+                g_from.screen = scr0
+                g_to.screen = None
+                g_from.hide = mock.Mock(side_effect=lambda: setattr(g_from, "screen", None))
+                from libqtile.config import Screen as QtileScreen
+                with mock.patch.object(
+                    QtileScreen,
+                    "_amos_set_group",
+                    side_effect=lambda s, g, save_prev=True, warp=True: (
+                        setattr(g_from, "screen", None),
+                        setattr(s, "group", g),
+                        setattr(g, "screen", s),
+                    ),
+                    create=True,
+                ):
+                    patches.screen_set_group(scr0, g_to)
+                self.assertEqual(
+                    raised_huds,
+                    [(0x8C02F5F, xp.StackMode.Above), (0x8C02F5D, xp.StackMode.Above)],
+                )
+                # Reload seeding discovers viewable meeting HUDs in QueryTree order
+                # and excludes ephemeral popup menus; finish_reload re-seeds and raises them.
+                self.assertFalse(patches.is_unmanaged_meeting_hud(conn, 0x8C02F63))
+                runtime.get_state(mgr)["unmanaged_meeting_huds"].clear()
+                raised_huds.clear()
+                runtime.finish_reload(mgr)
+                self.assertEqual(
+                    runtime.get_state(mgr)["unmanaged_meeting_huds"], [0x8C02F5D, 0x8C02F5F]
+                )
+                self.assertEqual(
+                    raised_huds,
+                    [(0x8C02F5D, xp.StackMode.Above), (0x8C02F5F, xp.StackMode.Above)],
+                )
+                # UnmapNotify removes meeting HUDs cleanly (X11 also emits UnmapNotify before Destroy).
+                from libqtile.backend.x11 import core as x11_core
+                with mock.patch.object(
+                    x11_core.Core, "_amos_handle_unmap_notify", mock.Mock(), create=True
+                ):
+                    patches.handle_unmap_notify(mgr.core, SimpleNamespace(window=0x8C02F5D))
+                    self.assertEqual(runtime.get_state(mgr)["unmanaged_meeting_huds"], [0x8C02F5F])
+                    patches.handle_unmap_notify(mgr.core, SimpleNamespace(window=0x8C02F5F))
+                    self.assertEqual(runtime.get_state(mgr)["unmanaged_meeting_huds"], [])
+                runtime.get_state(mgr)["unmanaged_tooltips"] = {
+                    0x4801749: owner_popup,
+                    0x8C02F61: owner_meeting_tip,
+                }
+                patches.sweep_orphaned_tooltips(mgr)
+                self.assertEqual(unmapped, [0x4801749, 0x8C02F61])
+            mgr.windows_map.pop(meeting_win.wid, None)
+
+            # 3. matches_app_suite routes any /opt/UniWecom/ helper window to group "2" by exe prefix.
+            wecom_helper = SimpleNamespace(
+                name="helper", get_wm_class=lambda: ("wwmpapp", "wwmpapp"), get_pid=lambda: 7777
+            )
+            with mock.patch.object(desktop, "_window_exe", return_value="/opt/UniWecom/bin/wwmpapp"):
+                self.assertTrue(
+                    desktop.matches_app_suite(wecom_helper, desktop.WECOM_CLASSES, desktop.WECOM_EXE_PREFIX)
+                )
+
+            # 4. reconcile_current_screen tolerates screens without a `group` attribute.
+            ghost_screen = SimpleNamespace(index=99)
+            real_screen = mgr.screens[0]
+            mgr.screens = [real_screen, ghost_screen]
+            mgr.current_screen = ghost_screen
+            for grp in mgr.groups:
+                if not hasattr(grp, "hide"):
+                    grp.hide = mock.Mock(side_effect=lambda g=grp: setattr(g, "screen", None))
+                if not hasattr(grp, "focus"):
+                    grp.focus = mock.Mock()
+            runtime.reconcile_current_screen(mgr)
+            self.assertIs(mgr.current_screen, real_screen)
+
+            # 5. Screen.set_group still hides old_group even if native set_group raises midway.
+            old_g = mgr.groups_map["2"]
+            new_g = mgr.groups_map["f"]
+            real_screen.group = old_g
+            old_g.screen = real_screen
+            new_g.screen = None
+            old_g.hide = mock.Mock(side_effect=lambda: setattr(old_g, "screen", None))
+            def broken_set_group(scr, grp, save_prev=True, warp=True):
+                scr.group = grp
+                grp.screen = scr
+                raise ValueError("simulated raise_children failure")
+            from libqtile.config import Screen
+            with mock.patch.object(Screen, "_amos_set_group", broken_set_group):
+                with self.assertRaises(ValueError):
+                    patches.screen_set_group(real_screen, new_g)
+            old_g.hide.assert_called_once()
+            self.assertIsNone(old_g.screen)
+
+            # 6. new_raise_children skips root.query_tree() for 0 or 1 transient child and only
+            #    inspects windows in the same group.
+            query_tree = mock.Mock(return_value=[971, 972, 973])
+            mgr.core = SimpleNamespace(name="x11", _root=SimpleNamespace(query_tree=query_tree))
+            parent = FakeWindow(mgr, wid=971, group="2", name="parent")
+            parent.window = SimpleNamespace(wid=971, get_wm_transient_for=lambda: None)
+            other_group_win = FakeWindow(mgr, wid=974, group="f", name="other")
+            other_group_transient = mock.Mock(return_value=971)
+            other_group_win.window = SimpleNamespace(wid=974, get_wm_transient_for=other_group_transient)
+            mgr.windows_map = {971: parent, 974: other_group_win}
+
+            patches.new_raise_children(parent)
+            query_tree.assert_not_called()
+            other_group_transient.assert_not_called()
+
+            child1_cfg = mock.Mock()
+            child1 = FakeWindow(mgr, wid=972, group="2", name="child1")
+            child1.window = SimpleNamespace(wid=972, get_wm_transient_for=lambda: 971, configure=child1_cfg)
+            mgr.windows_map[972] = child1
+            patches.new_raise_children(parent)
+            query_tree.assert_not_called()
+            child1_cfg.assert_called_once()
+
+            # 7. screen_set_group batches sweep/sync/publish to run once after native set_group.
+            old_g2 = mgr.groups_map["2"]
+            new_g2 = mgr.groups_map["f"]
+            real_screen.group = old_g2
+            old_g2.screen = real_screen
+            new_g2.screen = None
+            real_screen.qtile = mgr
+            mid_depth = []
+
+            def fake_native_set_group(scr, grp, save_prev=True, warp=True):
+                mid_depth.append(getattr(mgr, "_amos_switching_group_depth", 0))
+                scr.group = grp
+                grp.screen = scr
+                old_g2.screen = None
+                desktop.publish_desktop_dock(mgr)
+                runtime.sync_esc_close(mgr)
+
+            with mock.patch.object(Screen, "_amos_set_group", fake_native_set_group), \
+                    mock.patch.object(desktop, "publish_desktop_dock", wraps=desktop.publish_desktop_dock) as pub_mock, \
+                    mock.patch.object(patches, "sweep_orphaned_tooltips") as sweep_mock:
+                patches.screen_set_group(real_screen, new_g2)
+            self.assertEqual(mid_depth, [1])
+            self.assertEqual(getattr(mgr, "_amos_switching_group_depth", 0), 0)
+            self.assertEqual(sweep_mock.call_count, 1)
+            # Called once mid-switch (short-circuited) and once at depth==0 after switch.
+            self.assertEqual(pub_mock.call_count, 2)
+
+    def test_maximized_and_fullscreen_windows_refit_on_screen_switch_and_configure_request(self):
+        import xcffib.xproto as xproto
+        from libqtile.backend.base.window import FloatStates
+        from libqtile.config import ScreenRect
+        from libqtile.layout.floating import Floating
+
+        with OfflineQtile() as fixture:
+            config = fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            g4 = mgr.groups_map["4"]
+            g4.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g4)
+            g4.floating_layout = config.floating_layout
+            scr = mgr.screens[0]
+            scr.x, scr.y, scr.width, scr.height = 0, 0, 3840, 2160
+            scr.dx, scr.dy, scr.dwidth, scr.dheight = 0, 0, 3840, 2080
+            scr.set_group(g4)
+
+            feishu = FakeWindow(mgr, wid=9901, group="4", name="飞书")
+            feishu.get_wm_class = lambda: ("feishu", "Feishu")
+            feishu.get_wm_type = lambda: "normal"
+            feishu.hints = {"input": 1, "min_width": 1001, "min_height": 801}
+            feishu.floating = True
+            feishu._float_state = FloatStates.MAXIMIZED
+            feishu.base_x, feishu.base_y, feishu.base_width, feishu.base_height = 602, 330, 1440, 960
+            feishu.saved_float_state = FloatStates.FLOATING
+            feishu.borderwidth = 0
+            feishu.bordercolor = "#000000"
+            feishu.update_state = mock.Mock()
+            placed = []
+            feishu.place = mock.Mock(
+                side_effect=lambda x, y, w, h, bw, bc, *a, **kw: (
+                    setattr(feishu, "x", x),
+                    setattr(feishu, "y", y),
+                    setattr(feishu, "width", w),
+                    setattr(feishu, "height", h),
+                    placed.append((x, y, w, h, bw)),
+                )
+            )
+
+            # 1. Maximized on a smaller monitor (1920x1040) -> switched to 4K (3840x2080):
+            #    floating_configure must re-fit to 3840x2080 while preserving saved base geometry.
+            feishu.x, feishu.y, feishu.width, feishu.height = 0, 0, 1920, 1040
+            feishu.float_x, feishu.float_y = None, None
+            with mock.patch.object(
+                Floating,
+                "_amos_configure",
+                side_effect=lambda _self, win, rect: placed.append((win.x, win.y, win.width, win.height, rect)),
+                create=True,
+            ):
+                patches.floating_configure(config.floating_layout, feishu, ScreenRect(0, 0, 3840, 2080))
+            self.assertEqual((feishu.x, feishu.y, feishu.width, feishu.height), (0, 0, 3840, 2080))
+            self.assertEqual((feishu.float_x, feishu.float_y), (0, 0))
+            self.assertEqual(
+                (feishu.base_x, feishu.base_y, feishu.base_width, feishu.base_height),
+                (602, 330, 1440, 960),
+            )
+
+            # 2. Maximized on extend bottom monitor (y=2160) -> switched to single monitor (y=0, 2560x1400):
+            #    floating_configure must re-origin and shrink to 2560x1400+0+0.
+            scr.x, scr.y, scr.width, scr.height = 0, 0, 2560, 1440
+            scr.dx, scr.dy, scr.dwidth, scr.dheight = 0, 0, 2560, 1400
+            feishu.x, feishu.y, feishu.width, feishu.height = 0, 2160, 3840, 2080
+            with mock.patch.object(Floating, "_amos_configure", mock.Mock(), create=True):
+                patches.floating_configure(config.floating_layout, feishu, ScreenRect(0, 0, 2560, 1400))
+            self.assertEqual((feishu.x, feishu.y, feishu.width, feishu.height), (0, 0, 2560, 1400))
+
+            # 3. Fullscreen window re-fits to full screen bounds (including bottom bar height).
+            scr.x, scr.y, scr.width, scr.height = 0, 0, 3840, 2160
+            scr.dx, scr.dy, scr.dwidth, scr.dheight = 0, 0, 3840, 2080
+            feishu._float_state = FloatStates.FULLSCREEN
+            feishu.x, feishu.y, feishu.width, feishu.height = 0, 0, 1920, 1080
+            with mock.patch.object(Floating, "_amos_configure", mock.Mock(), create=True):
+                patches.floating_configure(config.floating_layout, feishu, ScreenRect(0, 0, 3840, 2080))
+            self.assertEqual((feishu.x, feishu.y, feishu.width, feishu.height), (0, 0, 3840, 2160))
+
+            # 4. Client ConfigureRequest on a maximized window (e.g. Chromium/Feishu reacting to
+            #    XRandR screen change with smaller cached bounds or X/Y-only update) must NOT
+            #    unmaximize or clobber base_*; it enforces the exact maximized work area AND
+            #    emits a real h-1 -> h X11 ConfigureWindow nudge so Chromium's GeometryCache
+            #    repaints the full maximized surface.
+            feishu._float_state = FloatStates.MAXIMIZED
+            feishu.x, feishu.y, feishu.width, feishu.height = 0, 0, 1920, 1040
+            feishu.hidden = False
+            x11_cfgs = []
+            feishu.window.configure = mock.Mock(side_effect=lambda **kw: x11_cfgs.append(kw))
+            feishu.send_configure_notify = mock.Mock()
+            pending_timers = []
+            def _fake_call_later(delay, fn):
+                handle = mock.Mock()
+                pending_timers.append((delay, fn, handle))
+                return handle
+            mgr.call_later = _fake_call_later
+            placed.clear()
+            cw = xproto.ConfigWindow
+            ev_resize = SimpleNamespace(
+                value_mask=cw.X | cw.Y | cw.Width | cw.Height,
+                x=602,
+                y=330,
+                width=1440,
+                height=960,
+            )
+            with mock.patch.object(desktop, "sync_ewmh_maximized_state") as sync_max:
+                patches.new_handle_ConfigureRequest(feishu, ev_resize)
+            sync_max.assert_not_called()
+            self.assertTrue(feishu.maximized)
+            self.assertEqual(feishu._float_state, FloatStates.MAXIMIZED)
+            self.assertEqual((feishu.x, feishu.y, feishu.width, feishu.height), (0, 0, 3840, 2080))
+            self.assertEqual(
+                (feishu.base_x, feishu.base_y, feishu.base_width, feishu.base_height),
+                (602, 330, 1440, 960),
+            )
+            self.assertEqual(placed[-1], (0, 0, 3840, 2080, 0))
+            self.assertEqual(x11_cfgs, [{"x": 0, "y": 0, "width": 3840, "height": 2079}])
+            self.assertEqual(len(pending_timers), 1)
+            pending_timers.pop(0)[1]()
+            self.assertEqual(
+                x11_cfgs[-1],
+                {"x": 0, "y": 0, "width": 3840, "height": 2080},
+            )
+            feishu.send_configure_notify.assert_called_once_with(0, 0, 3840, 2080)
+
+            # 5. reconcile_maximized_after_screen_change nudges visible maximized windows
+            #    immediately and arms off-screen maximized windows until they are unhidden.
+            x11_cfgs.clear()
+            pending_timers.clear()
+            feishu.send_configure_notify.reset_mock()
+            patches.reconcile_maximized_after_screen_change(mgr)
+            self.assertEqual(x11_cfgs, [{"x": 0, "y": 0, "width": 3840, "height": 2079}])
+            self.assertEqual(len(pending_timers), 1)
+            pending_timers.pop(0)[1]()
+            self.assertEqual(x11_cfgs[-1], {"x": 0, "y": 0, "width": 3840, "height": 2080})
+
+            x11_cfgs.clear()
+            pending_timers.clear()
+            feishu.send_configure_notify.reset_mock()
+            g2 = mgr.groups_map["2"]
+            scr.set_group(g2)
+            feishu.hidden = True
+            patches.reconcile_maximized_after_screen_change(mgr)
+            self.assertTrue(getattr(feishu, "_amos_needs_resize_nudge", False))
+            self.assertEqual(x11_cfgs, [])
+
+            scr.set_group(g4)
+            def _fake_amos_configure(_self, win, _rect):
+                win.hidden = False
+            with mock.patch.object(Floating, "_amos_configure", side_effect=_fake_amos_configure, create=True):
+                patches.floating_configure(config.floating_layout, feishu, ScreenRect(0, 0, 3840, 2080))
+            self.assertFalse(getattr(feishu, "_amos_needs_resize_nudge", False))
+            self.assertEqual(x11_cfgs, [{"x": 0, "y": 0, "width": 3840, "height": 2079}])
+            self.assertEqual(len(pending_timers), 1)
+            # Cancelling via unmaximize prevents the pending restore callback from firing.
+            _delay, restore_fn, timer_handle = pending_timers.pop(0)
+            patches.cancel_window_resize_nudge(feishu)
+            timer_handle.cancel.assert_called_once()
+            restore_fn()
+            self.assertEqual(len(x11_cfgs), 1)
+
+            # 6. Once explicitly unmaximized (via _NET_WM_STATE ClientMessage), a follow-up
+            #    ConfigureRequest resizes normally and updates base_*.
+            feishu._float_state = FloatStates.FLOATING
+            ev_restored = SimpleNamespace(
+                value_mask=cw.X | cw.Y | cw.Width | cw.Height,
+                x=400,
+                y=200,
+                width=1600,
+                height=1000,
+            )
+            patches.new_handle_ConfigureRequest(feishu, ev_restored)
+            self.assertEqual((feishu.x, feishu.y, feishu.width, feishu.height), (400, 200, 1600, 1000))
+            self.assertEqual(
+                (feishu.base_x, feishu.base_y, feishu.base_width, feishu.base_height),
+                (400, 200, 1600, 1000),
+            )
+
+    def test_invalid_net_wm_state_atoms_and_orphan_group_window_cleanup(self):
+        import xcffib.xproto as xproto
+
+        with OfflineQtile() as fixture:
+            fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            # 1. new_get_net_wm_state skips 0 and AtomError-raising atom IDs.
+            class FakeAtoms(dict):
+                def get_name(self, atom):
+                    names = {
+                        101: "_NET_WM_STATE_ABOVE",
+                        102: "_NET_WM_STATE_MAXIMIZED_HORZ",
+                        103: "_NET_WM_STATE_FULLSCREEN",
+                    }
+                    if atom not in names:
+                        raise xproto.AtomError.__new__(xproto.AtomError)
+                    return names[atom]
+
+            fake_atoms = FakeAtoms({
+                "_NET_WM_STATE": 99,
+                "_NET_ACTIVE_WINDOW": 98,
+                "_NET_WM_MOVERESIZE": 97,
+                "WM_CHANGE_STATE": 96,
+            })
+            fake_xwin = SimpleNamespace(
+                conn=SimpleNamespace(atoms=fake_atoms),
+                get_property=lambda prop, typ=None, unpack=None: [101, 0, 999999, 102, 103],
+            )
+            states = patches.new_get_net_wm_state(fake_xwin)
+            self.assertEqual(
+                states,
+                ["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_MAXIMIZED_HORZ", "fullscreen"],
+            )
+
+            # 2. _NET_WM_STATE ClientMessage containing an invalid atom does NOT write it
+            #    onto the window property and still applies any valid companion atom.
+            g3 = mgr.groups_map["3"]
+            g3.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g3)
+            scr = mgr.screens[0]
+            scr.set_group(g3)
+            w = FakeWindow(mgr, wid=0x58000BC, group="3", name="wechat")
+            w.get_wm_class = lambda: ("wechat", "wechat")
+            w.get_wm_type = lambda: "normal"
+            w.hints = {"input": 1}
+            stored_states = [101, 888888]
+            w.window = SimpleNamespace(
+                wid=0x58000BC,
+                get_property=lambda prop, typ=None, unpack=None: list(stored_states),
+                set_property=lambda prop, val: stored_states.__setitem__(slice(None), list(val)),
+            )
+            w.update_state = mock.Mock()
+            w._amos_handle_ClientMessage = mock.Mock()
+            mgr.core = SimpleNamespace(conn=SimpleNamespace(atoms=fake_atoms))
+            ev = SimpleNamespace(
+                type=99,
+                data=SimpleNamespace(data32=[1, 102, 777777, 0, 0]),
+            )
+            patches.new_handle_ClientMessage(w, ev)
+            w._amos_handle_ClientMessage.assert_not_called()
+            self.assertEqual(set(stored_states), {101, 102})
+            w.update_state.assert_called_once()
+
+            # 3. Orphan window leaked into group.windows without windows_map entry is
+            #    hidden from dock state AND purged cleanly by _purge_orphan_group_window.
+            main_w = FakeWindow(mgr, wid=0x5800011, group="3", name="微信")
+            main_w.get_wm_class = lambda: ("wechat", "wechat")
+            main_w.get_wm_type = lambda: "normal"
+            main_w.hints = {"input": 1}
+
+            del mgr.windows_map[w.wid]
+            self.assertIn(w, g3.windows)
+            dock = desktop.build_desktop_dock_state(mgr)
+            self.assertEqual([entry["wid"] for entry in dock["screens"][0]["windows"]], [main_w.wid])
+
+            self.assertTrue(patches._purge_orphan_group_window(mgr, w.wid))
+            self.assertNotIn(w, g3.windows)
+            self.assertIsNone(w.group)
+
+            # 4. build_desktop_dock_state(excluding=...) omits a dying window while hooks
+            #    still see it inside group.windows / windows_map.
+            dock_ex = desktop.build_desktop_dock_state(mgr, excluding=main_w)
+            self.assertEqual(dock_ex["screens"][0]["windows"], [])
+
+            # 5. new_atom_get_name guards every libqtile AtomCache.get_name() caller
+            #    against atom <= 0 and AtomError without crashing, and _valid_x11_atom
+            #    treats its "" fallback as invalid.
+            fake_cache = SimpleNamespace(
+                _amos_get_name=fake_atoms.get_name,
+            )
+            self.assertEqual(patches.new_atom_get_name(fake_cache, 101), "_NET_WM_STATE_ABOVE")
+            self.assertEqual(patches.new_atom_get_name(fake_cache, 0), "")
+            self.assertEqual(patches.new_atom_get_name(fake_cache, 999999), "")
+            wrapped_atoms = SimpleNamespace(
+                get_name=lambda atom: patches.new_atom_get_name(fake_cache, atom)
+            )
+            self.assertTrue(patches._valid_x11_atom(wrapped_atoms, 101))
+            self.assertFalse(patches._valid_x11_atom(wrapped_atoms, 999999))
+            self.assertFalse(patches._valid_x11_atom(wrapped_atoms, 0))
+
+            # 6. new_window_init rolls back group membership if Window.__init__ aborts
+            #    mid-construction before qtile.manage() adds the window to windows_map.
+            leaked = SimpleNamespace(wid=0x58000FF, group=None)
+            def _failing_init(self_win, xwin, qtile_mgr):
+                self_win.wid = xwin.wid
+                self_win.group = g3
+                g3.windows.append(self_win)
+                raise xproto.WindowError.__new__(xproto.WindowError)
+            leaked._amos_window_init = lambda xwin, qtile_mgr: _failing_init(leaked, xwin, qtile_mgr)
+            with self.assertRaises(xproto.WindowError):
+                patches.new_window_init(leaked, SimpleNamespace(wid=0x58000FF), mgr)
+            self.assertNotIn(leaked, g3.windows)
+            self.assertIsNone(leaked.group)
+
+            # 7. new_place clamps zero/negative dimensions to >= 1 to avoid X11 BadValue.
+            place_calls = []
+            dummy_win = SimpleNamespace(
+                _place=lambda x, y, w, h, bw, bc, **kw: place_calls.append((x, y, w, h, bw)),
+            )
+            patches.new_place(dummy_win, 10, 20, 0, -4, 0, "#000000")
+            self.assertEqual(place_calls, [(10, 20, 1, 1, 0)])
+
+    def test_x11_stability_hardening_guards(self):
+        import xcffib.xproto as xproto
+
+        with OfflineQtile() as fixture:
+            fixture.load()
+            mgr = fixture.manager
+            mgr.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+
+            # 1. new_current_group / new_current_window handle group-less or missing current_screen.
+            self.assertIsNone(patches.new_current_group(SimpleNamespace()))
+            self.assertIsNone(patches.new_current_window(SimpleNamespace()))
+            groupless = SimpleNamespace(current_screen=SimpleNamespace())
+            self.assertIsNone(patches.new_current_group(groupless))
+            self.assertIsNone(patches.new_current_window(groupless))
+            none_screen = SimpleNamespace(current_screen=None)
+            self.assertIsNone(patches.new_current_group(none_screen))
+            self.assertIsNone(patches.new_current_window(none_screen))
+            fake_win = object()
+            fake_group = SimpleNamespace(current_window=fake_win)
+            healthy = SimpleNamespace(current_screen=SimpleNamespace(group=fake_group))
+            self.assertIs(patches.new_current_group(healthy), fake_group)
+            self.assertIs(patches.new_current_window(healthy), fake_win)
+
+            # 2. new_change_layer falls back cleanly on upstream ValueError (stack.index).
+            parent_win = FakeWindow(mgr, wid=0x610001, group="3", name="parent")
+            modal_win = FakeWindow(mgr, wid=0x610002, group="3", name="modal")
+            cfg_calls = []
+            modal_win.window = SimpleNamespace(
+                wid=0x610002,
+                get_wm_transient_for=lambda: parent_win.wid,
+                configure=lambda **kw: cfg_calls.append(kw),
+            )
+            modal_win.raise_children = mock.Mock()
+            modal_win._amos_change_layer = mock.Mock(side_effect=ValueError("not in stack"))
+            with mock.patch.object(patches, "raise_unmanaged_meeting_huds") as hud_mock:
+                patches.new_change_layer(modal_win, up=True)
+            self.assertEqual(
+                cfg_calls,
+                [{"stackmode": xproto.StackMode.Above, "sibling": parent_win.wid}],
+            )
+            modal_win.raise_children.assert_called_once()
+            hud_mock.assert_called_once_with(mgr, flush=True)
+
+            # Fallback without a live parent raises with StackMode.Above only; up=False is a no-op.
+            cfg_calls.clear()
+            modal_win.raise_children.reset_mock()
+            modal_win.window = SimpleNamespace(
+                wid=0x610002,
+                get_wm_transient_for=lambda: None,
+                configure=lambda **kw: cfg_calls.append(kw),
+            )
+            with mock.patch.object(patches, "raise_unmanaged_meeting_huds") as hud_mock:
+                patches.new_change_layer(modal_win, up=True)
+            self.assertEqual(cfg_calls, [{"stackmode": xproto.StackMode.Above}])
+            modal_win.raise_children.assert_called_once()
+            hud_mock.assert_called_once_with(mgr, flush=True)
+
+            cfg_calls.clear()
+            modal_win.raise_children.reset_mock()
+            with mock.patch.object(patches, "raise_unmanaged_meeting_huds") as hud_mock:
+                patches.new_change_layer(modal_win, up=False)
+            self.assertEqual(cfg_calls, [])
+            modal_win.raise_children.assert_not_called()
+            hud_mock.assert_not_called()
+
+            # 3. new_core_handle_configure_request clamps 0/negative width/height to >= 1.
+            cw = xproto.ConfigWindow
+            core_cfg_calls = []
+
+            class FakeXWindow:
+                def __init__(self, conn, wid):
+                    self.conn = conn
+                    self.wid = wid
+
+                def configure(self, **kw):
+                    core_cfg_calls.append((self.wid, kw))
+
+            fake_core = SimpleNamespace(conn=object())
+            zero_ev = SimpleNamespace(
+                window=0x620001,
+                value_mask=cw.X | cw.Y | cw.Width | cw.Height | cw.BorderWidth,
+                x=-5,
+                y=-2,
+                width=0,
+                height=0,
+                border_width=-1,
+            )
+            normal_ev = SimpleNamespace(
+                window=0x620002,
+                value_mask=cw.Width | cw.Height,
+                x=99,
+                y=99,
+                width=400,
+                height=300,
+                border_width=2,
+            )
+            with mock.patch.object(patches, "XWindow", FakeXWindow):
+                patches.new_core_handle_configure_request(fake_core, zero_ev)
+                patches.new_core_handle_configure_request(fake_core, normal_ev)
+            self.assertEqual(
+                core_cfg_calls,
+                [
+                    (0x620001, {"x": 0, "y": 0, "height": 1, "width": 1, "borderwidth": 0}),
+                    (0x620002, {"height": 300, "width": 400}),
+                ],
+            )
+
+            # 4. new_raise_children recurses through multi-level transient chains and guards cycles.
+            query_tree = mock.Mock(return_value=[0x630001, 0x630002, 0x630003, 0x630004])
+            mgr.core = SimpleNamespace(name="x11", _root=SimpleNamespace(query_tree=query_tree))
+            chain_ops = []
+            win_a = FakeWindow(mgr, wid=0x630001, group="2", name="wechat_main")
+            win_b = FakeWindow(mgr, wid=0x630002, group="2", name="transfer_detail")
+            win_c = FakeWindow(mgr, wid=0x630003, group="2", name="confirm_refund")
+            win_a.window = SimpleNamespace(wid=0x630001, get_wm_transient_for=lambda: None)
+            win_b.window = SimpleNamespace(
+                wid=0x630002,
+                get_wm_transient_for=lambda: 0x630001,
+                configure=lambda **kw: chain_ops.append((0x630002, kw["sibling"])),
+            )
+            win_c.window = SimpleNamespace(
+                wid=0x630003,
+                get_wm_transient_for=lambda: 0x630002,
+                configure=lambda **kw: chain_ops.append((0x630003, kw["sibling"])),
+            )
+            mgr.windows_map = {0x630001: win_a, 0x630002: win_b, 0x630003: win_c}
+            patches.new_raise_children(win_a)
+            query_tree.assert_not_called()
+            self.assertEqual(chain_ops, [(0x630002, 0x630001), (0x630003, 0x630002)])
+
+            # Cycle A -> B -> C -> A terminates cleanly without infinite recursion.
+            chain_ops.clear()
+            win_a.window = SimpleNamespace(wid=0x630001, get_wm_transient_for=lambda: 0x630003)
+            patches.new_raise_children(win_a)
+            query_tree.assert_not_called()
+            self.assertEqual(chain_ops, [(0x630002, 0x630001), (0x630003, 0x630002)])
+            win_a.window = SimpleNamespace(wid=0x630001, get_wm_transient_for=lambda: None)
+
+            # Branching A -> [B -> C -> D, B2] uses a single query_tree and preserves subtree order.
+            chain_ops.clear()
+            win_d = FakeWindow(mgr, wid=0x630004, group="2", name="deep_child")
+            win_d.window = SimpleNamespace(
+                wid=0x630004,
+                get_wm_transient_for=lambda: 0x630003,
+                configure=lambda **kw: chain_ops.append((0x630004, kw["sibling"])),
+            )
+            win_b2 = FakeWindow(mgr, wid=0x630005, group="2", name="sibling_dialog")
+            win_b2.window = SimpleNamespace(
+                wid=0x630005,
+                get_wm_transient_for=lambda: 0x630001,
+                configure=lambda **kw: chain_ops.append((0x630005, kw["sibling"])),
+            )
+            query_tree.return_value = [0x630001, 0x630002, 0x630003, 0x630004, 0x630005]
+            mgr.windows_map = {
+                0x630001: win_a,
+                0x630002: win_b,
+                0x630003: win_c,
+                0x630004: win_d,
+                0x630005: win_b2,
+            }
+            patches.new_raise_children(win_a)
+            self.assertEqual(query_tree.call_count, 1)
+            self.assertEqual(
+                chain_ops,
+                [
+                    (0x630002, 0x630001),
+                    (0x630003, 0x630002),
+                    (0x630004, 0x630003),
+                    (0x630005, 0x630004),
+                ],
+            )
+
+            # 5. _purge_orphan_group_window discards orphan from set-typed group.tiled_windows.
+            g3 = mgr.groups_map["3"]
+            orphan = FakeWindow(mgr, wid=0x640001, group="3", name="orphan_tiled")
+            g3.tiled_windows = {orphan}
+            g3.focus_history = [orphan]
+            del mgr.windows_map[orphan.wid]
+            self.assertTrue(patches._purge_orphan_group_window(mgr, orphan.wid))
+            self.assertNotIn(orphan, g3.windows)
+            self.assertNotIn(orphan, g3.tiled_windows)
+            self.assertNotIn(orphan, g3.focus_history)
+
+            # 6. new_handle_ClientMessage uses _atom() safely when dict omits desktop atoms.
+            g3.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g3)
+            cm_win = FakeWindow(mgr, wid=0x650001, group="3", name="cm_test")
+            cm_win._amos_handle_ClientMessage = mock.Mock(return_value="delegated")
+            mgr.core = SimpleNamespace(conn=SimpleNamespace(atoms={}))
+            ev = SimpleNamespace(type=555, data=SimpleNamespace(data32=[0, 0, 0, 0, 0]))
+            self.assertEqual(patches.new_handle_ClientMessage(cm_win, ev), "delegated")
+            cm_win._amos_handle_ClientMessage.assert_called_once_with(ev)
+
+            # 7. Malformed hints: PAspect with <= 0 discarded; truncated WM_HINTS / WM_NORMAL_HINTS return None.
+            bad_aspect_win = SimpleNamespace(
+                hints={
+                    "flags": {"PAspect", "PMinSize"},
+                    "min_aspect": (0, 1),
+                    "max_aspect": (16, 9),
+                    "urgent": False,
+                },
+                urgent=False,
+                _amos_update_hints=lambda: None,
+            )
+            patches.new_update_hints(bad_aspect_win)
+            self.assertNotIn("PAspect", bad_aspect_win.hints["flags"])
+            self.assertIn("PMinSize", bad_aspect_win.hints["flags"])
+
+            good_aspect_win = SimpleNamespace(
+                hints={
+                    "flags": {"PAspect"},
+                    "min_aspect": (4, 3),
+                    "max_aspect": (16, 9),
+                    "urgent": False,
+                },
+                urgent=False,
+                _amos_update_hints=lambda: None,
+            )
+            patches.new_update_hints(good_aspect_win)
+            self.assertIn("PAspect", good_aspect_win.hints["flags"])
+
+            trunc_xwin = SimpleNamespace(
+                _amos_get_wm_hints=mock.Mock(side_effect=IndexError("truncated")),
+                _amos_get_wm_normal_hints=mock.Mock(side_effect=IndexError("truncated")),
+            )
+            self.assertIsNone(patches.new_get_wm_hints(trunc_xwin))
+            self.assertIsNone(patches.new_get_wm_normal_hints(trunc_xwin))
+
+            ok_xwin = SimpleNamespace(
+                _amos_get_wm_hints=lambda: {"flags": set()},
+                _amos_get_wm_normal_hints=lambda: {"flags": set(), "min_width": 100},
+            )
+            self.assertEqual(patches.new_get_wm_hints(ok_xwin), {"flags": set()})
+            self.assertEqual(
+                patches.new_get_wm_normal_hints(ok_xwin),
+                {"flags": set(), "min_width": 100},
+            )
+
+            # 8. Excluding a dying fullscreen window restores dock visibility immediately,
+            #    and unminimizing a tiled window via activate_window_from_tray keeps it tiled.
+            from libqtile.backend.base.window import FloatStates
+
+            scr = mgr.screens[0]
+            g_tile = mgr.groups_map["f"]
+            g_tile.focus = mock.Mock()
+            scr.set_group(g_tile)
+            fs_win = FakeWindow(mgr, wid=0x90010, group="f", name="video")
+            fs_win._float_state = FloatStates.FULLSCREEN
+            fs_win.hidden = False
+            self.assertFalse(desktop.build_desktop_dock_state(mgr)["screens"][0]["visible"])
+            self.assertTrue(
+                desktop.build_desktop_dock_state(mgr, excluding=fs_win)["screens"][0]["visible"]
+            )
+            fs_win._float_state = FloatStates.NOT_FLOATING
+
+            tiled_min = FakeWindow(mgr, wid=0x90011, group="f", name="editor")
+            tiled_min._float_state = FloatStates.MINIMIZED
+            tiled_min.saved_float_state = FloatStates.NOT_FLOATING
+            tiled_min.minimized = True
+            tiled_min.hidden = True
+            tiled_min.floating = False
+            desktop.activate_window_from_tray(mgr, tiled_min)
+            self.assertFalse(tiled_min.minimized)
+            self.assertFalse(tiled_min.floating)
+
+            # 9. ConfigureRequest resize-nudge cooldown prevents 20Hz loops on stubborn clients.
+            g4 = mgr.groups_map["4"]
+            g4.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g4)
+            scr.x, scr.y, scr.width, scr.height = 0, 0, 3840, 2160
+            scr.dx, scr.dy, scr.dwidth, scr.dheight = 0, 0, 3840, 2080
+            scr.set_group(g4)
+            stubborn = FakeWindow(mgr, wid=0x90012, group="4", name="stubborn")
+            stubborn.floating = True
+            stubborn._float_state = FloatStates.MAXIMIZED
+            stubborn.hidden = False
+            stubborn.borderwidth = 0
+            stubborn.bordercolor = "#000000"
+            stubborn.place = mock.Mock()
+            stubborn.update_state = mock.Mock()
+            ev_small = SimpleNamespace(
+                value_mask=xproto.ConfigWindow.Width | xproto.ConfigWindow.Height,
+                x=0, y=0, width=1920, height=1040,
+            )
+            with mock.patch.object(patches, "nudge_window_geometry", return_value=True) as nudge_mock:
+                patches.new_handle_ConfigureRequest(stubborn, ev_small)
+                patches.new_handle_ConfigureRequest(stubborn, ev_small)
+            self.assertEqual(nudge_mock.call_count, 1)
+
+            # 10. EWMH _NET_WORKAREA is advertised & published for Qt/Electron popups, and
+            #     managed app overlays (e.g. WeCom meeting reminder) are shifted above the dock.
+            root_props = {"_NET_SUPPORTED": []}
+            root_mock = SimpleNamespace(
+                get_property=lambda prop, *_a, **_kw: list(root_props.get(prop, [])),
+                set_property=lambda prop, vals: root_props.__setitem__(prop, list(vals)),
+            )
+            mgr.core = SimpleNamespace(
+                _root=root_mock,
+                conn=SimpleNamespace(
+                    atoms={"_NET_WM_MOVERESIZE": 501, "_NET_WORKAREA": 502},
+                    flush=mock.Mock(),
+                ),
+            )
+            patches.ensure_moveresize_supported(mgr)
+            self.assertIn(501, root_props["_NET_SUPPORTED"])
+            self.assertIn(502, root_props["_NET_SUPPORTED"])
+            wa = patches.publish_ewmh_workarea(mgr, force=True)
+            self.assertEqual(len(wa), 4 * len(mgr.groups))
+            self.assertEqual(wa[:4], (0, 0, 3840, 2080))
+            self.assertEqual(root_props["_NET_WORKAREA"][:4], [0, 0, 3840, 2080])
+
+            from libqtile.config import ScreenRect
+            from libqtile.layout.floating import Floating
+            g2 = mgr.groups_map["2"]
+            g2.layout = desktop.DesktopLayout(bottom_reserve=0).clone(g2)
+            scr.set_group(g2)
+            reminder = FakeWindow(mgr, wid=0x480308D, group="2", name="企业微信")
+            reminder.get_wm_class = lambda: ("WeCom", "wecom")
+            reminder.hints = {"input": 0}
+            reminder.x, reminder.y, reminder.width, reminder.height = 3138, 1958, 632, 202
+            reminder.hidden = False
+            rem_cfgs = []
+            reminder.window.configure = lambda **kw: rem_cfgs.append(kw)
+            reminder.send_configure_notify = mock.Mock()
+            fl = mgr.config.floating_layout
+            with mock.patch.object(Floating, "_amos_configure", mock.Mock(), create=True):
+                patches.floating_configure(
+                    fl, reminder, ScreenRect(0, 0, 3840, 2080)
+                )
+            self.assertEqual(reminder.y, 1878)
+            self.assertEqual(reminder.x, 3138)
+            self.assertEqual(rem_cfgs, [{"y": 1878}])
+            reminder.send_configure_notify.assert_called_once_with(3138, 1878, 632, 202)
+
+            # 11. Tencent Meeting EmojiFloatWnd is suppressed cleanly (never mapped/focused/shown).
+            emoji_wnd = FakeWindow(mgr, wid=0x8C11D2A, group="2", name="EmojiFloatWnd")
+            emoji_wnd.get_wm_class = lambda: ("libwemeet.so", "libwemeet.so")
+            emoji_wnd.get_wm_type = lambda: "utility"
+            emoji_wnd.hints = {"input": 1}
+            emoji_wnd.hidden = False
+            emoji_wnd._amos_unhide = mock.Mock()
+            emoji_wnd._amos_focus = mock.Mock()
+            emoji_wnd.hide = mock.Mock(side_effect=lambda: setattr(emoji_wnd, "hidden", True))
+            self.assertTrue(desktop.is_suppressed_meeting_popup(emoji_wnd))
+            self.assertFalse(desktop.is_dock_visible_window(emoji_wnd))
+            patches.new_unhide(emoji_wnd)
+            emoji_wnd._amos_unhide.assert_not_called()
+            self.assertTrue(emoji_wnd.hidden)
+            patches.new_focus(emoji_wnd)
+            emoji_wnd._amos_focus.assert_not_called()
+            emoji_wnd.hidden = False
+            with mock.patch.object(Floating, "_amos_configure", mock.Mock(), create=True) as fl_cfg:
+                patches.floating_configure(fl, emoji_wnd, ScreenRect(0, 0, 3840, 2080))
+            fl_cfg.assert_not_called()
+            emoji_wnd.hide.assert_called_once()
+            self.assertTrue(emoji_wnd.hidden)
 
 
 if __name__ == "__main__":

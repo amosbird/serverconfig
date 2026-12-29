@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# USB-only Android phone mirroring launcher for scrcpy 5.x (UHID external keyboard).
+
+set -uo pipefail
+
+ADB_BIN="${ADB_BIN:-/usr/bin/adb}"
+SCRCPY_BIN="${SCRCPY_BIN:-/usr/bin/scrcpy}"
+DUNSTIFY_BIN="${DUNSTIFY_BIN:-dunstify}"
+ROFI_BIN="${ROFI_BIN:-rofi}"
+
+WINDOW_TITLE="scrcpy-phone"
+FLEX_DPI="240"
+
+notify() {
+    local urgency="$1"
+    local message="$2"
+    if command -v "$DUNSTIFY_BIN" >/dev/null 2>&1; then
+        "$DUNSTIFY_BIN" \
+            --app-name "Phone" \
+            --stack-tag "phone-mirror" \
+            --urgency "$urgency" \
+            --timeout 3500 \
+            "Phone Mirror" "$message" >/dev/null 2>&1 || true
+    fi
+    printf 'phone-mirror: %s\n' "$message" >&2
+}
+
+usage() {
+    cat <<'EOF'
+Usage: phone-mirror [options] [-- extra scrcpy args...]
+
+Options:
+  -s, --serial <serial>       Target a specific USB device serial
+  --resolve-serial            Print the selected authorized USB serial and exit
+  --audio                     Enable audio forwarding (disabled by default)
+  --app <package>             Launch a single app in a resizable Flex Display window
+  --label <name>              Window label used with --app
+  --window-title <title>      Override scrcpy window title
+  --replace                   Stop any existing scrcpy window with the same title first
+  -h, --help                  Show this help
+EOF
+}
+
+is_non_usb_serial() {
+    local serial="$1"
+    [[ "$serial" == *:* || "$serial" == *._adb-tls-* || "$serial" == *._tcp* || "$serial" == emulator-* ]]
+}
+
+resolve_usb_serial() {
+    local requested_serial="${1:-}"
+    local retry_on_perm="${2:-1}"
+    local raw_output
+    if ! raw_output="$("$ADB_BIN" devices -l 2>&1)"; then
+        notify "critical" "adb 执行失败: ${raw_output//$'\n'/ }"
+        return 1
+    fi
+
+    local -a ready_serials=()
+    local -a ready_labels=()
+    local -a unauth_serials=()
+    local -a offline_serials=()
+    local -a noperm_serials=()
+
+    local line serial state rest model
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" == "List of devices attached"* || "$line" == \** ]] && continue
+
+        read -r serial state rest <<<"$line"
+        [[ -z "${serial:-}" || -z "${state:-}" ]] && continue
+        is_non_usb_serial "$serial" && continue
+
+        model=""
+        if [[ "$rest" =~ model:([^[:space:]]+) ]]; then
+            model="${BASH_REMATCH[1]}"
+        fi
+
+        case "$state" in
+            device)
+                ready_serials+=("$serial")
+                ready_labels+=("${serial}${model:+ (${model})}")
+                ;;
+            unauthorized)
+                unauth_serials+=("$serial")
+                ;;
+            offline)
+                offline_serials+=("$serial")
+                ;;
+            no)
+                [[ "${rest:-}" == permissions* ]] && noperm_serials+=("$serial")
+                ;;
+        esac
+    done <<<"$raw_output"
+
+    if [[ -n "$requested_serial" ]]; then
+        local item
+        for item in "${ready_serials[@]}"; do
+            [[ "$item" == "$requested_serial" ]] && { printf '%s\n' "$item"; return 0; }
+        done
+        for item in "${noperm_serials[@]}"; do
+            if [[ "$item" == "$requested_serial" ]]; then
+                if (( retry_on_perm )); then
+                    "$ADB_BIN" kill-server >/dev/null 2>&1 || true
+                    resolve_usb_serial "$requested_serial" 0
+                    return $?
+                fi
+                notify "normal" "USB 设备 ${requested_serial} 无权限 (no permissions)，请检查 udev 规则"
+                return 1
+            fi
+        done
+        for item in "${unauth_serials[@]}"; do
+            if [[ "$item" == "$requested_serial" ]]; then
+                notify "normal" "设备 ${requested_serial} 未授权，请在手机上点击允许 USB 调试"
+                return 1
+            fi
+        done
+        notify "normal" "未检测到指定的 USB 设备: ${requested_serial}"
+        return 1
+    fi
+
+    if (( ${#ready_serials[@]} == 1 )); then
+        printf '%s\n' "${ready_serials[0]}"
+        return 0
+    fi
+
+    if (( ${#ready_serials[@]} > 1 )); then
+        if ! command -v "$ROFI_BIN" >/dev/null 2>&1; then
+            printf '%s\n' "${ready_serials[0]}"
+            return 0
+        fi
+        local choice
+        choice="$(printf '%s\n' "${ready_labels[@]}" | "$ROFI_BIN" -dmenu -i -p "usb phone > ")" || return 130
+        [[ -z "$choice" ]] && return 130
+        printf '%s\n' "${choice%% *}"
+        return 0
+    fi
+
+    if (( ${#noperm_serials[@]} > 0 )); then
+        if (( retry_on_perm )); then
+            "$ADB_BIN" kill-server >/dev/null 2>&1 || true
+            resolve_usb_serial "$requested_serial" 0
+            return $?
+        fi
+        notify "normal" "USB 手机无权限 (${noperm_serials[0]}: no permissions)，请检查 udev 规则"
+        return 1
+    fi
+
+    if (( ${#unauth_serials[@]} > 0 )); then
+        notify "normal" "请在手机上允许 USB 调试授权 (${unauth_serials[0]})"
+        return 1
+    fi
+
+    if (( ${#offline_serials[@]} > 0 )); then
+        notify "normal" "USB 手机离线 (${offline_serials[0]})，请重新插拔数据线"
+        return 1
+    fi
+
+    notify "normal" "未检测到 USB 连接的 Android 手机"
+    return 1
+}
+
+stop_existing_window() {
+    local title="$1"
+    pkill -f -- "--window-title=${title}" >/dev/null 2>&1 || true
+    sleep 0.2
+}
+
+main() {
+    local serial=""
+    local resolve_only=0
+    local enable_audio=0
+    local app_pkg=""
+    local app_label=""
+    local title_override=""
+    local replace_existing=0
+    local -a extra_args=()
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -s|--serial)
+                [[ $# -lt 2 ]] && { notify "critical" "缺少 --serial 参数"; exit 2; }
+                serial="$2"
+                shift 2
+                ;;
+            --resolve-serial)
+                resolve_only=1
+                shift
+                ;;
+            --audio)
+                enable_audio=1
+                shift
+                ;;
+            --app)
+                [[ $# -lt 2 ]] && { notify "critical" "缺少 --app 包名"; exit 2; }
+                app_pkg="$2"
+                shift 2
+                ;;
+            --label)
+                [[ $# -lt 2 ]] && { notify "critical" "缺少 --label 名称"; exit 2; }
+                app_label="$2"
+                shift 2
+                ;;
+            --window-title)
+                [[ $# -lt 2 ]] && { notify "critical" "缺少 --window-title 标题"; exit 2; }
+                title_override="$2"
+                shift 2
+                ;;
+            --replace)
+                replace_existing=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                extra_args+=("$@")
+                break
+                ;;
+            *)
+                extra_args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    local resolved_serial rc=0
+    resolved_serial="$(resolve_usb_serial "$serial")" || rc=$?
+    if (( rc != 0 )); then
+        [[ $rc -eq 130 ]] && exit 0
+        exit "$rc"
+    fi
+
+    if (( resolve_only )); then
+        printf '%s\n' "$resolved_serial"
+        exit 0
+    fi
+
+    if [[ ! -x "$SCRCPY_BIN" ]] && ! command -v "$SCRCPY_BIN" >/dev/null 2>&1; then
+        notify "critical" "未找到 scrcpy: ${SCRCPY_BIN}"
+        exit 127
+    fi
+
+    local target_title="$WINDOW_TITLE"
+    if [[ -n "$title_override" ]]; then
+        target_title="$title_override"
+    elif [[ -n "$app_pkg" ]]; then
+        target_title="scrcpy-app: ${app_label:-$app_pkg}"
+    fi
+
+    if (( replace_existing )); then
+        stop_existing_window "$target_title"
+    fi
+
+    local -a cmd=(
+        "$SCRCPY_BIN"
+        -s "$resolved_serial"
+        "--window-title=${target_title}"
+        --hwdec=auto
+        --max-fps=60
+        --video-bit-rate=12M
+        --keyboard=uhid
+        --shortcut-mod=lctrl,lalt,rsuper,lsuper
+        --no-mouse-hover
+        --disable-screensaver
+    )
+
+    if [[ -n "$app_pkg" ]]; then
+        cmd+=(
+            "--new-display=/${FLEX_DPI}"
+            --flex-display
+            --no-vd-system-decorations
+            --no-vd-destroy-content
+            "--start-app=${app_pkg}"
+        )
+    else
+        cmd+=(
+            --window-borderless
+            --no-window-aspect-ratio-lock
+            --turn-screen-off
+        )
+    fi
+
+    if (( ! enable_audio )); then
+        cmd+=(--no-audio)
+    fi
+
+    if (( ${#extra_args[@]} > 0 )); then
+        cmd+=("${extra_args[@]}")
+    fi
+
+    local log_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/phone-mirror"
+    mkdir -p "$log_dir"
+    local log_file="${log_dir}/last.log"
+
+    local scrcpy_rc=0
+    "${cmd[@]}" >"$log_file" 2>&1 || scrcpy_rc=$?
+    if (( scrcpy_rc != 0 )); then
+        local err_line
+        err_line="$(grep -m1 '^ERROR:' "$log_file" 2>/dev/null || tail -n 1 "$log_file" 2>/dev/null || true)"
+        notify "critical" "scrcpy 启动失败 (exit ${scrcpy_rc}): ${err_line:-查看 ${log_file}}"
+    fi
+    exit "$scrcpy_rc"
+}
+
+main "$@"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Windows 11-style X11 Alt+Tab live-preview window switcher
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/win11-alttab --replace
+Environment=LANG=en_US.UTF-8 DISPLAY=:0 XAUTHORITY=%h/.Xauthority
+Restart=always
+RestartSec=2

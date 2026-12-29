@@ -16,3 +16,8 @@ ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0302
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", TEST=="power/control", ATTR{power/control}="auto"
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c0330", TEST=="power/control", ATTR{power/control}="auto"
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c8000", TEST=="power/control", ATTR{power/control}="auto"
+
+# Keep Intel JHL7540 Titan Ridge TB3 USB xHCI controller out of D3hot/D3cold;
+# runtime resume during USB-C DP monitor hotplug/reset hits `USBSTS 0x401`
+# (Host System Error) and spurious PCIe PME interrupts on the TB3 root port.
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x15ec", TEST=="power/control", ATTR{power/control}="on", TEST=="d3cold_allowed", ATTR{d3cold_allowed}="0"
