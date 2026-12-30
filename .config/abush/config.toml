@@ -55,3 +55,36 @@ ZHIYAN_UID = "$ZHIYAN_UID"
 
 [subagents]
 external_allowlist = ["cursor"]
+
+[subagents.tiers.small]
+effort = "low"
+candidates = [
+    { model = "copilot/gemini-4-carbon" },
+    { model = "copilot/gpt-5.6-sol-fast" },
+    { model = "copilot/mai-code-2-flash" },
+]
+
+[subagents.tiers.middle]
+effort = "medium"
+candidates = [
+    { model = "copilot/gemini-4-neon" },
+    { model = "copilot/gpt-6.1-sol" },
+    { model = "copilot/mai-code-2.1" },
+]
+
+[subagents.tiers.large]
+effort = "high"
+candidates = [
+    { model = "copilot/gemini-4-neon", effort = "high" },
+    { model = "copilot/gpt-6.2-sol", effort = "high" },
+    { model = "copilot/gpt-6.1-sol", effort = "high" },
+    { model = "copilot/mai-code-2.1", effort = "high" },
+]
+
+[review_gate]
+mode = "auto"
+tier = "large"
+different_family = true
+max_rounds = 2
+min_changed_lines = 40
+min_core_files = 3
