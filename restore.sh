@@ -197,6 +197,8 @@ if [[ -n $GUI ]]; then
     sudo rm -f /etc/modprobe.d/nvidia-gsp.conf
     sudo install -Dm644 "$DIR"/udev/rules.d/51-android.rules \
         /etc/udev/rules.d/51-android.rules
+    sudo install -Dm644 "$DIR"/udev/rules.d/51-bluetooth-pm.rules \
+        /etc/udev/rules.d/51-bluetooth-pm.rules
     sudo install -Dm644 "$DIR"/udev/rules.d/80-nvidia-pm.rules \
         /etc/udev/rules.d/80-nvidia-pm.rules
     sudo install -Dm644 "$DIR"/udev/hwdb.d/90-custom-keyboard.hwdb \

@@ -1,0 +1,4 @@
+# Keep Intel AX201/AX211 Bluetooth controllers awake to avoid USB runtime PM
+# suspend/resume jitter during active Bluetooth audio / HFP calls.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8087", ATTR{idProduct}=="0026", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8087", ATTR{idProduct}=="0033", ATTR{power/control}="on"
