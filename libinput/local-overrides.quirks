@@ -1,0 +1,18 @@
+# Chicony/Lenovo ThinkPad X1 Tablet Thin Keyboard Gen 3 (USB 17ef:60b5)
+# 外接键盘+触摸板一体。触摸板无压力/面积轴(只有 MT position),
+# 默认 integration=external 导致 disable-while-typing 不启用,
+# 打字时手掌误触、滚动跳变。
+# 把键盘标为 internal + 触摸板标为 below 组合布局 -> 启用 DWT。
+[Lenovo X1 Tablet Thin Keyboard Gen3 (keyboard)]
+MatchUdevType=keyboard
+MatchBus=usb
+MatchVendor=0x17EF
+MatchProduct=0x60B5
+AttrKeyboardIntegration=internal
+
+[Lenovo X1 Tablet Thin Keyboard Gen3 (touchpad)]
+MatchUdevType=touchpad
+MatchBus=usb
+MatchVendor=0x17EF
+MatchProduct=0x60B5
+AttrTPKComboLayout=below

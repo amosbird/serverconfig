@@ -199,6 +199,11 @@ if [[ -n $GUI ]]; then
         /etc/udev/rules.d/51-android.rules
     sudo install -Dm644 "$DIR"/udev/rules.d/80-nvidia-pm.rules \
         /etc/udev/rules.d/80-nvidia-pm.rules
+    sudo install -Dm644 "$DIR"/udev/hwdb.d/90-custom-keyboard.hwdb \
+        /etc/udev/hwdb.d/90-custom-keyboard.hwdb
+    sudo install -Dm644 "$DIR"/libinput/local-overrides.quirks \
+        /etc/libinput/local-overrides.quirks
+    sudo systemd-hwdb update
     sudo install -Dm644 "$DIR"/tlp/tlp.conf /etc/tlp.conf
     sudo tlp start >/dev/null
     if [[ -n ${DISPLAY:-} ]]; then
