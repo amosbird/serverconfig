@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""Feishu desktop control helper: clean quit & next unmuted unread chat.
+
+Aligns Feishu on Group("4") with WeChat/WeCom UX:
+  - `feishu-ctl quit [--pid PID]`: cleanly quits Feishu via its native D-Bus
+    SNI menu ("退出飞书"), falling back to CDP `ShellAPI.app.quitApp()` and
+    finally graceful SIGTERM on a verified `/opt/bytedance/feishu/` PID.
+  - `feishu-ctl next-unread [--wid WID]`: jumps to the next non-muted
+    (red-badge) unread chat via Feishu's local Chrome DevTools Protocol
+    (`~/.config/LarkShell/DevToolsActivePort`, enabled by
+    `~/.config/feishu-flags.conf`), wrapping around and switching back to the
+    Messenger tab only when an unmuted unread chat exists. Falls back to
+    Feishu's built-in `Ctrl+Shift+Down` (`moveToNextUnreadFeed`) when CDP is
+    not active on an already-running instance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+FEISHU_EXE_PREFIX = "/opt/bytedance/feishu/"
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_QUIT_LABELS = frozenset({
+    "退出飞书",
+    "退出",
+    "quit feishu",
+    "quit lark",
+    "exit feishu",
+    "exit lark",
+    "quit",
+    "exit",
+})
+
+# Self-contained JS evaluated inside Feishu's Messenger target via CDP.
+# Finds the Redux store + virtualized feed list controller via React Fiber,
+# locates the next non-muted (isRemind === true, unreadCount > 0, type !== BOX)
+# unread chat after the current active chat with wrap-around, switches back to
+# the Messenger tab only if one exists, and activates/focuses that chat.
+_MESSENGER_NEXT_UNREAD_JS = r"""
+(async () => {
+  const BOX_TYPE = 5;
+
+  const getFiber = (el) => {
+    if (!el) return null;
+    for (const k of Object.keys(el)) {
+      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+        return el[k];
+      }
+    }
+    return null;
+  };
+
+  const isPreviewList = (arr) =>
+    Array.isArray(arr) &&
+    arr.length > 0 &&
+    typeof arr[0] === "object" &&
+    arr[0] !== null &&
+    ("isPreviewKind" in arr[0] || ("bizId" in arr[0] && "id" in arr[0]));
+
+  const findStoreAndListController = () => {
+    let store = null;
+    let listController = null;
+
+    const inspectFiberChain = (start) => {
+      let cur = start;
+      let steps = 0;
+      while (cur && steps < 180) {
+        steps += 1;
+        const mp = cur.memoizedProps;
+        if (!store && mp) {
+          const cand = mp.store || (mp.value && mp.value.store);
+          if (cand && typeof cand.getState === "function") {
+            const st = cand.getState();
+            if (st && typeof st === "object" && st.previews && st.status) {
+              store = cand;
+            }
+          }
+        }
+        if (!listController && cur.memoizedState) {
+          // Walk React hook linked list looking for feed-list scrollFn + listItemRefs + list.
+          let hook = cur.memoizedState;
+          let foundList = null;
+          let foundRefs = null;
+          let foundScroll = null;
+          let hSteps = 0;
+          while (hook && hSteps < 60) {
+            hSteps += 1;
+            const val = hook.memoizedState;
+            if (val && typeof val === "object") {
+              if (!foundList && isPreviewList(val)) {
+                foundList = val;
+              } else if (!foundList && isPreviewList(val.list)) {
+                foundList = val.list;
+              }
+              if (!foundRefs && val.current && typeof val.current === "object" && !Array.isArray(val.current)) {
+                const sample = Object.values(val.current)[0];
+                if (sample && typeof sample.click === "function") {
+                  foundRefs = val;
+                }
+              }
+            }
+            // Also check hook deps array [o, t] or {scrollFn, list, listItemRefs} in memoizedProps.
+            if (Array.isArray(val) && val.length >= 1) {
+              const first = val[0];
+              if (typeof first === "function" && !foundScroll) {
+                const src = Function.prototype.toString.call(first);
+                if (src.includes("scrollTo") || src.includes("scrollToItem") || src.includes("scrollToPosition")) {
+                  foundScroll = first;
+                }
+              }
+            }
+            hook = hook.next;
+          }
+          if (mp && typeof mp === "object") {
+            if (!foundList && isPreviewList(mp.list)) foundList = mp.list;
+            if (!foundScroll && typeof mp.scrollFn === "function") foundScroll = mp.scrollFn;
+            if (!foundRefs && mp.listItemRefs && mp.listItemRefs.current) foundRefs = mp.listItemRefs;
+          }
+          if (foundList && (foundRefs || foundScroll)) {
+            listController = {
+              list: foundList,
+              listItemRefs: foundRefs,
+              scrollFn: foundScroll,
+              activeListItemId: mp && mp.activeListItemId ? mp.activeListItemId : null,
+            };
+          }
+        }
+        if (store && listController) break;
+        cur = cur.return;
+      }
+    };
+
+    const feedEl = document.querySelector("[data-feed-id]");
+    if (feedEl) {
+      inspectFiberChain(getFiber(feedEl));
+    }
+    if (!store) {
+      // BFS top-level DOM nodes to find the Redux Provider even if list is currently empty.
+      const queue = [document.getElementById("root") || document.body];
+      let visited = 0;
+      while (queue.length && visited < 400 && !store) {
+        const node = queue.shift();
+        if (!node) continue;
+        visited += 1;
+        const f = getFiber(node);
+        if (f) inspectFiberChain(f);
+        if (store) break;
+        if (node.children) {
+          for (let i = 0; i < node.children.length && queue.length < 400; i += 1) {
+            queue.push(node.children[i]);
+          }
+        }
+      }
+    }
+    return { store, listController };
+  };
+
+  const { store, listController } = findStoreAndListController();
+  if (!store) {
+    return { status: "not_messenger_target" };
+  }
+
+  const state = store.getState() || {};
+  const previews = state.previews || {};
+  const status = state.status || {};
+
+  // Build ordered candidate list of feed items.
+  let items = null;
+  if (listController && isPreviewList(listController.list)) {
+    items = listController.list;
+  } else {
+    // Fallback: locate the MESSAGE / INBOX / active common filter list in Redux state.
+    const filterSlices = Object.keys(state)
+      .map((k) => ({ key: k, slice: state[k] }))
+      .filter(({ slice }) => slice && slice._isCommonFilter && slice.list && Array.isArray(slice.list.items));
+    const preferred =
+      filterSlices.find(({ key }) => /message|inbox/i.test(key) && state[key].list.items.length > 0) ||
+      filterSlices.find(({ slice }) => slice.list.items.length > 0);
+    if (preferred) {
+      items = preferred.slice.list.items.map((id) => ({
+        id: String(id),
+        bizId: String(id),
+        isPreviewKind: true,
+        disableAutoActivation: false,
+      }));
+    } else {
+      items = Object.keys(previews).map((id) => ({
+        id: String(id),
+        bizId: String(id),
+        isPreviewKind: true,
+        disableAutoActivation: false,
+      }));
+    }
+  }
+
+  const isUnmutedUnread = (item) => {
+    if (!item || !item.isPreviewKind || item.disableAutoActivation) return false;
+    const bizId = item.bizId || item.id;
+    const p = previews[bizId];
+    if (!p) return false;
+    if (p.type === BOX_TYPE) return false;
+    if (!(Number(p.unreadCount) > 0)) return false;
+    return Boolean(p.isRemind);
+  };
+
+  const activeFeedId = String(
+    status.activeFeedId ||
+    status.activeChatId ||
+    (listController && listController.activeListItemId) ||
+    ""
+  );
+
+  let startIdx = -1;
+  if (activeFeedId) {
+    startIdx = items.findIndex(
+      (it) => it && (String(it.bizId || "") === activeFeedId || String(it.id || "") === activeFeedId)
+    );
+  }
+
+  let target = null;
+  const n = items.length;
+  for (let step = 1; step <= n; step += 1) {
+    const idx = startIdx >= 0 ? (startIdx + step) % n : step - 1;
+    if (isUnmutedUnread(items[idx])) {
+      target = items[idx];
+      break;
+    }
+  }
+
+  if (!target) {
+    return { status: "no_unread" };
+  }
+
+  // Switch back to the Messenger tab ONLY because an unmuted unread chat exists.
+  let switchedTab = false;
+  let needSwitchTab = false;
+  const mw = globalThis.ShellAPI && globalThis.ShellAPI.app && globalThis.ShellAPI.app.main_window;
+  if (mw && typeof mw.getActiveTabInfo === "function" && typeof mw.activeTab === "function") {
+    try {
+      const info = await mw.getActiveTabInfo();
+      const curName = String((info && (info.name || info.appName || info.key)) || "").toLowerCase();
+      if (curName && curName !== "messenger") {
+        let tabSpec = { name: "messenger", type: info.type || "app", params: "{}" };
+        const nav = globalThis.ShellAPI.app.navigation;
+        if (nav && typeof nav.getNavigationInfo === "function") {
+          try {
+            const navInfo = await nav.getNavigationInfo();
+            const entries = Array.isArray(navInfo)
+              ? navInfo
+              : (navInfo && (navInfo.main || navInfo.items || navInfo.list)) || [];
+            const msgTab = entries.find((e) =>
+              e && String(e.name || e.key || e.appName || "").toLowerCase() === "messenger"
+            );
+            if (msgTab) {
+              tabSpec = {
+                name: msgTab.name || msgTab.key || "messenger",
+                type: msgTab.type || tabSpec.type,
+                params: "{}",
+              };
+            }
+          } catch (_) {}
+        }
+        await mw.activeTab(tabSpec);
+        switchedTab = true;
+      }
+    } catch (_) {
+      needSwitchTab = true;
+    }
+  } else {
+    needSwitchTab = true;
+  }
+
+  const targetId = String(target.id || target.bizId);
+  const targetBizId = String(target.bizId || target.id);
+
+  // Scroll the virtualized feed list to the target item (if scrollFn is available),
+  // then click its item ref or DOM [data-feed-id] node to open & focus the chat.
+  if (listController && typeof listController.scrollFn === "function") {
+    try {
+      listController.scrollFn({ id: targetId });
+    } catch (_) {}
+  }
+
+  const tryClickTarget = () => {
+    const refMap = listController && listController.listItemRefs && listController.listItemRefs.current;
+    if (refMap) {
+      const refItem = refMap[targetId] || refMap[targetBizId];
+      if (refItem && typeof refItem.click === "function") {
+        refItem.click();
+        return true;
+      }
+    }
+    const domEl =
+      document.querySelector(`[data-feed-id="${CSS.escape(targetBizId)}"]`) ||
+      document.querySelector(`[data-feed-id="${CSS.escape(targetId)}"]`);
+    if (domEl) {
+      domEl.scrollIntoView({ block: "center" });
+      const clickable = domEl.querySelector("[role='button'], a, button") || domEl;
+      clickable.click();
+      return true;
+    }
+    return false;
+  };
+
+  let clicked = tryClickTarget();
+  for (let frame = 0; !clicked && frame < 8; frame += 1) {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    clicked = tryClickTarget();
+  }
+
+  return {
+    status: clicked ? "activated" : "found_unclickable",
+    feedId: targetBizId,
+    switchedTab,
+    needSwitchTab,
+  };
+})()
+"""
+
+_SWITCH_TO_MESSENGER_TAB_JS = r"""
+(async () => {
+  const mw = globalThis.ShellAPI && globalThis.ShellAPI.app && globalThis.ShellAPI.app.main_window;
+  if (!mw || typeof mw.activeTab !== "function") {
+    return { ok: false, reason: "no_shell_api" };
+  }
+  const info = typeof mw.getActiveTabInfo === "function" ? await mw.getActiveTabInfo() : null;
+  const curName = String((info && (info.name || info.appName || info.key)) || "").toLowerCase();
+  if (curName === "messenger") {
+    return { ok: true, already: true };
+  }
+  let tabSpec = { name: "messenger", type: (info && info.type) || "app", params: "{}" };
+  const nav = globalThis.ShellAPI.app.navigation;
+  if (nav && typeof nav.getNavigationInfo === "function") {
+    try {
+      const navInfo = await nav.getNavigationInfo();
+      const entries = Array.isArray(navInfo)
+        ? navInfo
+        : (navInfo && (navInfo.main || navInfo.items || navInfo.list)) || [];
+      const msgTab = entries.find((e) =>
+        e && String(e.name || e.key || e.appName || "").toLowerCase() === "messenger"
+      );
+      if (msgTab) {
+        tabSpec = {
+          name: msgTab.name || msgTab.key || "messenger",
+          type: msgTab.type || tabSpec.type,
+          params: "{}",
+        };
+      }
+    } catch (_) {}
+  }
+  await mw.activeTab(tabSpec);
+  return { ok: true, switched: true };
+})()
+"""
+
+_QUIT_APP_CDP_JS = r"""
+(async () => {
+  const app = globalThis.ShellAPI && globalThis.ShellAPI.app;
+  if (!app || typeof app.quitApp !== "function") {
+    return { ok: false };
+  }
+  await app.quitApp();
+  return { ok: true };
+})()
+"""
+
+
+def is_feishu_pid(pid: int | None) -> bool:
+    """Return True only when `pid` is alive and its executable lives under Feishu's install dir."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return False
+    return exe.startswith(FEISHU_EXE_PREFIX)
+
+
+def normalize_menu_label(label: str) -> str:
+    """Normalize a D-Bus menu label (strip mnemonics and whitespace, lowercase)."""
+    return label.replace("_", "").replace("&", "").strip().lower()
+
+
+def find_quit_menu_item_id(layout_node) -> int | None:
+    """Walk a `com.canonical.dbusmenu` GetLayout tree and return the Feishu Quit item ID."""
+    if not isinstance(layout_node, (list, tuple)) or len(layout_node) < 3:
+        return None
+    item_id, props, children = layout_node[0], layout_node[1], layout_node[2]
+    if isinstance(props, dict):
+        raw_label = props.get("label")
+        if isinstance(raw_label, str):
+            norm = normalize_menu_label(raw_label)
+            if norm in _QUIT_LABELS:
+                return int(item_id)
+    if isinstance(children, (list, tuple)):
+        for child in children:
+            # Gio unpacks `av` children as plain tuples; handle single-element wrapper if present.
+            node = child[0] if (isinstance(child, (list, tuple)) and len(child) == 1) else child
+            found = find_quit_menu_item_id(node)
+            if found is not None:
+                return found
+    return None
+
+
+def _discover_feishu_sni_names(bus, pid: int | None = None) -> list[str]:
+    """Return matching `org.kde.StatusNotifierItem-<pid>-*` bus names for Feishu."""
+    from gi.repository import Gio  # type: ignore
+
+    res = bus.call_sync(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        None,
+        None,
+        Gio.DBusCallFlags.NONE,
+        1000,
+        None,
+    )
+    names = res.unpack()[0]
+    prefix = f"org.kde.StatusNotifierItem-{pid}-" if pid is not None else "org.kde.StatusNotifierItem-"
+    matches: list[str] = []
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        if pid is None:
+            parts = name.split("-")
+            if len(parts) < 3 or not parts[1].isdigit():
+                continue
+            if not is_feishu_pid(int(parts[1])):
+                continue
+        matches.append(name)
+    return sorted(matches)
+
+
+def quit_via_dbus_menu(pid: int | None = None) -> bool:
+    """Invoke Feishu's native D-Bus SNI '退出飞书' menu item for a clean exit."""
+    try:
+        from gi.repository import Gio, GLib  # type: ignore
+    except Exception:
+        return False
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus_names = _discover_feishu_sni_names(bus, pid=pid)
+    except Exception:
+        return False
+
+    for bus_name in bus_names:
+        menu_path = "/com/canonical/dbusmenu"
+        try:
+            prop = bus.call_sync(
+                bus_name,
+                "/StatusNotifierItem",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.kde.StatusNotifierItem", "Menu")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            unpacked = prop.unpack()
+            if unpacked and isinstance(unpacked[0], str) and unpacked[0].startswith("/"):
+                menu_path = unpacked[0]
+        except Exception:
+            pass
+
+        try:
+            layout = bus.call_sync(
+                bus_name,
+                menu_path,
+                "com.canonical.dbusmenu",
+                "GetLayout",
+                GLib.Variant("(iias)", (0, -1, ["label"])),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            root_node = layout.unpack()[1]
+        except Exception:
+            continue
+
+        quit_id = find_quit_menu_item_id(root_node)
+        if quit_id is None:
+            continue
+
+        try:
+            bus.call_sync(
+                bus_name,
+                menu_path,
+                "com.canonical.dbusmenu",
+                "Event",
+                GLib.Variant("(isvu)", (quit_id, "clicked", GLib.Variant("s", ""), 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return True
+        except Exception:
+            continue
+
+    return False
+
+
+def devtools_port_file() -> Path:
+    """Return path to Feishu's `DevToolsActivePort` file."""
+    override = os.environ.get("FEISHU_DEVTOOLS_PORT_FILE")
+    if override:
+        return Path(override)
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_config) if xdg_config else Path.home() / ".config"
+    return base / "LarkShell" / "DevToolsActivePort"
+
+
+def read_devtools_port(path: Path | None = None) -> int | None:
+    """Read the active loopback CDP port from `LarkShell/DevToolsActivePort`."""
+    port_path = path or devtools_port_file()
+    try:
+        lines = port_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    try:
+        port = int(lines[0].strip())
+    except ValueError:
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def fetch_cdp_targets(port: int, timeout: float = 0.8) -> list[dict]:
+    """Fetch `/json/list` from local Feishu CDP server."""
+    url = f"http://127.0.0.1:{port}/json/list"
+    req = urllib.request.Request(url, headers={"Host": f"127.0.0.1:{port}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def prioritize_cdp_targets(targets: list[dict]) -> list[dict]:
+    """Order inspectable page/webview targets with Messenger first, then main-window."""
+    usable = [
+        t
+        for t in targets
+        if isinstance(t, dict)
+        and isinstance(t.get("webSocketDebuggerUrl"), str)
+        and t.get("type") in {"page", "webview", "iframe", "app", "other"}
+    ]
+
+    def sort_key(target: dict) -> tuple[int, str]:
+        url = str(target.get("url") or "").lower()
+        title = str(target.get("title") or "").lower()
+        if "messenger" in url:
+            return (0, url)
+        if "main-window" in url or "main_window" in url or "飞书" in title or "feishu" in title:
+            return (1, url)
+        if url.startswith(("http://", "https://", "lark://", "file://")):
+            return (2, url)
+        return (3, url)
+
+    return sorted(usable, key=sort_key)
+
+
+class _SimpleWebSocket:
+    """Minimal stdlib-only RFC 6455 client for local 127.0.0.1 CDP calls."""
+
+    def __init__(self, ws_url: str, timeout: float = 1.5) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(f"Refusing non-loopback CDP host: {host!r}")
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+
+        header_end = -1
+        while header_end < 0:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP WebSocket closed during handshake")
+            self._buf.extend(chunk)
+            header_end = self._buf.find(b"\r\n\r\n")
+            if len(self._buf) > 65536:
+                raise ConnectionError("CDP WebSocket handshake headers too large")
+
+        raw_headers = bytes(self._buf[:header_end]).decode("latin-1")
+        del self._buf[: header_end + 4]
+        status_line, *header_lines = raw_headers.split("\r\n")
+        if " 101 " not in status_line:
+            raise ConnectionError(f"CDP WebSocket handshake failed: {status_line}")
+        headers = {}
+        for line in header_lines:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("sec-websocket-accept") != expected_accept:
+            raise ConnectionError("CDP WebSocket accept key mismatch")
+
+    def __enter__(self) -> "_SimpleWebSocket":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("CDP WebSocket EOF")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask_key = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length else b""
+            if mask_key is not None:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # close
+                raise ConnectionError("CDP WebSocket closed by peer")
+            if opcode == 0x9:  # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", "replace")
+
+
+def cdp_eval(ws_url: str, expression: str, timeout: float = 1.5) -> dict | None:
+    """Evaluate an async JS expression via CDP `Runtime.evaluate` and return its value."""
+    req_id = 1
+    payload = {
+        "id": req_id,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": expression,
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+    }
+    try:
+        with _SimpleWebSocket(ws_url, timeout=timeout) as ws:
+            ws.send_text(json.dumps(payload))
+            for _ in range(32):
+                msg = json.loads(ws.recv_text())
+                if msg.get("id") != req_id:
+                    continue
+                result = msg.get("result", {}).get("result", {})
+                if "value" in result and isinstance(result["value"], dict):
+                    return result["value"]
+                return None
+    except Exception:
+        return None
+    return None
+
+
+def quit_via_cdp(port: int | None = None) -> bool:
+    """Invoke `ShellAPI.app.quitApp()` on Feishu via local CDP."""
+    cdp_port = port if port is not None else read_devtools_port()
+    if cdp_port is None:
+        return False
+    for target in prioritize_cdp_targets(fetch_cdp_targets(cdp_port)):
+        res = cdp_eval(target["webSocketDebuggerUrl"], _QUIT_APP_CDP_JS)
+        if isinstance(res, dict) and res.get("ok"):
+            return True
+    return False
+
+
+def cmd_quit(pid: int | None) -> int:
+    """Cleanly quit Feishu: D-Bus SNI menu -> CDP ShellAPI -> verified SIGTERM."""
+    if pid is not None and not is_feishu_pid(pid):
+        return 1
+    if quit_via_dbus_menu(pid=pid):
+        return 0
+    if quit_via_cdp():
+        return 0
+    if pid is not None and is_feishu_pid(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return 0
+        except OSError:
+            return 1
+    return 1
+
+
+def _fallback_x11_next_unread(wid: int | None) -> bool:
+    """Fallback when CDP is unavailable: send Feishu's native Ctrl+Shift+Down if focused."""
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
+        return False
+    if wid is not None:
+        try:
+            out = subprocess.check_output(
+                [xdotool, "getactivewindow"],
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+            ).decode("utf-8", "replace").strip()
+            if int(out) != wid:
+                return False
+        except Exception:
+            return False
+    try:
+        subprocess.run(
+            [xdotool, "key", "--clearmodifiers", "ctrl+shift+Down"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def cmd_next_unread(wid: int | None, *, verbose: bool = False) -> int:
+    """Jump to Feishu's next non-muted unread chat (CDP primary, X11 shortcut fallback)."""
+    port = read_devtools_port()
+    if verbose:
+        print(f"devtools_port={port} file={devtools_port_file()}", file=sys.stderr)
+    if port is not None:
+        targets = prioritize_cdp_targets(fetch_cdp_targets(port))
+        if verbose:
+            print(
+                "targets="
+                + json.dumps(
+                    [{"type": t.get("type"), "url": t.get("url"), "title": t.get("title")} for t in targets],
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+        if targets:
+            for target in targets:
+                res = cdp_eval(target["webSocketDebuggerUrl"], _MESSENGER_NEXT_UNREAD_JS)
+                if verbose:
+                    print(f"eval[{target.get('url')}]={res}", file=sys.stderr)
+                if not isinstance(res, dict):
+                    continue
+                status = res.get("status")
+                if status == "no_unread":
+                    return 0
+                if status in {"activated", "found_unclickable"}:
+                    switched_other = False
+                    if res.get("needSwitchTab"):
+                        for other in targets:
+                            if other is target:
+                                continue
+                            sw = cdp_eval(
+                                other["webSocketDebuggerUrl"],
+                                _SWITCH_TO_MESSENGER_TAB_JS,
+                            )
+                            if verbose:
+                                print(f"switch_tab[{other.get('url')}]={sw}", file=sys.stderr)
+                            if isinstance(sw, dict) and sw.get("ok"):
+                                switched_other = True
+                                break
+                    if status == "found_unclickable" and switched_other:
+                        retry = cdp_eval(target["webSocketDebuggerUrl"], _MESSENGER_NEXT_UNREAD_JS)
+                        if verbose:
+                            print(f"retry[{target.get('url')}]={retry}", file=sys.stderr)
+                    return 0
+    if verbose:
+        print(f"falling back to x11 shortcut wid={wid}", file=sys.stderr)
+    return 0 if _fallback_x11_next_unread(wid) else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="feishu-ctl")
+    parser.add_argument("--verbose", action="store_true", help="Log diagnostic details to stderr")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_quit = sub.add_parser("quit", help="Cleanly quit Feishu")
+    p_quit.add_argument("--pid", type=int, default=None, help="Feishu browser main PID")
+
+    p_next = sub.add_parser("next-unread", help="Focus next unmuted unread Feishu chat")
+    p_next.add_argument("--wid", type=int, default=None, help="Focused Feishu X11 window ID")
+
+    args = parser.parse_args(argv)
+    if args.command == "quit":
+        return cmd_quit(args.pid)
+    if args.command == "next-unread":
+        return cmd_next_unread(args.wid, verbose=args.verbose)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
