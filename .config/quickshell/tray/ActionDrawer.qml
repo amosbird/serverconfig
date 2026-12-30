@@ -409,12 +409,65 @@ Rectangle {
                             Layout.fillWidth: true
                         }
                         Text {
-                            visible: modelData.battery !== null && modelData.battery !== undefined
+                            readonly property var bd: modelData.battery_detail
+                            readonly property bool hasLR: !!(bd && ((bd.left !== null && bd.left !== undefined) || (bd.right !== null && bd.right !== undefined)))
+                            visible: !hasLR && modelData.battery !== null && modelData.battery !== undefined
                             text: (modelData.battery !== null && modelData.battery !== undefined) ? (modelData.battery + "%") : ""
                             color: "#7ad6b0"
                             font.pixelSize: 11
                             font.bold: true
                         }
+                    }
+
+                    RowLayout {
+                        readonly property var bd: modelData.battery_detail
+                        readonly property bool hasLR: !!(bd && ((bd.left !== null && bd.left !== undefined) || (bd.right !== null && bd.right !== undefined)))
+                        visible: hasLR
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 6
+                        Layout.rightMargin: 6
+                        spacing: 10
+
+                        Text {
+                            readonly property var bd: parent.bd
+                            readonly property bool ok: !!(bd && bd.left !== null && bd.left !== undefined)
+                            text: {
+                                if (!bd) return ""
+                                const chg = bd.left_charging ? "⚡" : ""
+                                const ic = bd.left_in_case ? " (盒)" : ""
+                                return ok ? ("L " + bd.left + "%" + chg + ic) : ("L --" + ic)
+                            }
+                            color: !ok ? "#fca5a5" : (!bd.left_charging && !bd.left_in_case && bd.left < 15 ? "#fca5a5" : (!bd.left_charging && !bd.left_in_case && bd.left < 25 ? "#fcd34d" : "#7ad6b0"))
+                            font.family: "Noto Sans CJK SC"
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                        Text {
+                            readonly property var bd: parent.bd
+                            readonly property bool ok: !!(bd && bd.right !== null && bd.right !== undefined)
+                            text: {
+                                if (!bd) return ""
+                                const chg = bd.right_charging ? "⚡" : ""
+                                const ic = bd.right_in_case ? " (盒)" : ""
+                                return ok ? ("R " + bd.right + "%" + chg + ic) : ("R --" + ic)
+                            }
+                            color: !ok ? "#fca5a5" : (!bd.right_charging && !bd.right_in_case && bd.right < 15 ? "#fca5a5" : (!bd.right_charging && !bd.right_in_case && bd.right < 25 ? "#fcd34d" : "#7ad6b0"))
+                            font.family: "Noto Sans CJK SC"
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                        Text {
+                            readonly property var bd: parent.bd
+                            visible: !!(bd && bd.case !== null && bd.case !== undefined)
+                            text: {
+                                if (!bd || bd.case === null || bd.case === undefined) return ""
+                                return "盒 " + bd.case + "%" + (bd.case_charging ? "⚡" : "")
+                            }
+                            color: (bd && !bd.case_charging && bd.case < 15) ? "#fca5a5" : "#98a4bc"
+                            font.family: "Noto Sans CJK SC"
+                            font.pixelSize: 11
+                        }
+                        Item { Layout.fillWidth: true }
                     }
 
                     Repeater {
@@ -432,6 +485,53 @@ Rectangle {
                                 card: dev.card,
                                 profile: modelData.name
                             })
+                        }
+                    }
+
+                    ColumnLayout {
+                        readonly property var fc: modelData.freeclip_controls
+                        visible: !!fc
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        spacing: 3
+
+                        DrawerButton {
+                            readonly property var fc: parent.fc
+                            readonly property var isoNames: (fc && fc.isolated_names) ? fc.isolated_names : []
+                            text: "会议自动避让手机"
+                            subtext: isoNames.length > 0
+                                ? ("已暂断 " + isoNames.join(", ") + " · 结束自动回连")
+                                : (fc && fc.hfp_isolate_peers ? "通话期间自动暂断副设备，结束自动回连" : "已关闭（双设备全程并发）")
+                            active: !!(fc && fc.hfp_isolate_peers)
+                            leading: active ? "✓" : "○"
+                            onClicked: drawer.backend.send({ action: "bluetooth.toggle_hfp_isolate" })
+                        }
+
+                        DrawerButton {
+                            readonly property var fc: parent.fc
+                            visible: !!(fc && fc.auto_pause !== null && fc.auto_pause !== undefined)
+                            text: "佩戴检测（摘下暂停）"
+                            subtext: (fc && fc.auto_pause) ? "已开启 · 易误判单耳摘下" : "已关闭 · 取出后持续出声"
+                            active: !!(fc && fc.auto_pause)
+                            leading: active ? "✓" : "○"
+                            onClicked: drawer.backend.send({ action: "bluetooth.toggle_auto_pause" })
+                        }
+
+                        Repeater {
+                            model: (parent.fc && parent.fc.peers) ? parent.fc.peers : []
+                            DrawerButton {
+                                required property var modelData
+                                text: modelData.name
+                                subtext: modelData.paused_for_hfp
+                                    ? "会议避让中 · 点击立即回连"
+                                    : (modelData.connected ? (modelData.playing ? "已连接 · 播放中（点击断开）" : "已连接（点击断开）") : "未连接（点击回连）")
+                                active: !!modelData.connected
+                                leading: modelData.paused_for_hfp ? "⏸" : (modelData.connected ? "●" : "○")
+                                onClicked: drawer.backend.send({
+                                    action: modelData.connected ? "bluetooth.peer_disconnect" : "bluetooth.peer_connect",
+                                    mac: modelData.mac
+                                })
+                            }
                         }
                     }
                 }

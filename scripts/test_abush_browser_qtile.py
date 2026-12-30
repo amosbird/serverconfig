@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import pathlib
 import unittest
 from types import SimpleNamespace
@@ -20,11 +21,12 @@ class FakeGroup:
 
 
 class FakeWindow:
-    def __init__(self, role="browser", group="f", name="", wm_class=None, metadata=None):
+    def __init__(self, role="browser", group="f", name="", wm_class=None, metadata=None, pid=None):
         self.role = role
         self.group = FakeGroup(group) if group is not None else None
         self.name = name
         self.wm_class = wm_class or ["google-chrome", "Google-chrome"]
+        self.pid = pid
         self.can_steal_focus = True
         self.wid = 22
         self.metadata = metadata or {}
@@ -47,6 +49,9 @@ class FakeWindow:
 
     def get_wm_class(self):
         return self.wm_class
+
+    def get_pid(self):
+        return self.pid
 
 
 def load_browser_config(namespace):
@@ -106,13 +111,119 @@ class QtileConfigTest(unittest.TestCase):
         self.assertEqual(set(root._commands), {
             "unrelated", "prepare_ordinary_window", "activate_ordinary_window"})
 
-    def test_normal_chrome_rule_remains_f(self):
+    def test_normal_chrome_rule_remains_f_for_main_profile_only(self):
         with OfflineQtile() as fixture:
             config = fixture.load()
-            chrome = FakeWindow()
-            rules = [rule for rule in config.dgroups_app_rules
-                     if rule.matches(chrome)]
-            self.assertEqual([rule.group for rule in rules], ["f"])
+            desktop = fixture.module("desktop")
+            main_profile = os.path.expanduser("~/.config/google-chrome-main")
+            cmdlines = {
+                101: (
+                    f"/opt/google/chrome/chrome --remote-debugging-port=9222 "
+                    f"--user-data-dir={main_profile} --restart\0"
+                ).encode(),
+                102: (
+                    b"/opt/google/chrome/chrome\0--user-data-dir\0"
+                    + os.fsencode(main_profile)
+                    + b"\0--app=https://accounts.google.com/\0"
+                ),
+                103: (
+                    b"/opt/google/chrome/chrome "
+                    b"--user-data-dir=/home/amos/.config/Code/User/globalStorage/"
+                    b"wedata-codestudio.wedata-codestudio/wedata-auth-profile "
+                    b"--remote-debugging-port=0 --window-size=560,760 "
+                    b"--app=https://tencentcloudssointl.com/xlsmart/login\0"
+                ),
+                104: (
+                    f"/opt/google/chrome/chrome --user-data-dir={main_profile}-2\0"
+                ).encode(),
+                105: b"/opt/google/chrome/chrome\0--new-window\0https://example.com\0",
+                106: (
+                    f"/opt/google/chrome/chrome --user-data-dir={main_profile} "
+                    f"--user-data-dir=/tmp/isolated-auth\0"
+                ).encode(),
+            }
+
+            def matched_groups(win):
+                return [rule.group for rule in config.dgroups_app_rules if rule.matches(win)]
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ABUSH_CHROME_PROFILE", None)
+                with mock.patch.object(
+                    desktop, "_read_proc_cmdline", side_effect=lambda pid: cmdlines.get(pid)
+                ):
+                    # Main profile browser window (packed cmdline) and its popup route to "f".
+                    self.assertEqual(matched_groups(FakeWindow(pid=101)), ["f"])
+                    self.assertEqual(
+                        matched_groups(
+                            FakeWindow(
+                                role="pop-up",
+                                wm_class=["accounts.google.com__signin", "Google-chrome"],
+                                pid=102,
+                            )
+                        ),
+                        ["f"],
+                    )
+                    # Fallback via WM_CLASS[0] when PID/cmdline is unavailable.
+                    self.assertEqual(
+                        matched_groups(
+                            FakeWindow(
+                                wm_class=[f"google-chrome ({main_profile})", "Google-chrome"],
+                                pid=None,
+                            )
+                        ),
+                        ["f"],
+                    )
+                    # VS Code isolated Chrome login popup stays in the current workspace.
+                    self.assertEqual(
+                        matched_groups(
+                            FakeWindow(
+                                role="pop-up",
+                                wm_class=["tencentcloudssointl.com__xlsmart_login", "Google-chrome"],
+                                pid=103,
+                            )
+                        ),
+                        [],
+                    )
+                    # Prefix-colliding, default-profile, overridden, and unknown-PID popups do not.
+                    self.assertEqual(matched_groups(FakeWindow(pid=104)), [])
+                    self.assertEqual(matched_groups(FakeWindow(pid=105)), [])
+                    self.assertEqual(matched_groups(FakeWindow(pid=106)), [])
+                    self.assertEqual(
+                        matched_groups(
+                            FakeWindow(
+                                role="pop-up",
+                                wm_class=["tencentcloudssointl.com__xlsmart_login", "Google-chrome"],
+                                pid=None,
+                            )
+                        ),
+                        [],
+                    )
+                    self.assertEqual(
+                        matched_groups(
+                            FakeWindow(
+                                wm_class=["google-chrome (/tmp/other-profile)", "Google-chrome"],
+                                pid=None,
+                            )
+                        ),
+                        [],
+                    )
+
+            with mock.patch.dict(os.environ, {"ABUSH_CHROME_PROFILE": "/tmp/custom main profile"}):
+                custom_cmdlines = {
+                    201: (
+                        b"/opt/google/chrome/chrome "
+                        b"--user-data-dir=/tmp/custom main profile --restart\0"
+                    ),
+                    202: (
+                        f"/opt/google/chrome/chrome --user-data-dir={main_profile}\0"
+                    ).encode(),
+                }
+                with mock.patch.object(
+                    desktop, "_read_proc_cmdline", side_effect=lambda pid: custom_cmdlines.get(pid)
+                ):
+                    self.assertEqual(matched_groups(FakeWindow(pid=201)), ["f"])
+                    self.assertEqual(matched_groups(FakeWindow(pid=202)), [])
+
             self.assertFalse(any(rule.group == "c" for rule in config.dgroups_app_rules))
         self.assertFalse((ROOT / "scripts/wee").exists())
         self.assertFalse((ROOT / "scripts/kitty-notify").exists())

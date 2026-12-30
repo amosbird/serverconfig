@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -445,12 +446,403 @@ def build_network_payload(
 
 
 FREECLIP_ADDRESS = "C0:DA:5E:EC:FB:7F"
+FREECLIP_SPP_PORT = 1
+HUAWEI_SPP_GET_BATTERY_CMD = b"\x01\x08"
+HUAWEI_SPP_BATTERY_NOTIFY_CMD = b"\x01\x27"
+HUAWEI_SPP_AUTO_PAUSE_WRITE_CMD = b"\x2b\x10"
+HUAWEI_SPP_AUTO_PAUSE_READ_CMD = b"\x2b\x11"
+HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD = b"\x2b\x31"
+HUAWEI_SPP_DUAL_CONNECT_PREF_CMD = b"\x2b\x32"
+HUAWEI_SPP_DUAL_CONNECT_EXEC_CMD = b"\x2b\x33"
+HUAWEI_SPP_DC_CONNECT = 1
+HUAWEI_SPP_DC_DISCONNECT = 2
 BT_PROFILE_STYLES = {
     "a2dp": ("A2DP", "High-quality audio (output only)", COLOR_BLUE),
     "hfp": ("HFP", "Headset audio (mic + speaker)", COLOR_PURPLE),
     "local": ("LOCAL", "Built-in speakers (headset audio idle)", COLOR_ORANGE),
     "switching": ("···", "Switching audio route…", COLOR_CYAN),
 }
+
+
+def huawei_spp_crc16(data: bytes) -> int:
+    """CRC-16/XMODEM checksum used by Huawei FreeBuds / FreeClip SPP frames."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def build_huawei_spp_frame(
+    cmd: bytes,
+    params: list[tuple[int, bytes]] | tuple[tuple[int, bytes], ...] = (),
+) -> bytes:
+    body = bytearray(cmd)
+    for p_type, p_val in params:
+        body.append(p_type & 0xFF)
+        body.append(len(p_val) & 0xFF)
+        body.extend(p_val)
+    header = b"\x5a" + struct.pack(">H", len(body) + 1) + b"\x00" + bytes(body)
+    return header + struct.pack(">H", huawei_spp_crc16(header))
+
+
+def iter_huawei_spp_frames(data: bytes) -> list[tuple[bytes, dict[int, bytes]]]:
+    """Extract all CRC-verified Huawei SPP (cmd, tlvs) frames from a byte buffer."""
+    frames: list[tuple[bytes, dict[int, bytes]]] = []
+    i = 0
+    n = len(data)
+    while i + 8 <= n:
+        if data[i] != 0x5A:
+            i += 1
+            continue
+        plen = struct.unpack(">H", data[i + 1 : i + 3])[0]
+        end = i + 3 + plen + 2
+        if end > n:
+            break
+        if data[i + 3] != 0x00 or plen < 3:
+            i += 1
+            continue
+        frame = data[i:end]
+        if huawei_spp_crc16(frame[:-2]) != struct.unpack(">H", frame[-2:])[0]:
+            i += 1
+            continue
+        cmd = frame[4:6]
+        tlvs: dict[int, bytes] = {}
+        pos = 6
+        payload_end = 3 + plen
+        while pos + 2 <= payload_end:
+            t = frame[pos]
+            l = frame[pos + 1]
+            if pos + 2 + l > payload_end:
+                break
+            tlvs[t] = frame[pos + 2 : pos + 2 + l]
+            pos += 2 + l
+        frames.append((cmd, tlvs))
+        i = end
+    return frames
+
+
+def _valid_pct(val: int) -> int | None:
+    return val if 1 <= val <= 100 else None
+
+
+def parse_huawei_spp_battery(data: bytes) -> dict | None:
+    """Parse a Huawei SPP 0108/0127 battery frame from a raw RFCOMM byte stream."""
+    for cmd, tlvs in iter_huawei_spp_frames(data):
+        if cmd not in (HUAWEI_SPP_GET_BATTERY_CMD, HUAWEI_SPP_BATTERY_NOTIFY_CMD):
+            continue
+        overall = _valid_pct(tlvs[1][0]) if 1 in tlvs and len(tlvs[1]) >= 1 else None
+        left = right = case = None
+        if 2 in tlvs and len(tlvs[2]) >= 3:
+            left = _valid_pct(tlvs[2][0])
+            right = _valid_pct(tlvs[2][1])
+            case = _valid_pct(tlvs[2][2])
+        left_chg = right_chg = case_chg = False
+        if 3 in tlvs and len(tlvs[3]) >= 3:
+            left_chg = bool(tlvs[3][0]) and left is not None
+            right_chg = bool(tlvs[3][1]) and right is not None
+            case_chg = bool(tlvs[3][2]) and case is not None
+        left_in_case = right_in_case = False
+        if 5 in tlvs and len(tlvs[5]) >= 2:
+            left_in_case = bool(tlvs[5][0])
+            right_in_case = bool(tlvs[5][1])
+
+        if overall is None:
+            earbuds = [v for v in (left, right) if v is not None]
+            if earbuds:
+                overall = min(earbuds)
+        if any(v is not None for v in (overall, left, right, case)):
+            return {
+                "overall": overall,
+                "left": left,
+                "right": right,
+                "case": case,
+                "left_charging": left_chg,
+                "right_charging": right_chg,
+                "case_charging": case_chg,
+                "left_in_case": left_in_case,
+                "right_in_case": right_in_case,
+            }
+    return None
+
+
+def parse_huawei_spp_auto_pause(data: bytes) -> bool | None:
+    """Parse Huawei SPP 2B11 auto-pause / wear-detection reply."""
+    for cmd, tlvs in iter_huawei_spp_frames(data):
+        if cmd == HUAWEI_SPP_AUTO_PAUSE_READ_CMD and 1 in tlvs and len(tlvs[1]) >= 1:
+            return bool(tlvs[1][0])
+    return None
+
+
+def parse_huawei_spp_dual_connect(data: bytes) -> list[dict]:
+    """Parse Huawei SPP 2B31 dual-connect peer rows (deduped by wire MAC)."""
+    by_mac: dict[str, dict] = {}
+    for cmd, tlvs in iter_huawei_spp_frames(data):
+        if cmd != HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD:
+            continue
+        mac_raw = tlvs.get(4, b"")
+        if len(mac_raw) != 6:
+            continue
+        mac = mac_raw.hex()
+        conn_state = tlvs[5][0] if 5 in tlvs and len(tlvs[5]) >= 1 else 0
+        preferred = bool(tlvs[7][0]) if 7 in tlvs and len(tlvs[7]) >= 1 else False
+        auto_conn = bool(tlvs[8][0]) if 8 in tlvs and len(tlvs[8]) >= 1 else True
+        name_raw = tlvs.get(9, b"")
+        name = name_raw.decode("utf-8", errors="ignore").strip() or mac
+        by_mac[mac] = {
+            "mac": mac,
+            "name": name,
+            "connected": conn_state > 0,
+            "playing": conn_state == 9,
+            "preferred": preferred,
+            "auto_connect": auto_conn,
+        }
+    return list(by_mac.values())
+
+
+def is_local_spp_mac(peer_mac_hex: str, adapter_addresses: set[str] | list[str]) -> bool:
+    """Match a Huawei SPP 6-byte wire MAC against BlueZ Adapter1 Address(es).
+
+    Huawei FreeClip/FreeBuds reports peer MACs byte-reversed on the wire
+    (e.g. Adapter1 4C:79:6E:89:23:02 appears as 0223896e794c in 2B31 param 4).
+    Check both reversed and forward order so we never misclassify our own host.
+    """
+    norm = peer_mac_hex.replace(":", "").strip().lower()
+    if len(norm) != 12:
+        return False
+    for addr in adapter_addresses:
+        raw = str(addr).replace(":", "").strip().lower()
+        if len(raw) != 12:
+            continue
+        try:
+            rev = bytes.fromhex(raw)[::-1].hex()
+        except ValueError:
+            continue
+        if norm == rev or norm == raw:
+            return True
+    return False
+
+
+def query_huawei_spp_state(
+    address: str,
+    *,
+    port: int = FREECLIP_SPP_PORT,
+    timeout: float = 2.5,
+    include_extras: bool = True,
+) -> dict | None:
+    """Single short-lived RFCOMM SPP session reading battery + optional auto-pause & peers."""
+    af_bt = getattr(socket, "AF_BLUETOOTH", None)
+    bt_rfcomm = getattr(socket, "BTPROTO_RFCOMM", None)
+    if af_bt is None or bt_rfcomm is None:
+        return None
+    reqs = [
+        build_huawei_spp_frame(HUAWEI_SPP_GET_BATTERY_CMD, [(1, b""), (2, b""), (3, b"")]),
+    ]
+    if include_extras:
+        reqs.append(build_huawei_spp_frame(HUAWEI_SPP_AUTO_PAUSE_READ_CMD, [(1, b"")]))
+        reqs.append(build_huawei_spp_frame(HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD, [(1, b"")]))
+    sock = socket.socket(af_bt, socket.SOCK_STREAM, bt_rfcomm)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((address, port))
+        for idx, req in enumerate(reqs):
+            sock.sendall(req)
+            if idx + 1 < len(reqs):
+                time.sleep(0.06)
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        expected_peers: int | None = None
+        while time.monotonic() < deadline and len(buf) < 8192:
+            remaining = max(0.08, deadline - time.monotonic())
+            sock.settimeout(min(remaining, 0.35 if include_extras else remaining))
+            try:
+                chunk = sock.recv(1024)
+            except (TimeoutError, socket.timeout):
+                if parse_huawei_spp_battery(bytes(buf)) is not None:
+                    break
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            raw = bytes(buf)
+            bat = parse_huawei_spp_battery(raw)
+            if not include_extras:
+                if bat is not None:
+                    return {"battery": bat, "auto_pause": None, "peers": None}
+                continue
+            ap = parse_huawei_spp_auto_pause(raw)
+            peers = parse_huawei_spp_dual_connect(raw)
+            if expected_peers is None:
+                for cmd, tlvs in iter_huawei_spp_frames(raw):
+                    if cmd == HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD and 2 in tlvs and len(tlvs[2]) >= 1:
+                        expected_peers = tlvs[2][0]
+                        break
+            if (
+                bat is not None
+                and ap is not None
+                and expected_peers is not None
+                and len(peers) >= expected_peers
+            ):
+                return {"battery": bat, "auto_pause": ap, "peers": peers}
+        raw = bytes(buf)
+        bat = parse_huawei_spp_battery(raw)
+        ap = parse_huawei_spp_auto_pause(raw) if include_extras else None
+        peers = parse_huawei_spp_dual_connect(raw) if include_extras else None
+        if bat is None and ap is None and not peers:
+            return None
+        return {
+            "battery": bat,
+            "auto_pause": ap,
+            "peers": peers if peers else None,
+        }
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def query_huawei_spp_battery(
+    address: str,
+    *,
+    port: int = FREECLIP_SPP_PORT,
+    timeout: float = 2.5,
+) -> dict | None:
+    """Short-lived RFCOMM SPP query for Huawei FreeClip/FreeBuds per-earbud battery."""
+    state = query_huawei_spp_state(address, port=port, timeout=timeout, include_extras=False)
+    return state["battery"] if state else None
+
+
+def send_huawei_spp_command(
+    address: str,
+    cmd: bytes,
+    params: list[tuple[int, bytes]] | tuple[tuple[int, bytes], ...],
+    *,
+    port: int = FREECLIP_SPP_PORT,
+    timeout: float = 2.5,
+) -> bool:
+    """Send a single Huawei SPP write/control frame over a short-lived RFCOMM session."""
+    af_bt = getattr(socket, "AF_BLUETOOTH", None)
+    bt_rfcomm = getattr(socket, "BTPROTO_RFCOMM", None)
+    if af_bt is None or bt_rfcomm is None:
+        return False
+    frame = build_huawei_spp_frame(cmd, params)
+    sock = socket.socket(af_bt, socket.SOCK_STREAM, bt_rfcomm)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((address, port))
+        sock.sendall(frame)
+        # Brief read window so the headset processes the command before RFCOMM teardown.
+        sock.settimeout(0.35)
+        try:
+            sock.recv(256)
+        except (TimeoutError, socket.timeout):
+            pass
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def set_huawei_spp_peer_connected(
+    address: str,
+    peer_mac_hex: str,
+    connected: bool,
+    *,
+    port: int = FREECLIP_SPP_PORT,
+    timeout: float = 2.5,
+) -> bool:
+    try:
+        mac_bytes = bytes.fromhex(peer_mac_hex.replace(":", "").strip())
+    except ValueError:
+        return False
+    if len(mac_bytes) != 6:
+        return False
+    action = HUAWEI_SPP_DC_CONNECT if connected else HUAWEI_SPP_DC_DISCONNECT
+    return send_huawei_spp_command(
+        address,
+        HUAWEI_SPP_DUAL_CONNECT_EXEC_CMD,
+        [(action, mac_bytes)],
+        port=port,
+        timeout=timeout,
+    )
+
+
+def set_huawei_spp_auto_pause(
+    address: str,
+    enabled: bool,
+    *,
+    port: int = FREECLIP_SPP_PORT,
+    timeout: float = 2.5,
+) -> bool:
+    return send_huawei_spp_command(
+        address,
+        HUAWEI_SPP_AUTO_PAUSE_WRITE_CMD,
+        [(1, bytes([1 if enabled else 0]))],
+        port=port,
+        timeout=timeout,
+    )
+
+
+def format_freeclip_battery_compact(detail: dict | None) -> str:
+    if not detail:
+        return ""
+    left = detail.get("left")
+    right = detail.get("right")
+    case = detail.get("case")
+    parts: list[str] = []
+    if left is not None or right is not None:
+        l_chg = "⚡" if detail.get("left_charging") else ""
+        r_chg = "⚡" if detail.get("right_charging") else ""
+        parts.append(f"L{l_chg}{left}" if left is not None else "L--")
+        parts.append(f"R{r_chg}{right}" if right is not None else "R--")
+    if case is not None:
+        c_chg = "⚡" if detail.get("case_charging") else ""
+        parts.append(f"C{c_chg}{case}")
+    return " ".join(parts)
+
+
+def format_freeclip_battery_tooltip(detail: dict | None) -> str:
+    if not detail:
+        return ""
+    parts: list[str] = []
+    left = detail.get("left")
+    right = detail.get("right")
+    case = detail.get("case")
+    if left is not None or right is not None:
+        l_sfx = "⚡" if detail.get("left_charging") else ""
+        r_sfx = "⚡" if detail.get("right_charging") else ""
+        l_case = " (in case)" if detail.get("left_in_case") else ""
+        r_case = " (in case)" if detail.get("right_in_case") else ""
+        parts.append(f"L {left}%{l_sfx}{l_case}" if left is not None else f"L --{l_case}")
+        parts.append(f"R {right}%{r_sfx}{r_case}" if right is not None else f"R --{r_case}")
+    if case is not None:
+        c_sfx = "⚡" if detail.get("case_charging") else ""
+        parts.append(f"Case {case}%{c_sfx}")
+    if not parts:
+        return ""
+    return "Battery  " + "  ·  ".join(parts)
+
+
+def min_active_earbud_battery(detail: dict | None) -> int | None:
+    if not detail:
+        return None
+    vals: list[int] = []
+    for side in ("left", "right"):
+        val = detail.get(side)
+        if val is not None and not detail.get(f"{side}_charging") and not detail.get(f"{side}_in_case"):
+            vals.append(int(val))
+    return min(vals) if vals else None
 
 
 def bt_profile_details(name: str, description: str = "") -> tuple[str, str, str]:
@@ -1638,15 +2030,30 @@ class BluetoothProvider:
         r"key:'freeclip\.session\.transport-dead'\s+value:'\"([^\"]*)\"'"
     )
     RECONNECT_COOLDOWN_SECS = 15.0
+    SPP_POLL_SECS = 60
+    SPP_HFP_POLL_SECS = 180
+    SPP_RETRY_COOLDOWN_SECS = 15.0
+    HFP_ISOLATE_DELAY_MS = 2000
+    HFP_RESTORE_DELAY_MS = 5000
+    PREFS_PATH = Path.home() / ".local" / "state" / "tray-backend" / "freeclip-prefs.json"
 
-    def __init__(self, system_bus: Gio.DBusConnection | None, emit: Emitter) -> None:
+    def __init__(
+        self,
+        system_bus: Gio.DBusConnection | None,
+        emit: Emitter,
+        *,
+        phone_call_active_fn=None,
+    ) -> None:
         self.bus = system_bus
         self.emit = emit
+        self._phone_call_active_fn = phone_call_active_fn
         self.devices: dict[str, dict] = {}
         self.cards: dict[str, dict] = {}
         self.session: dict = {}
         self.adapter_powered = False
+        self.adapter_addresses: set[str] = set()
         self.output_muted = False
+        self.hfp_stream_running = False
         self._pending = False
         self._last_refresh = 0.0
         self._last_reconnect = -self.RECONNECT_COOLDOWN_SECS
@@ -1654,6 +2061,18 @@ class BluetoothProvider:
         self._reconnecting = False
         self._deferred_reconnect = False
         self._reconnect_lock = threading.Lock()
+        self._spp_battery: dict[str, dict] = {}
+        self._spp_auto_pause: bool | None = None
+        self._spp_peers: list[dict] = []
+        self._spp_last_query = 0.0
+        self._spp_inflight = False
+        self._spp_lock = threading.Lock()
+        self._spp_timer_id: int | None = None
+        self._hfp_isolate_enabled = self._load_hfp_isolate_pref()
+        self._hfp_paused_peers: dict[str, str] = {}
+        self._hfp_isolate_timer_id: int | None = None
+        self._hfp_restore_timer_id: int | None = None
+        self._hfp_isolation_inflight = False
         self._metadata_proc: subprocess.Popen | None = None
         self._metadata_recycle_pending = False
         self._procs: list[subprocess.Popen] = []
@@ -1665,7 +2084,28 @@ class BluetoothProvider:
             )
         self._spawn_watcher(["pactl", "subscribe"], self._on_pactl_line)
         self._spawn_watcher(["pw-metadata", "-n", "default", "-m"], self._on_metadata_line)
+        self._spp_timer_id = GLib.timeout_add_seconds(self.SPP_POLL_SECS, self._on_spp_poll_tick)
         self.refresh()
+
+    @classmethod
+    def _load_hfp_isolate_pref(cls) -> bool:
+        try:
+            data = json.loads(cls.PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("hfp_isolate_peers"), bool):
+                return data["hfp_isolate_peers"]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return True
+
+    @classmethod
+    def _save_hfp_isolate_pref(cls, enabled: bool) -> None:
+        try:
+            cls.PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cls.PREFS_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"hfp_isolate_peers": bool(enabled)}) + "\n", encoding="utf-8")
+            tmp.replace(cls.PREFS_PATH)
+        except OSError:
+            pass
 
     def _spawn_watcher(self, argv: list[str], handler) -> None:
         if not shutil.which(argv[0]):
@@ -1855,6 +2295,7 @@ class BluetoothProvider:
     def _load_bluez(self) -> None:
         self.devices = {}
         self.adapter_powered = False
+        self.adapter_addresses = set()
         if self.bus is None:
             return
         try:
@@ -1869,6 +2310,9 @@ class BluetoothProvider:
             adapter = ifaces.get("org.bluez.Adapter1")
             if adapter:
                 self.adapter_powered = self.adapter_powered or bool(adapter.get("Powered", False))
+                a_addr = str(adapter.get("Address", "")).upper()
+                if a_addr:
+                    self.adapter_addresses.add(a_addr)
             dev = ifaces.get("org.bluez.Device1")
             if not dev:
                 continue
@@ -1937,6 +2381,183 @@ class BluetoothProvider:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    def _load_hfp_active(self) -> None:
+        running = False
+        prefix = f"bluez_output.{FREECLIP_ADDRESS.replace(':', '_')}."
+        try:
+            out = subprocess.run(
+                ["pactl", "list", "sinks", "short"],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout
+            for line in out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 5 and cols[1].startswith(prefix) and cols[4].strip() == "RUNNING":
+                    running = True
+                    break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.hfp_stream_running = running and self._managed_profile()[0] == "hfp"
+
+    def _phone_call_active(self) -> bool:
+        fn = getattr(self, "_phone_call_active_fn", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def _cancel_hfp_timers(self) -> None:
+        for attr in ("_hfp_isolate_timer_id", "_hfp_restore_timer_id"):
+            tid = getattr(self, attr, None)
+            if tid is not None:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _reconcile_hfp_isolation(self, *, immediate_restore: bool = False) -> None:
+        paused = getattr(self, "_hfp_paused_peers", None)
+        if paused is None:
+            return
+        connected = bool(self.devices.get(FREECLIP_ADDRESS, {}).get("connected"))
+        isolate_on = bool(getattr(self, "_hfp_isolate_enabled", False))
+        want_isolate = (
+            connected
+            and isolate_on
+            and bool(getattr(self, "hfp_stream_running", False))
+            and self._can_query_spp()
+            and not self._phone_call_active()
+        )
+        if want_isolate:
+            restore_tid = getattr(self, "_hfp_restore_timer_id", None)
+            if restore_tid is not None:
+                try:
+                    GLib.source_remove(restore_tid)
+                except Exception:
+                    pass
+                self._hfp_restore_timer_id = None
+            if not paused and getattr(self, "_hfp_isolate_timer_id", None) is None:
+                self._hfp_isolate_timer_id = GLib.timeout_add(
+                    self.HFP_ISOLATE_DELAY_MS,
+                    self._on_hfp_isolate_timer,
+                )
+            return
+
+        isolate_tid = getattr(self, "_hfp_isolate_timer_id", None)
+        if isolate_tid is not None:
+            try:
+                GLib.source_remove(isolate_tid)
+            except Exception:
+                pass
+            self._hfp_isolate_timer_id = None
+
+        if not connected:
+            paused.clear()
+            return
+        if not paused:
+            return
+        if immediate_restore:
+            restore_tid = getattr(self, "_hfp_restore_timer_id", None)
+            if restore_tid is not None:
+                try:
+                    GLib.source_remove(restore_tid)
+                except Exception:
+                    pass
+                self._hfp_restore_timer_id = None
+            self._start_hfp_restore()
+        elif getattr(self, "_hfp_restore_timer_id", None) is None:
+            self._hfp_restore_timer_id = GLib.timeout_add(
+                self.HFP_RESTORE_DELAY_MS,
+                self._on_hfp_restore_timer,
+            )
+
+    def _on_hfp_isolate_timer(self) -> bool:
+        self._hfp_isolate_timer_id = None
+        if (
+            not getattr(self, "_hfp_isolate_enabled", False)
+            or not getattr(self, "hfp_stream_running", False)
+            or not self._can_query_spp()
+            or self._phone_call_active()
+        ):
+            return False
+        self._start_hfp_isolate()
+        return False
+
+    def _on_hfp_restore_timer(self) -> bool:
+        self._hfp_restore_timer_id = None
+        if getattr(self, "_hfp_isolate_enabled", False) and getattr(self, "hfp_stream_running", False):
+            return False
+        self._start_hfp_restore()
+        return False
+
+    def _start_hfp_isolate(self) -> None:
+        if getattr(self, "_hfp_isolation_inflight", False):
+            return
+        self._hfp_isolation_inflight = True
+        local_addrs = set(getattr(self, "adapter_addresses", set()))
+        threading.Thread(
+            target=self._run_hfp_isolate,
+            args=(FREECLIP_ADDRESS, local_addrs),
+            daemon=True,
+        ).start()
+
+    def _run_hfp_isolate(self, address: str, local_addrs: set[str]) -> None:
+        paused: dict[str, str] = {}
+        try:
+            state = query_huawei_spp_state(address, include_extras=True)
+            peers = (state or {}).get("peers") or []
+            for peer in peers:
+                if not peer.get("connected"):
+                    continue
+                mac = str(peer.get("mac", ""))
+                if not mac or is_local_spp_mac(mac, local_addrs):
+                    continue
+                if set_huawei_spp_peer_connected(address, mac, False):
+                    paused[mac] = str(peer.get("name") or mac)
+        finally:
+            GLib.idle_add(self._on_hfp_isolate_done, paused)
+
+    def _on_hfp_isolate_done(self, paused: dict[str, str]) -> bool:
+        self._hfp_isolation_inflight = False
+        if paused:
+            self._hfp_paused_peers.update(paused)
+            self._emit_snapshot()
+            GLib.timeout_add(1200, lambda: (self._schedule_spp_query(force=True), False)[1])
+            if not getattr(self, "hfp_stream_running", False) or not getattr(self, "_hfp_isolate_enabled", False):
+                self._reconcile_hfp_isolation(immediate_restore=True)
+        return False
+
+    def _start_hfp_restore(self) -> None:
+        if getattr(self, "_hfp_isolation_inflight", False) or not self._hfp_paused_peers:
+            return
+        self._hfp_isolation_inflight = True
+        to_restore = dict(self._hfp_paused_peers)
+        threading.Thread(
+            target=self._run_hfp_restore,
+            args=(FREECLIP_ADDRESS, to_restore),
+            daemon=True,
+        ).start()
+
+    def _run_hfp_restore(self, address: str, to_restore: dict[str, str]) -> None:
+        restored: list[str] = []
+        try:
+            for mac in to_restore:
+                if set_huawei_spp_peer_connected(address, mac, True):
+                    restored.append(mac)
+        finally:
+            GLib.idle_add(self._on_hfp_restore_done, restored)
+
+    def _on_hfp_restore_done(self, restored: list[str]) -> bool:
+        self._hfp_isolation_inflight = False
+        for mac in restored:
+            self._hfp_paused_peers.pop(mac, None)
+        self._emit_snapshot()
+        if restored:
+            GLib.timeout_add(1500, lambda: (self._schedule_spp_query(force=True), False)[1])
+        return False
+
     def _managed_profile(self) -> tuple[str, str, str]:
         st = str(self.session.get("state", ""))
         desired = str(self.session.get("desired_mode", ""))
@@ -1954,21 +2575,111 @@ class BluetoothProvider:
             return ("local", *BT_PROFILE_STYLES["local"][:2])
         return ("", "", "")
 
+    def _on_spp_poll_tick(self) -> bool:
+        self._schedule_spp_query(force=False)
+        return True
+
+    def _can_query_spp(self) -> bool:
+        info = self.devices.get(FREECLIP_ADDRESS)
+        if not info or not info.get("connected"):
+            return False
+        if getattr(self, "_reconnecting", False):
+            return False
+        st = str(self.session.get("state", ""))
+        if st.endswith(("_STARTING", "_RECOVERING", "_RECONNECTING")):
+            return False
+        return True
+
+    def _schedule_spp_query(self, *, force: bool = False) -> None:
+        spp_map = getattr(self, "_spp_battery", None)
+        if spp_map is None:
+            return
+        info = self.devices.get(FREECLIP_ADDRESS)
+        if not info or not info.get("connected"):
+            if FREECLIP_ADDRESS in spp_map:
+                spp_map.pop(FREECLIP_ADDRESS, None)
+            return
+        if not self._can_query_spp():
+            return
+        now = time.monotonic()
+        last_query = getattr(self, "_spp_last_query", 0.0)
+        if not force and last_query > 0.0:
+            poll_secs = self.SPP_HFP_POLL_SECS if getattr(self, "hfp_stream_running", False) else self.SPP_POLL_SECS
+            cooldown = (poll_secs - 5) if FREECLIP_ADDRESS in spp_map else self.SPP_RETRY_COOLDOWN_SECS
+            if (now - last_query) < cooldown:
+                return
+        lock = getattr(self, "_spp_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if getattr(self, "_spp_inflight", False):
+                return
+            self._spp_inflight = True
+        threading.Thread(
+            target=self._run_spp_query,
+            args=(FREECLIP_ADDRESS,),
+            daemon=True,
+        ).start()
+
+    def _run_spp_query(self, address: str) -> None:
+        state = None
+        try:
+            state = query_huawei_spp_state(address, include_extras=True)
+        finally:
+            with self._spp_lock:
+                self._spp_inflight = False
+        GLib.idle_add(self._on_spp_state_result, address, state)
+
+    def _on_spp_state_result(self, address: str, state: dict | None) -> bool:
+        self._spp_last_query = time.monotonic()
+        if state is None or not self.devices.get(address, {}).get("connected"):
+            return False
+        changed = False
+        detail = state.get("battery")
+        if detail is not None and self._spp_battery.get(address) != detail:
+            self._spp_battery[address] = detail
+            changed = True
+        ap = state.get("auto_pause")
+        if ap is not None and self._spp_auto_pause != ap:
+            self._spp_auto_pause = ap
+            changed = True
+        peers = state.get("peers")
+        if peers is not None and self._spp_peers != peers:
+            self._spp_peers = peers
+            changed = True
+        if changed:
+            self._emit_snapshot()
+        return False
+
     def refresh(self) -> None:
         self._last_refresh = time.monotonic()
         self._load_bluez()
         self._load_cards()
         self._load_session()
         self._load_mute()
+        self._load_hfp_active()
+        spp_map = getattr(self, "_spp_battery", None)
+        if spp_map is not None:
+            for addr in list(spp_map):
+                if not self.devices.get(addr, {}).get("connected"):
+                    spp_map.pop(addr, None)
+                    if addr == FREECLIP_ADDRESS:
+                        self._spp_auto_pause = None
+                        self._spp_peers = []
         self._emit_snapshot()
+        self._schedule_spp_query(force=False)
+        self._reconcile_hfp_isolation()
 
     def _emit_snapshot(self) -> None:
         connected = [
             (addr, info) for addr, info in sorted(self.devices.items())
             if info.get("connected")
         ]
+        spp_map = getattr(self, "_spp_battery", {})
         dev_list = []
         primary_key = ""
+        primary_detail: dict | None = None
+        primary_battery: int | None = None
         for addr, info in connected:
             card = self.cards.get(addr)
             if addr == FREECLIP_ADDRESS:
@@ -2005,10 +2716,44 @@ class BluetoothProvider:
                         "active": pname == active_name,
                     })
 
+            detail = spp_map.get(addr)
+            battery = info["battery"]
+            if detail and detail.get("overall") is not None:
+                battery = detail["overall"]
+            if primary_detail is None and detail is not None:
+                primary_detail = detail
+            if primary_battery is None and battery is not None:
+                primary_battery = battery
+
+            freeclip_controls = None
+            if addr == FREECLIP_ADDRESS:
+                local_addrs = getattr(self, "adapter_addresses", set())
+                paused_peers = getattr(self, "_hfp_paused_peers", {})
+                remote_peers = []
+                for p in getattr(self, "_spp_peers", []):
+                    mac = str(p.get("mac", ""))
+                    if not mac or is_local_spp_mac(mac, local_addrs):
+                        continue
+                    remote_peers.append({
+                        "mac": mac,
+                        "name": str(p.get("name") or mac),
+                        "connected": bool(p.get("connected")),
+                        "playing": bool(p.get("playing")),
+                        "paused_for_hfp": mac in paused_peers,
+                    })
+                freeclip_controls = {
+                    "hfp_isolate_peers": bool(getattr(self, "_hfp_isolate_enabled", True)),
+                    "isolated_names": list(paused_peers.values()),
+                    "auto_pause": getattr(self, "_spp_auto_pause", None),
+                    "peers": remote_peers,
+                }
+
             dev_list.append({
                 "address": addr,
                 "name": info["name"],
-                "battery": info["battery"],
+                "battery": battery,
+                "battery_detail": detail,
+                "freeclip_controls": freeclip_controls,
                 "card": card.get("name", "") if card else "",
                 "active_key": pkey,
                 "active_label": plabel,
@@ -2040,13 +2785,26 @@ class BluetoothProvider:
                     tooltip.append(f"Profile  {d['active_label']}  ·  {d['active_purpose']}")
                 else:
                     tooltip.append("Connected")
-                if d["battery"] is not None:
+                detail_line = format_freeclip_battery_tooltip(d["battery_detail"])
+                if detail_line:
+                    tooltip.append(detail_line)
+                elif d["battery"] is not None:
                     tooltip.append(f"Battery  {d['battery']}%")
+                fc = d.get("freeclip_controls")
+                if fc and fc.get("isolated_names"):
+                    tooltip.append(f"HFP 避让中  已暂断 {', '.join(fc['isolated_names'])}（结束自动回连）")
         elif self.adapter_powered and not connected:
             tooltip = ["Bluetooth is on", "No devices connected"]
 
         if self.adapter_powered and self.output_muted:
             tooltip.append("Output muted — Ctrl-F1 to unmute")
+
+        battery_text = ""
+        if self.adapter_powered and connected:
+            battery_text = format_freeclip_battery_compact(primary_detail)
+            if not battery_text and primary_battery is not None:
+                battery_text = f"{primary_battery}%"
+        min_earbud = min_active_earbud_battery(primary_detail) if (self.adapter_powered and connected) else None
 
         self.emit.send("bluetooth", {
             "powered": self.adapter_powered,
@@ -2054,11 +2812,29 @@ class BluetoothProvider:
             "profile": primary_key,
             "label": label,
             "color": color,
+            "battery_text": battery_text,
+            "battery_detail": primary_detail if (self.adapter_powered and connected) else None,
+            "min_earbud_battery": min_earbud,
             "tooltip": tooltip,
             "devices": dev_list,
         })
 
     def cleanup(self) -> None:
+        self._cancel_hfp_timers()
+        paused = getattr(self, "_hfp_paused_peers", None)
+        if paused and self.devices.get(FREECLIP_ADDRESS, {}).get("connected"):
+            for mac in list(paused):
+                try:
+                    set_huawei_spp_peer_connected(FREECLIP_ADDRESS, mac, True, timeout=1.5)
+                except Exception:
+                    pass
+            paused.clear()
+        if getattr(self, "_spp_timer_id", None) is not None:
+            try:
+                GLib.source_remove(self._spp_timer_id)
+            except Exception:
+                pass
+            self._spp_timer_id = None
         for proc in self._procs:
             try:
                 proc.terminate()
@@ -2086,10 +2862,38 @@ class BluetoothProvider:
             elif card and prof:
                 spawn_detached(["pactl", "set-card-profile", card, prof])
             GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
+        elif action == "bluetooth.toggle_hfp_isolate":
+            self._hfp_isolate_enabled = not bool(getattr(self, "_hfp_isolate_enabled", True))
+            self._save_hfp_isolate_pref(self._hfp_isolate_enabled)
+            self._emit_snapshot()
+            self._reconcile_hfp_isolation(immediate_restore=not self._hfp_isolate_enabled)
+        elif action == "bluetooth.toggle_auto_pause":
+            cur = getattr(self, "_spp_auto_pause", None)
+            target = not bool(cur) if cur is not None else False
+            self._spp_auto_pause = target
+            self._emit_snapshot()
+            def _apply_auto_pause() -> None:
+                set_huawei_spp_auto_pause(FREECLIP_ADDRESS, target)
+                GLib.idle_add(lambda: (self._schedule_spp_query(force=True), False)[1])
+            threading.Thread(target=_apply_auto_pause, daemon=True).start()
+        elif action in ("bluetooth.peer_connect", "bluetooth.peer_disconnect"):
+            mac = str(msg.get("mac", "")).strip().lower()
+            want_conn = action == "bluetooth.peer_connect"
+            if mac and not is_local_spp_mac(mac, getattr(self, "adapter_addresses", set())):
+                if want_conn:
+                    self._hfp_paused_peers.pop(mac, None)
+                def _apply_peer() -> None:
+                    set_huawei_spp_peer_connected(FREECLIP_ADDRESS, mac, want_conn)
+                    GLib.idle_add(lambda: (
+                        GLib.timeout_add(1200, lambda: (self._schedule_spp_query(force=True), False)[1]),
+                        False,
+                    )[1])
+                threading.Thread(target=_apply_peer, daemon=True).start()
         elif action == "bluetooth.settings":
             spawn_detached(["bzmenu", "--launcher", "rofi", "--interactive"])
         elif action == "bluetooth.refresh":
             self.refresh()
+            self._schedule_spp_query(force=True)
 
 
 class GpuProvider:
@@ -3007,6 +3811,7 @@ class PhoneMediaProvider:
         self._connected = False
         self._status = "disconnected"
         self._serial = ""
+        self._call_state = "idle"
         self._probe_failures = 0
         self._perm_retried_serial = ""
         self._refresh_in_flight = False
@@ -3242,10 +4047,15 @@ class PhoneMediaProvider:
             err_msg = str(exc)
         GLib.idle_add(self._finish_probe, payload, err_msg)
 
+    @property
+    def call_active(self) -> bool:
+        return self._connected and self._call_state in ("ringing", "offhook")
+
     def _finish_probe(self, payload: dict | None, err_msg: str = "") -> bool:
         self._refresh_in_flight = False
         if payload is not None and self._connected:
             self._probe_failures = 0
+            self._call_state = str(payload.get("call_state", "idle"))
             self.emit.send("phone_media", payload)
         elif self._connected and err_msg:
             self._probe_failures += 1
@@ -3322,11 +4132,15 @@ class TrayBackend:
 
         self.fcitx5 = Fcitx5Provider(self.session_bus, self.emit)
         self.network = NetworkProvider(self.system_bus, self.emit)
-        self.bluetooth = BluetoothProvider(self.system_bus, self.emit)
+        self.phone_media = PhoneMediaProvider(self.emit)
+        self.bluetooth = BluetoothProvider(
+            self.system_bus,
+            self.emit,
+            phone_call_active_fn=lambda: self.phone_media.call_active,
+        )
         self.gpu = GpuProvider(self.emit)
         self.battery = BatteryProvider(self.system_bus, self.emit)
         self.sysmon = SysmonProvider(self.emit)
-        self.phone_media = PhoneMediaProvider(self.emit)
         self.dock = WindowDockProvider(self.emit, bus=self.session_bus)
 
     def dispatch(self, line: str) -> None:

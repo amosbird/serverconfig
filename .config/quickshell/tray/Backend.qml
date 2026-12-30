@@ -21,6 +21,7 @@ Scope {
 
     property var bluetooth: ({
         powered: false, muted: false, profile: "", label: "OFF", color: "#4d525c",
+        battery_text: "", battery_detail: null, min_earbud_battery: null,
         tooltip: ["Bluetooth  loading…"], devices: []
     })
 

@@ -738,6 +738,216 @@ class TrayBackendTest(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(registered, ["org.kde.StatusNotifierItem-1236955-1"])
 
+    def test_huawei_spp_battery_parsing_formatting_and_snapshot(self):
+        from unittest import mock
+
+        req = module.build_huawei_spp_frame(
+            module.HUAWEI_SPP_GET_BATTERY_CMD,
+            [(1, b""), (2, b""), (3, b"")],
+        )
+        self.assertEqual(req.hex(" "), "5a 00 09 00 01 08 01 00 02 00 03 00 fb b9")
+
+        # Real HUAWEI FreeClip 2 capture: 0106 greeting followed by 0108 battery reply.
+        raw = bytes.fromhex(
+            "5a00030001063ebd"
+            "5a001b000108010120020325200103030000010402140a0502000006010af8b3"
+        )
+        detail = module.parse_huawei_spp_battery(raw)
+        self.assertEqual(
+            detail,
+            {
+                "overall": 32,
+                "left": 37,
+                "right": 32,
+                "case": 1,
+                "left_charging": False,
+                "right_charging": False,
+                "case_charging": True,
+                "left_in_case": False,
+                "right_in_case": False,
+            },
+        )
+        self.assertEqual(module.format_freeclip_battery_compact(detail), "L37 R32 C⚡1")
+        self.assertEqual(
+            module.format_freeclip_battery_tooltip(detail),
+            "Battery  L 37%  ·  R 32%  ·  Case 1%⚡",
+        )
+        self.assertEqual(module.min_active_earbud_battery(detail), 32)
+
+        # Corrupted CRC must be rejected.
+        bad = bytearray(raw)
+        bad[-1] ^= 0xFF
+        self.assertIsNone(module.parse_huawei_spp_battery(bytes(bad)))
+
+        # Unsolicited 0127 push with one earbud missing (0) and closed case (0).
+        push = module.build_huawei_spp_frame(
+            module.HUAWEI_SPP_BATTERY_NOTIFY_CMD,
+            [(1, bytes([55])), (2, bytes([0, 55, 0])), (3, bytes([0, 1, 0])), (5, bytes([1, 0]))],
+        )
+        parsed_push = module.parse_huawei_spp_battery(push)
+        self.assertIsNotNone(parsed_push)
+        assert parsed_push is not None
+        self.assertIsNone(parsed_push["left"])
+        self.assertEqual(parsed_push["right"], 55)
+        self.assertIsNone(parsed_push["case"])
+        self.assertTrue(parsed_push["right_charging"])
+        self.assertTrue(parsed_push["left_in_case"])
+        self.assertEqual(module.format_freeclip_battery_compact(parsed_push), "L-- R⚡55")
+        self.assertIsNone(module.min_active_earbud_battery(parsed_push))
+
+        # BluetoothProvider snapshot integrates SPP detail and guards against querying mid-switch.
+        prov = object.__new__(module.BluetoothProvider)
+        emitted = []
+        prov.emit = mock.Mock(send=lambda kind, data: emitted.append((kind, data)))
+        prov.adapter_powered = True
+        prov.output_muted = False
+        prov.cards = {}
+        prov.session = {"state": "HFP_READY", "desired_mode": "hfp"}
+        prov._reconnecting = False
+        prov.devices = {
+            module.FREECLIP_ADDRESS: {
+                "name": "HUAWEI FreeClip 2",
+                "connected": True,
+                "battery": 40,
+            }
+        }
+        prov._spp_battery = {module.FREECLIP_ADDRESS: detail}
+
+        self.assertTrue(prov._can_query_spp())
+        prov.session["state"] = "HFP_STARTING"
+        self.assertFalse(prov._can_query_spp())
+        prov.session["state"] = "HFP_READY"
+
+        prov._emit_snapshot()
+        payload = emitted[-1][1]
+        self.assertEqual(payload["battery_text"], "L37 R32 C⚡1")
+        self.assertEqual(payload["min_earbud_battery"], 32)
+        self.assertEqual(payload["devices"][0]["battery"], 32)
+        self.assertEqual(payload["devices"][0]["battery_detail"], detail)
+        self.assertIn("Battery  L 37%  ·  R 32%  ·  Case 1%⚡", payload["tooltip"])
+
+    def test_huawei_spp_dual_connect_parsing_local_mac_guard_and_hfp_isolation(self):
+        from unittest import mock
+
+        # Real FreeClip 2 2B31 + 2B11 frames (abx1gen3 wire MAC is byte-reversed Adapter1 Address).
+        local_wire_mac = bytes([2, 35, 137, 110, 121, 76])
+        phone_wire_mac = bytes([142, 53, 140, 123, 44, 240])
+        raw = (
+            module.build_huawei_spp_frame(module.HUAWEI_SPP_AUTO_PAUSE_READ_CMD, [(1, b"\x01")])
+            + module.build_huawei_spp_frame(
+                module.HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD,
+                [
+                    (2, b"\x02"),
+                    (3, b"\x00"),
+                    (4, local_wire_mac),
+                    (5, b"\x01"),
+                    (7, b"\x00"),
+                    (8, b"\x01"),
+                    (9, b"abx1gen3"),
+                ],
+            )
+            + module.build_huawei_spp_frame(
+                module.HUAWEI_SPP_DUAL_CONNECT_ENUM_CMD,
+                [
+                    (2, b"\x02"),
+                    (3, b"\x01"),
+                    (4, phone_wire_mac),
+                    (5, b"\x09"),
+                    (7, b"\x00"),
+                    (8, b"\x01"),
+                    (9, b"REDMI K80"),
+                ],
+            )
+        )
+        self.assertTrue(module.parse_huawei_spp_auto_pause(raw))
+        peers = module.parse_huawei_spp_dual_connect(raw)
+        self.assertEqual(len(peers), 2)
+        self.assertTrue(module.is_local_spp_mac(local_wire_mac.hex(), {"4C:79:6E:89:23:02"}))
+        self.assertFalse(module.is_local_spp_mac(phone_wire_mac.hex(), {"4C:79:6E:89:23:02"}))
+        phone_peer = [p for p in peers if p["name"] == "REDMI K80"][0]
+        self.assertTrue(phone_peer["connected"])
+        self.assertTrue(phone_peer["playing"])
+
+        # HFP isolation state machine: never disconnects local host, respects phone-call guard,
+        # disconnects remote peers on active HFP, and restores them when HFP stops.
+        prov = object.__new__(module.BluetoothProvider)
+        emitted = []
+        prov.emit = mock.Mock(send=lambda kind, data: emitted.append((kind, data)))
+        prov.adapter_powered = True
+        prov.adapter_addresses = {"4C:79:6E:89:23:02"}
+        prov.output_muted = False
+        prov.cards = {}
+        prov.session = {"state": "HFP_READY", "desired_mode": "hfp"}
+        prov._reconnecting = False
+        prov.hfp_stream_running = True
+        prov._phone_call_active_fn = lambda: True
+        prov._hfp_isolate_enabled = True
+        prov._hfp_paused_peers = {}
+        prov._hfp_isolate_timer_id = None
+        prov._hfp_restore_timer_id = None
+        prov._hfp_isolation_inflight = False
+        prov._spp_battery = {}
+        prov._spp_auto_pause = True
+        prov._spp_peers = peers
+        prov.devices = {
+            module.FREECLIP_ADDRESS: {
+                "name": "HUAWEI FreeClip 2",
+                "connected": True,
+                "battery": 30,
+            }
+        }
+
+        # Guarded while phone call is active: no isolate timer scheduled.
+        with mock.patch.object(module.GLib, "timeout_add") as to_mock:
+            prov._reconcile_hfp_isolation()
+            to_mock.assert_not_called()
+
+        # Once phone call ends, isolate timer schedules cleanly.
+        prov._phone_call_active_fn = lambda: False
+        with mock.patch.object(module.GLib, "timeout_add", return_value=77) as to_mock:
+            prov._reconcile_hfp_isolation()
+            to_mock.assert_called_once_with(
+                module.BluetoothProvider.HFP_ISOLATE_DELAY_MS,
+                prov._on_hfp_isolate_timer,
+            )
+        self.assertEqual(prov._hfp_isolate_timer_id, 77)
+
+        # Worker disconnects only REDMI K80 (never local abx1gen3) and records it for restore.
+        spp_calls = []
+
+        def _fake_set_peer(addr, mac, conn, **_kw):
+            spp_calls.append((addr, mac, conn))
+            return True
+
+        with (
+            mock.patch.object(module, "query_huawei_spp_state", return_value={"peers": peers}),
+            mock.patch.object(module, "set_huawei_spp_peer_connected", side_effect=_fake_set_peer),
+            mock.patch.object(module.GLib, "idle_add", side_effect=lambda fn, *a: fn(*a)),
+            mock.patch.object(module.GLib, "timeout_add"),
+        ):
+            prov._hfp_isolation_inflight = True
+            prov._run_hfp_isolate(module.FREECLIP_ADDRESS, prov.adapter_addresses)
+        self.assertEqual(spp_calls, [(module.FREECLIP_ADDRESS, phone_wire_mac.hex(), False)])
+        self.assertEqual(prov._hfp_paused_peers, {phone_wire_mac.hex(): "REDMI K80"})
+        fc = emitted[-1][1]["devices"][0]["freeclip_controls"]
+        self.assertEqual(fc["isolated_names"], ["REDMI K80"])
+        self.assertEqual([p["name"] for p in fc["peers"]], ["REDMI K80"])
+
+        # When HFP stream stops, restore worker reconnects REDMI K80.
+        prov.hfp_stream_running = False
+        with (
+            mock.patch.object(module, "set_huawei_spp_peer_connected", side_effect=_fake_set_peer),
+            mock.patch.object(module.GLib, "idle_add", side_effect=lambda fn, *a: fn(*a)),
+            mock.patch.object(module.GLib, "timeout_add"),
+        ):
+            prov._hfp_isolation_inflight = True
+            prov._run_hfp_restore(module.FREECLIP_ADDRESS, dict(prov._hfp_paused_peers))
+        self.assertEqual(
+            spp_calls[-1],
+            (module.FREECLIP_ADDRESS, phone_wire_mac.hex(), True),
+        )
+        self.assertEqual(prov._hfp_paused_peers, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1087,9 +1087,123 @@ class QtileConfigTest(unittest.TestCase):
             # 4. Already on group "4" with sub-window focused: jumps back to primary window.
             fixture.manager.current_screen.set_group(group_4)
             doc.focus()
+            fixture.manager.trace.clear()
             activate(fixture.manager)
             self.assertIs(group_4.current_window, main)
+            self.assertEqual(
+                [event for event in fixture.manager.trace if event[0] == "spawn"],
+                [],
+            )
+
+            # 5. Already on group "4" with primary window focused: spawns feishu-ctl next-unread.
+            activate(fixture.manager)
+            self.assertEqual(
+                [event for event in fixture.manager.trace if event[0] == "spawn"],
+                [("spawn", "feishu-ctl next-unread --wid 401")],
+            )
             self.assertEqual(desktop.FEISHU_GROUP, "4")
+
+    def test_feishu_primary_window_close_quits_app_while_secondary_only_closes_self(self):
+        with OfflineQtile() as fixture:
+            fixture.load()
+            fixture.manager.rebuild()
+            desktop = fixture.module("desktop")
+            patches = fixture.module("patches")
+            from libqtile.backend.base import FloatStates
+            from libqtile.core.manager import Qtile
+
+            main = FakeWindow(fixture.manager, wid=501, group="4", name="飞书")
+            main.get_wm_class = lambda: ("feishu", "Feishu")
+            main.get_pid = lambda: 424242
+            main._float_state = FloatStates.FLOATING
+            main.width = 1600
+            main.height = 900
+
+            doc = FakeWindow(fixture.manager, wid=502, group="4", name="项目周报 - 飞书")
+            doc.get_wm_class = lambda: ("feishu", "Feishu")
+            doc.get_pid = lambda: 424242
+            doc._float_state = FloatStates.MAXIMIZED
+            doc.width = 3840
+            doc.height = 2112
+
+            other = FakeWindow(fixture.manager, wid=503, group="h", name="kitty")
+            other.get_wm_class = lambda: ("kitty", "kitty")
+            other.get_pid = lambda: 515151
+
+            # Exact "飞书" title beats maximized secondary "项目周报 - 飞书".
+            self.assertTrue(desktop.is_feishu_primary_window(main))
+            self.assertFalse(desktop.is_feishu_primary_window(doc))
+            self.assertFalse(desktop.is_feishu_primary_window(other))
+
+            # 1. Secondary Feishu window kill() uses normal _amos_kill() and does NOT quit app.
+            doc._amos_kill = mock.Mock()
+            fixture.manager.trace.clear()
+            patches.new_kill(doc)
+            doc._amos_kill.assert_called_once()
+            self.assertEqual(
+                [ev for ev in fixture.manager.trace if ev[0] == "spawn"],
+                [],
+            )
+
+            # 2. Non-Feishu window kill() uses normal _amos_kill().
+            other._amos_kill = mock.Mock()
+            patches.new_kill(other)
+            other._amos_kill.assert_called_once()
+
+            # 3. Primary Feishu window kill() triggers feishu-ctl quit --pid and deduplicates
+            # against the subsequent unmanage() during shutdown.
+            main._amos_kill = mock.Mock()
+            fixture.manager.trace.clear()
+            with (
+                mock.patch.object(desktop.time, "monotonic", side_effect=[100.0, 100.2, 105.0]),
+                mock.patch.object(
+                    Qtile,
+                    "_amos_unmanage",
+                    side_effect=lambda mgr, wid: mgr.windows_map.pop(wid, None),
+                    create=True,
+                ),
+            ):
+                patches.new_kill(main)
+                main._amos_kill.assert_not_called()
+                self.assertEqual(
+                    [ev for ev in fixture.manager.trace if ev[0] == "spawn"],
+                    [("spawn", "feishu-ctl quit --pid 424242")],
+                )
+                # Subsequent unmanage within cooldown does NOT double-spawn quit.
+                patches.new_unmanage(fixture.manager, main.wid)
+                self.assertEqual(
+                    [ev for ev in fixture.manager.trace if ev[0] == "spawn"],
+                    [("spawn", "feishu-ctl quit --pid 424242")],
+                )
+
+                # 4. Direct CSD 'X' button (unmanage without kill) after cooldown quits Feishu.
+                fixture.manager.windows_map[main.wid] = main
+                fixture.manager.trace.clear()
+                patches.new_unmanage(fixture.manager, main.wid)
+                self.assertEqual(
+                    [ev for ev in fixture.manager.trace if ev[0] == "spawn"],
+                    [("spawn", "feishu-ctl quit --pid 424242")],
+                )
+
+            # 5. Unmanage during Qtile reload (reload_active=True) NEVER quits Feishu.
+            fixture.manager.windows_map[main.wid] = main
+            fixture.manager._amos_runtime["reload_active"] = True
+            fixture.manager.trace.clear()
+            with (
+                mock.patch.object(desktop.time, "monotonic", return_value=200.0),
+                mock.patch.object(
+                    Qtile,
+                    "_amos_unmanage",
+                    side_effect=lambda mgr, wid: mgr.windows_map.pop(wid, None),
+                    create=True,
+                ),
+            ):
+                patches.new_unmanage(fixture.manager, main.wid)
+                self.assertEqual(
+                    [ev for ev in fixture.manager.trace if ev[0] == "spawn"],
+                    [],
+                )
+            fixture.manager._amos_runtime["reload_active"] = False
 
     def test_esc_closes_focused_wecom_wechat_floating_popups_without_global_grab(self):
         with OfflineQtile() as fixture:

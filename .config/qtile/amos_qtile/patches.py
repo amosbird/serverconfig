@@ -992,16 +992,36 @@ def new_window_init(self, window, qtile):
         raise
 
 
+def new_kill(self):
+    if runtime.desktop.is_feishu_primary_window(self):
+        if runtime.desktop.quit_feishu_for_window(getattr(self, "qtile", None), self):
+            return
+    return self._amos_kill()
+
+
+new_kill._cmd = True
+
+
 def new_unmanage(self, wid: int) -> None:
+    state = getattr(self, "_amos_runtime", None)
+    reloading = isinstance(state, dict) and bool(state.get("reload_active"))
+    windows_map = getattr(self, "windows_map", None)
+    closing_win = windows_map.get(wid) if isinstance(windows_map, dict) else None
+    feishu_primary_closing = (
+        not reloading
+        and closing_win is not None
+        and runtime.desktop.is_feishu_primary_window(closing_win)
+    )
     try:
         Qtile._amos_unmanage(self, wid)
     except Exception:
-        windows_map = getattr(self, "windows_map", None)
         if isinstance(windows_map, dict):
             windows_map.pop(wid, None)
         _purge_orphan_group_window(self, wid)
         raise
     _purge_orphan_group_window(self, wid)
+    if feishu_primary_closing:
+        runtime.desktop.quit_feishu_for_window(self, closing_win)
 
 
 def new_handle_ClientMessage(self, event):
@@ -2529,6 +2549,9 @@ def install(manager):
         if not hasattr(_Window, "_amos_focus"):
             _Window._amos_focus = _Window.focus
         _Window.focus = new_focus
+        if not hasattr(_Window, "_amos_kill"):
+            _Window._amos_kill = _Window.kill
+        _Window.kill = new_kill
         if not hasattr(_Window, "_amos_bring_to_front"):
             _Window._amos_bring_to_front = _Window.bring_to_front
         _Window.bring_to_front = new_bring_to_front

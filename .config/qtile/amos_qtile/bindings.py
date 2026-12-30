@@ -229,6 +229,15 @@ def focus_or_spawn_wechat():
     )
 
 
+def _feishu_jump_next_unread(manager, window):
+    spawn = getattr(manager, "spawn", None)
+    if not callable(spawn):
+        return
+    wid = getattr(getattr(window, "window", None), "wid", getattr(window, "wid", None))
+    cmd = f"feishu-ctl next-unread --wid {int(wid)}" if wid is not None else "feishu-ctl next-unread"
+    spawn(cmd)
+
+
 def focus_or_spawn_feishu():
     return focus_or_spawn_app(
         desktop.FEISHU_GROUP,
@@ -237,6 +246,7 @@ def focus_or_spawn_feishu():
         "feishu",
         "feishu_last_spawn",
         preferred_names=("飞书", "Feishu", "Lark"),
+        on_already_focused=_feishu_jump_next_unread,
     )
 
 

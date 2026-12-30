@@ -716,8 +716,28 @@ Scope {
             readonly property string btAlertLevel: {
                 const b = dockRoot.backend.bluetooth
                 if (!b || !b.powered) return "normal"
+                const d = b.battery_detail
+                if (d) {
+                    const leftMissing = (d.left === null || d.left === undefined) && !d.left_in_case
+                    const rightMissing = (d.right === null || d.right === undefined) && !d.right_in_case
+                    if (leftMissing !== rightMissing) return "danger"
+                }
+                if (b.min_earbud_battery !== null && b.min_earbud_battery !== undefined) {
+                    if (b.min_earbud_battery < 15) return "danger"
+                }
                 if (b.muted || (b.profile || "").toLowerCase() === "hfp") return "warn"
+                if (b.min_earbud_battery !== null && b.min_earbud_battery !== undefined && b.min_earbud_battery < 25)
+                    return "warn"
                 return "normal"
+            }
+
+            function btBudColor(val, charging, inCase, fallbackColor) {
+                if ((val === null || val === undefined) && !inCase) return "#fca5a5"
+                if (val !== null && val !== undefined && !charging && !inCase) {
+                    if (val < 15) return "#fca5a5"
+                    if (val < 25) return "#fcd34d"
+                }
+                return fallbackColor
             }
 
             readonly property string gpuAlertLevel: {
@@ -821,12 +841,23 @@ Scope {
                 return (hovered || active) ? "#f8faff" : "#c6d0e6"
             }
 
+            function sameStringArray(a, b) {
+                if (!a || !b || a.length !== b.length)
+                    return false
+                for (let i = 0; i < a.length; i++) {
+                    if (a[i] !== b[i])
+                        return false
+                }
+                return true
+            }
+
             function dismissTooltip() {
                 tipShowTimer.stop()
                 tipHideTimer.stop()
                 tipVisible = false
                 tipAnchor = null
-                tipLines = []
+                if (tipLines.length > 0)
+                    tipLines = []
                 tipWid = 0
             }
 
@@ -834,10 +865,12 @@ Scope {
                 if (!lines || lines.length === 0 || drawerMode !== "" || dockRoot.popupMapped || dockRoot.tipSuppressed)
                     return
                 tipHideTimer.stop()
+                const sameAnchor = (tipAnchor === anchorItem)
                 tipAnchor = anchorItem
-                tipLines = lines
+                if (!sameStringArray(tipLines, lines))
+                    tipLines = lines
                 tipWid = wid || 0
-                if (!tipVisible) {
+                if (!tipVisible && (!sameAnchor || !tipShowTimer.running)) {
                     tipShowTimer.restart()
                 }
             }
@@ -852,13 +885,7 @@ Scope {
             function windowTipLines(w) {
                 if (!w) return []
                 const title = w.title || w.app || ""
-                const state = w.minimized ? "已最小化 · "
-                    : (w.maximized ? "已最大化 · "
-                        : (w.focused ? "当前焦点 · " : ""))
-                const hint = panelWin.isDesktopMode
-                    ? "左键切换/最小化 · 右键最大化/还原 · 中键关闭"
-                    : "左键切换焦点 · 中键关闭"
-                return [title, state + hint]
+                return title ? [title] : []
             }
 
             function closeDrawer() {
@@ -933,7 +960,9 @@ Scope {
                     let tipFound = false
                     for (let i = 0; i < items.length; i++) {
                         if (items[i].wid === tipWid) {
-                            tipLines = windowTipLines(items[i])
+                            const nextLines = windowTipLines(items[i])
+                            if (!sameStringArray(tipLines, nextLines))
+                                tipLines = nextLines
                             tipFound = true
                             break
                         }
@@ -980,7 +1009,7 @@ Scope {
 
             Timer {
                 id: tipShowTimer
-                interval: 380
+                interval: 650
                 onTriggered: {
                     if (panelWin.dockShown && panelWin.drawerMode === "" && !dockRoot.popupMapped && !dockRoot.tipSuppressed && panelWin.tipAnchor && panelWin.tipAnchor.parent && panelWin.tipLines.length > 0) {
                         panelWin.tipVisible = true
@@ -1250,17 +1279,9 @@ Scope {
                                         z: 0
 
                                         onEntered: {
-                                            panelWin.showTipFor(
-                                                tile,
-                                                panelWin.windowTipLines({
-                                                    title: tile.title,
-                                                    app: tile.app,
-                                                    focused: tile.focused,
-                                                    minimized: tile.minimized,
-                                                    maximized: tile.maximized
-                                                }),
-                                                tile.wid
-                                            )
+                                            if (titleText.truncated) {
+                                                panelWin.showTipFor(tile, [tile.displayTitle], tile.wid)
+                                            }
                                         }
 
                                         onExited: {
@@ -1319,6 +1340,7 @@ Scope {
                                         }
 
                                         Text {
+                                            id: titleText
                                             Layout.fillWidth: true
                                             text: tile.displayTitle
                                             color: tile.isUrgent
@@ -1340,7 +1362,7 @@ Scope {
                                             Layout.preferredWidth: 16
                                             Layout.preferredHeight: 16
                                             radius: 4
-                                            visible: tile.isHovered
+                                            opacity: tile.isHovered ? 1.0 : 0.0
                                             color: closeMa.containsMouse ? "#d94848" : "transparent"
 
                                             Text {
@@ -1354,9 +1376,15 @@ Scope {
                                             MouseArea {
                                                 id: closeMa
                                                 anchors.fill: parent
+                                                enabled: tile.isHovered
                                                 hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 z: 2
+                                                onExited: {
+                                                    if (!tileMa.containsMouse) {
+                                                        panelWin.leaveTipFor(tile)
+                                                    }
+                                                }
                                                 onClicked: {
                                                     panelWin.dismissTooltip()
                                                     dockRoot.backend.send({ action: "dock.close", wid: tile.wid })
@@ -2164,6 +2192,60 @@ Scope {
                                 font.pixelSize: 13
                                 font.weight: v1BtChip.lvl === "normal" ? Font.Normal : Font.DemiBold
                             }
+                            Text {
+                                readonly property var bd: dockRoot.backend.bluetooth.battery_detail
+                                readonly property bool hasLR: !!(bd && ((bd.left !== null && bd.left !== undefined) || (bd.right !== null && bd.right !== undefined)))
+                                visible: !!dockRoot.backend.bluetooth.powered && hasLR
+                                text: {
+                                    if (!hasLR) return ""
+                                    const chg = bd.left_charging ? "⚡" : ""
+                                    return (bd.left !== null && bd.left !== undefined) ? ("L" + chg + bd.left) : "L--"
+                                }
+                                color: hasLR
+                                    ? panelWin.btBudColor(bd.left, bd.left_charging, bd.left_in_case, v1BtChip.fg)
+                                    : v1BtChip.fg
+                                opacity: hasLR && ((bd.left === null || bd.left === undefined) || (!bd.left_charging && !bd.left_in_case && bd.left < 25)) ? 1.0 : 0.85
+                                font.family: "Noto Sans CJK SC"
+                                font.pixelSize: 12
+                                font.weight: hasLR && ((bd.left === null || bd.left === undefined) || (!bd.left_charging && !bd.left_in_case && bd.left < 25)) ? Font.DemiBold : Font.Normal
+                            }
+                            Text {
+                                readonly property var bd: dockRoot.backend.bluetooth.battery_detail
+                                readonly property bool hasLR: !!(bd && ((bd.left !== null && bd.left !== undefined) || (bd.right !== null && bd.right !== undefined)))
+                                visible: !!dockRoot.backend.bluetooth.powered && hasLR
+                                text: {
+                                    if (!hasLR) return ""
+                                    const chg = bd.right_charging ? "⚡" : ""
+                                    return (bd.right !== null && bd.right !== undefined) ? ("R" + chg + bd.right) : "R--"
+                                }
+                                color: hasLR
+                                    ? panelWin.btBudColor(bd.right, bd.right_charging, bd.right_in_case, v1BtChip.fg)
+                                    : v1BtChip.fg
+                                opacity: hasLR && ((bd.right === null || bd.right === undefined) || (!bd.right_charging && !bd.right_in_case && bd.right < 25)) ? 1.0 : 0.85
+                                font.family: "Noto Sans CJK SC"
+                                font.pixelSize: 12
+                                font.weight: hasLR && ((bd.right === null || bd.right === undefined) || (!bd.right_charging && !bd.right_in_case && bd.right < 25)) ? Font.DemiBold : Font.Normal
+                            }
+                            Text {
+                                readonly property var bd: dockRoot.backend.bluetooth.battery_detail
+                                readonly property bool hasCase: !!(bd && bd.case !== null && bd.case !== undefined)
+                                visible: !!dockRoot.backend.bluetooth.powered && hasCase
+                                text: hasCase ? ("C" + (bd.case_charging ? "⚡" : "") + bd.case) : ""
+                                color: hasCase && !bd.case_charging && bd.case < 15 ? "#fca5a5" : v1BtChip.fg
+                                opacity: hasCase && !bd.case_charging && bd.case < 15 ? 0.95 : 0.72
+                                font.family: "Noto Sans CJK SC"
+                                font.pixelSize: 12
+                            }
+                            Text {
+                                readonly property var bd: dockRoot.backend.bluetooth.battery_detail
+                                readonly property bool hasStructured: !!(bd && ((bd.left !== null && bd.left !== undefined) || (bd.right !== null && bd.right !== undefined) || (bd.case !== null && bd.case !== undefined)))
+                                visible: !!dockRoot.backend.bluetooth.powered && !hasStructured && (dockRoot.backend.bluetooth.battery_text || "") !== ""
+                                text: dockRoot.backend.bluetooth.battery_text || ""
+                                color: v1BtChip.fg
+                                opacity: 0.85
+                                font.family: "Noto Sans CJK SC"
+                                font.pixelSize: 12
+                            }
                         }
 
                         MouseArea {
@@ -2384,6 +2466,8 @@ Scope {
                             Text {
                                 required property string modelData
                                 required property int index
+                                Layout.maximumWidth: 420
+                                elide: Text.ElideRight
                                 text: modelData
                                 color: index === 0 ? "#f4f7ff" : "#9aa5be"
                                 font.family: "Noto Sans CJK SC"

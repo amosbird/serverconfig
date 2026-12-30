@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import socket
 import time
 
@@ -1475,6 +1476,113 @@ def _read_proc_exe(pid):
         return None
 
 
+def _read_proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as stream:
+            return stream.read()
+    except OSError:
+        return None
+
+
+_CHROME_USER_DATA_DIR_PREFIX = b"--user-data-dir="
+_CHROME_USER_DATA_DIR_FLAG = b"--user-data-dir"
+_CHROME_PACKED_USER_DATA_DIR_RE = re.compile(rb"(?:^|\s)--user-data-dir(?:=|\s+)")
+
+
+def _main_chrome_profile_variants() -> frozenset[bytes]:
+    raw = os.environ.get("ABUSH_CHROME_PROFILE") or os.path.expanduser(
+        "~/.config/google-chrome-main"
+    )
+    expanded = os.path.expanduser(raw)
+    variants = {
+        os.fsencode(raw),
+        os.fsencode(expanded),
+        os.fsencode(os.path.normpath(expanded)),
+    }
+    try:
+        variants.add(os.fsencode(os.path.realpath(expanded)))
+    except OSError:
+        pass
+    return frozenset(v for v in variants if v)
+
+
+def _path_matches_variants(raw_path: bytes, variants: frozenset[bytes]) -> bool:
+    if not raw_path:
+        return False
+    if raw_path in variants:
+        return True
+    try:
+        text = os.fsdecode(raw_path)
+        expanded = os.path.expanduser(text)
+        candidates = {os.fsencode(os.path.normpath(expanded))}
+        try:
+            candidates.add(os.fsencode(os.path.realpath(expanded)))
+        except OSError:
+            pass
+        return bool(candidates & variants)
+    except (OSError, ValueError):
+        return False
+
+
+def cmdline_matches_chrome_profile(
+    payload: bytes, profile_variants: frozenset[bytes]
+) -> bool:
+    """Return True iff a Chrome /proc/<pid>/cmdline targets one of `profile_variants`."""
+    if not payload or not profile_variants:
+        return False
+    arguments = payload.split(b"\0")
+    last_value = None
+    for index in range(1, len(arguments)):
+        argument = arguments[index]
+        if argument.startswith(_CHROME_USER_DATA_DIR_PREFIX):
+            last_value = argument[len(_CHROME_USER_DATA_DIR_PREFIX):]
+        elif argument == _CHROME_USER_DATA_DIR_FLAG and index + 1 < len(arguments):
+            last_value = arguments[index + 1]
+    if last_value is not None:
+        return _path_matches_variants(last_value, profile_variants)
+
+    fields = [argument for argument in arguments if argument]
+    if len(fields) != 1 or b" " not in fields[0] or _CHROME_USER_DATA_DIR_FLAG not in fields[0]:
+        return False
+    packed = fields[0]
+    matches = list(_CHROME_PACKED_USER_DATA_DIR_RE.finditer(packed))
+    if not matches:
+        return False
+    rest = packed[matches[-1].end():]
+    if not rest:
+        return False
+    for variant in profile_variants:
+        if rest.startswith(variant):
+            suffix = rest[len(variant):].lstrip(b"/")
+            if not suffix or suffix[:1].isspace():
+                return True
+    token = rest.split(None, 1)[0]
+    return _path_matches_variants(token, profile_variants)
+
+
+def is_main_chrome_window(window) -> bool:
+    """Return True only for Chrome windows belonging to the canonical main browser profile."""
+    classes = _window_classes(window)
+    if "Google-chrome" not in classes:
+        return False
+    variants = _main_chrome_profile_variants()
+    pid = _window_pid(window)
+    if pid is not None:
+        payload = _read_proc_cmdline(pid)
+        if payload is not None:
+            return cmdline_matches_chrome_profile(payload, variants)
+    instance = classes[0] if classes and isinstance(classes[0], str) else ""
+    if instance.startswith("google-chrome (") and instance.endswith(")"):
+        return _path_matches_variants(
+            os.fsencode(instance[len("google-chrome ("):-1]),
+            variants,
+        )
+    return False
+
+
+MAIN_CHROME_MATCH = Match(wm_class="Google-chrome") & Match(func=is_main_chrome_window)
+
+
 def _window_exe(window):
     cached = getattr(window, "_amos_cached_exe", None)
     if isinstance(cached, str) and cached:
@@ -1654,7 +1762,7 @@ def _is_primary_candidate(window, main_titles):
 
 
 def is_app_primary_window(window):
-    """Return True only for the single canonical primary main window of WeCom or WeChat."""
+    """Return True only for the single canonical primary main window of WeCom/WeChat/Feishu."""
     if window is None:
         return False
     family = _primary_app_family(window)
@@ -1676,6 +1784,7 @@ def is_app_primary_window(window):
             canonical = min(
                 candidates,
                 key=lambda w: (
+                    getattr(w, "name", None) not in main_titles,
                     bool(getattr(w, "floating", False)),
                     not bool(getattr(w, "maximized", False)),
                     -(int(getattr(w, "width", 0) or 0) * int(getattr(w, "height", 0) or 0)),
@@ -1683,6 +1792,51 @@ def is_app_primary_window(window):
                 ),
             )
             return canonical is window
+    return True
+
+
+_FEISHU_QUIT_COOLDOWN = 2.0
+
+
+def is_feishu_primary_window(window) -> bool:
+    """Return True only for Feishu's single canonical primary main window."""
+    if window is None:
+        return False
+    family = _primary_app_family(window)
+    if family is None or family[0] is not FEISHU_PRIMARY_CLASSES:
+        return False
+    w = int(getattr(window, "width", 0) or 0)
+    h = int(getattr(window, "height", 0) or 0)
+    if w > 0 and h > 0 and (w < 600 or h < 400):
+        return False
+    return is_app_primary_window(window)
+
+
+def quit_feishu_for_window(manager, window) -> bool:
+    """Trigger a clean, non-blocking Feishu quit via `feishu-ctl quit` (deduped per PID)."""
+    spawn = getattr(manager, "spawn", None)
+    if not callable(spawn):
+        return False
+    pid = _window_pid(window)
+    key = pid if (isinstance(pid, int) and pid > 1) else 0
+    now = time.monotonic()
+    state = getattr(manager, "_amos_runtime", None)
+    if not isinstance(state, dict):
+        state = {}
+        try:
+            manager._amos_runtime = state
+        except Exception:
+            pass
+    cooldowns = state.setdefault("feishu_quit_cooldowns", {})
+    last_ts = float(cooldowns.get(key, 0.0) or 0.0)
+    if last_ts > 0.0 and (now - last_ts) < _FEISHU_QUIT_COOLDOWN:
+        return True
+    cooldowns[key] = now
+    cmd = f"feishu-ctl quit --pid {pid}" if key else "feishu-ctl quit"
+    try:
+        spawn(cmd)
+    except Exception:
+        return False
     return True
 
 
@@ -1847,7 +2001,7 @@ def build_desktop(snapshot):
         Rule(WECHAT_MATCH, group=WECHAT_GROUP),
         Rule(FEISHU_MATCH, group=FEISHU_GROUP),
         Rule(Match(wm_class="xfreerdp"), group="w"),
-        Rule(Match(wm_class="Google-chrome"), group="f"),
+        Rule(MAIN_CHROME_MATCH, group="f"),
     ]
     layouts = [layout.MonadTall(border_width=0), layout.Max()]
     screens = [
