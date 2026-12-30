@@ -259,6 +259,9 @@ class FloatingBorderColorsTest(unittest.TestCase):
 
         wecom_main = make_win(2001, "2", ("WeCom", "wecom"), "企业微信")
         wecom_popup = make_win(2002, "2", ("WeCom", "wecom"), "企业微信")
+        wecom_dialog = make_win(2006, "2", ("WeCom", "wecom"), "转发")
+        wecom_dialog.get_wm_type = lambda: "dialog"
+        wecom_dialog.width, wecom_dialog.height = 800, 600
         meeting = make_win(2003, "2", ("libwemeet.so", "libwemeet.so"), "企业微信会议")
         meeting_dialog = make_win(2004, "2", ("libwemeet.so", "libwemeet.so"), "设置")
         helper_in_2 = make_win(2005, "2", ("unknown-helper",), "Preview")
@@ -270,7 +273,7 @@ class FloatingBorderColorsTest(unittest.TestCase):
 
         # Every window on DesktopLayout groups floats natively; tiling groups stay untouched.
         for win in (
-            wecom_main, wecom_popup, meeting, meeting_dialog, helper_in_2,
+            wecom_main, wecom_popup, wecom_dialog, meeting, meeting_dialog, helper_in_2,
             wechat_main, wechat_popup, feishu_main, feishu_doc,
         ):
             self.assertTrue(self.layout.match(win), win.name)
@@ -278,19 +281,22 @@ class FloatingBorderColorsTest(unittest.TestCase):
         self.assertFalse(self.layout.match(tiled_kitty))
 
         # Canonical primary detection works when both primary and secondary windows are floating:
-        # Escape closes WeCom/WeChat popups and never grabs/kills main, Meeting, or Feishu windows.
+        # Escape only grabs explicit small WeCom dialogs and never hijacks main/standalone WeCom,
+        # Meeting, WeChat (native Esc + layered Back), or Feishu windows.
         self.assertTrue(desktop.is_app_primary_window(wecom_main))
         self.assertFalse(desktop.is_app_primary_window(wecom_popup))
+        self.assertFalse(desktop.is_app_primary_window(wecom_dialog))
         self.assertTrue(desktop.is_app_primary_window(wechat_main))
         self.assertFalse(desktop.is_app_primary_window(wechat_popup))
         self.assertTrue(desktop.is_app_primary_window(feishu_main))
         self.assertFalse(desktop.is_app_primary_window(feishu_doc))
         self.assertIsNone(desktop.esc_action_for_window(wecom_main))
-        self.assertEqual(desktop.esc_action_for_window(wecom_popup), "close")
+        self.assertIsNone(desktop.esc_action_for_window(wecom_popup))
+        self.assertEqual(desktop.esc_action_for_window(wecom_dialog), "close")
         self.assertIsNone(desktop.esc_action_for_window(meeting))
         self.assertIsNone(desktop.esc_action_for_window(meeting_dialog))
         self.assertIsNone(desktop.esc_action_for_window(wechat_main))
-        self.assertEqual(desktop.esc_action_for_window(wechat_popup), "close")
+        self.assertIsNone(desktop.esc_action_for_window(wechat_popup))
         self.assertIsNone(desktop.esc_action_for_window(feishu_main))
         self.assertIsNone(desktop.esc_action_for_window(feishu_doc))
 

@@ -15,7 +15,7 @@ from libqtile.group import _Group
 from libqtile.layout.floating import Floating
 from libqtile.core.manager import Qtile
 from libqtile.utils import remove_dbus_rules
-from libqtile.scratchpad import ScratchPad
+from libqtile.scratchpad import ScratchPad, WindowVisibilityToggler
 
 from . import bindings, runtime, scratchpads
 
@@ -240,8 +240,16 @@ def new_update_hints(self):
     return result
 
 
+def _is_non_focusable_window(window) -> bool:
+    return bool(
+        runtime.desktop.is_app_overlay(window)
+        or runtime.desktop.is_suppressed_meeting_popup(window)
+        or runtime.desktop.is_non_focusable_exempt_window(window)
+    )
+
+
 def new_can_steal_focus_get(self):
-    if runtime.desktop.is_app_overlay(self) or runtime.desktop.is_suppressed_meeting_popup(self):
+    if _is_non_focusable_window(self):
         return False
     return _Window._amos_can_steal_focus.fget(self)
 
@@ -596,6 +604,9 @@ def new_reconfigure_floating(
         elif new_float_state == FloatStates.FLOATING:
             runtime.desktop.sync_ewmh_maximized_state(self, False)
             runtime.desktop.sync_ewmh_hidden_state(self, False)
+    manager = getattr(self, "qtile", None)
+    if manager is not None and getattr(manager, "current_window", None) is self:
+        runtime.sync_esc_close(manager, window=self)
     return result
 
 
@@ -872,18 +883,40 @@ def _purge_orphan_group_window(manager, wid: int) -> bool:
         return False
     purged = False
     affected_groups = []
-    for group in list(getattr(manager, "groups", ()) or ()):
-        group_touched = False
-        for win in list(getattr(group, "windows", ()) or ()):
-            if getattr(win, "wid", None) != wid:
+    seen_fl = set()
+    groups = list(getattr(manager, "groups", ()) or ())
+    for group in groups:
+        fl = getattr(group, "floating_layout", None)
+        fl_clients = getattr(fl, "clients", None) if fl is not None else None
+        candidates = []
+        seen = set()
+        sources = [
+            getattr(group, "windows", ()) or (),
+            getattr(group, "tiled_windows", ()) or (),
+            getattr(group, "focus_history", ()) or (),
+        ]
+        for layout in getattr(group, "layouts", ()) or ():
+            if layout is fl:
                 continue
+            clients = getattr(layout, "clients", None)
+            if clients is None or (fl_clients is not None and clients is fl_clients):
+                continue
+            sources.append(clients)
+        for seq in sources:
+            for win in list(seq):
+                if getattr(win, "wid", None) == wid and id(win) not in seen:
+                    seen.add(id(win))
+                    candidates.append(win)
+        group_touched = False
+        for win in candidates:
             purged = True
             group_touched = True
             cancel_window_resize_nudge(win)
-            try:
-                group.windows.remove(win)
-            except ValueError:
-                pass
+            while win in (getattr(group, "windows", ()) or ()):
+                try:
+                    group.windows.remove(win)
+                except ValueError:
+                    break
             if getattr(group, "last_focused", None) is win:
                 try:
                     group.last_focused = None
@@ -896,27 +929,45 @@ def _purge_orphan_group_window(manager, wid: int) -> bool:
                 elif isinstance(seq, list):
                     while win in seq:
                         seq.remove(win)
-            fl = getattr(group, "floating_layout", None)
-            if fl is not None:
-                remove_fl = getattr(fl, "remove", None)
-                if callable(remove_fl):
-                    try:
-                        remove_fl(win)
-                    except Exception:
-                        pass
             for layout in getattr(group, "layouts", ()) or ():
+                if layout is fl:
+                    continue
+                clients = getattr(layout, "clients", None)
+                if fl_clients is not None and clients is fl_clients:
+                    continue
                 remove_l = getattr(layout, "remove", None)
                 if callable(remove_l):
-                    try:
-                        remove_l(win)
-                    except Exception:
-                        pass
+                    while clients is not None and win in clients:
+                        try:
+                            remove_l(win)
+                        except Exception:
+                            break
             try:
                 win.group = None
             except Exception:
                 pass
         if group_touched:
             affected_groups.append(group)
+        if fl is not None and id(fl) not in seen_fl:
+            seen_fl.add(id(fl))
+            remove_fl = getattr(fl, "remove", None)
+            if fl_clients is not None and callable(remove_fl):
+                fl_matches = [win for win in list(fl_clients) if getattr(win, "wid", None) == wid]
+                for win in fl_matches:
+                    purged = True
+                    cancel_window_resize_nudge(win)
+                    owner = getattr(win, "group", None)
+                    if owner in groups and owner not in affected_groups:
+                        affected_groups.append(owner)
+                    while win in fl_clients:
+                        try:
+                            remove_fl(win)
+                        except Exception:
+                            break
+                    try:
+                        win.group = None
+                    except Exception:
+                        pass
     for group in affected_groups:
         if getattr(group, "screen", None) is not None:
             layout_all = getattr(group, "layout_all", None)
@@ -942,7 +993,14 @@ def new_window_init(self, window, qtile):
 
 
 def new_unmanage(self, wid: int) -> None:
-    Qtile._amos_unmanage(self, wid)
+    try:
+        Qtile._amos_unmanage(self, wid)
+    except Exception:
+        windows_map = getattr(self, "windows_map", None)
+        if isinstance(windows_map, dict):
+            windows_map.pop(wid, None)
+        _purge_orphan_group_window(self, wid)
+        raise
     _purge_orphan_group_window(self, wid)
 
 
@@ -1112,7 +1170,7 @@ def new_handle_ConfigureRequest(self, event):
 
 
 def new_focus(self, warp=True):
-    if runtime.desktop.is_app_overlay(self) or runtime.desktop.is_suppressed_meeting_popup(self):
+    if _is_non_focusable_window(self):
         return
     manager = getattr(self, "qtile", None)
     root = getattr(getattr(manager, "core", None), "_root", None)
@@ -1132,6 +1190,12 @@ def new_focus(self, warp=True):
         and callable(getattr(self, "bring_to_front", None))
     ):
         runtime.desktop.raise_window_below_dock(manager, self)
+    elif (
+        getattr(self, "name", None) == "quickshell-dock-popup"
+        and not getattr(self, "fullscreen", False)
+        and callable(getattr(self, "bring_to_front", None))
+    ):
+        self.bring_to_front()
     dedup_focused_state(self)
     current_wid = getattr(getattr(self, "window", None), "wid", getattr(self, "wid", None))
     if old_wid is not None and old_wid != current_wid and root is not None:
@@ -1446,71 +1510,109 @@ def new_bring_to_front(self):
 new_bring_to_front._cmd = True
 
 
+def _stack_window_below_dock_or_parent(self, manager, dock_wid: int) -> bool:
+    """Stack `self` above its live transient parent, or directly below the visible taskbar."""
+    xwin = getattr(self, "window", None)
+    configure = getattr(xwin, "configure", None) if xwin is not None else None
+    if not callable(configure):
+        return False
+    core = getattr(manager, "core", None)
+    windows_map = getattr(manager, "windows_map", None) or {}
+    parent = None
+    stack = None
+    root = getattr(core, "_root", None)
+    if root is not None and callable(getattr(root, "query_tree", None)):
+        try:
+            stack = set(root.query_tree())
+        except Exception:
+            stack = None
+    try:
+        parent = xwin.get_wm_transient_for()
+    except Exception:
+        parent = None
+    self_wid = getattr(xwin, "wid", getattr(self, "wid", None))
+    parent_in_stack = (
+        parent
+        and parent in windows_map
+        and parent != self_wid
+        and (stack is None or parent in stack)
+    )
+    try:
+        if parent_in_stack:
+            configure(stackmode=xcffib.xproto.StackMode.Above, sibling=parent)
+        elif dock_wid > 0 and dock_wid != self_wid:
+            configure(stackmode=xcffib.xproto.StackMode.Below, sibling=dock_wid)
+        else:
+            configure(stackmode=xcffib.xproto.StackMode.Above)
+    except Exception:
+        return False
+    raise_children = getattr(self, "raise_children", None)
+    if callable(raise_children):
+        try:
+            raise_children()
+        except Exception:
+            pass
+    update_lists = getattr(core, "update_client_lists", None)
+    if callable(update_lists):
+        try:
+            update_lists()
+        except Exception:
+            pass
+    return True
+
+
 def new_change_layer(self, up=True, top_bottom=False):
+    manager = getattr(self, "qtile", None)
+    group = getattr(self, "group", None)
+    screen = getattr(group, "screen", None) if group is not None else None
+    dock_win = (
+        None
+        if (not up or isinstance(self, _X11Static) or getattr(self, "fullscreen", False))
+        else runtime.desktop._find_visible_static_dock(manager, screen)
+    )
+    dock_wid = int(getattr(dock_win, "wid", 0) or 0) if dock_win is not None else 0
+    self_wid = getattr(getattr(self, "window", None), "wid", getattr(self, "wid", None))
+    is_exempt = runtime.desktop.is_exempt_floating_window(self)
+    # Upstream Qtile places Static docks and floats_kept_above windows in the same EWMH layer,
+    # so Floating.layout() -> change_layer(up=True) would stack desktop windows (e.g. WeCom /
+    # libwemeet.so) ABOVE the Quickshell taskbar and invert raise_window_below_dock() switching.
+    # Cap normal non-fullscreen windows strictly below the visible taskbar instead.
+    if (
+        up
+        and dock_wid > 0
+        and dock_wid != self_wid
+        and not isinstance(self, _X11Static)
+        and not getattr(self, "fullscreen", False)
+        and not is_exempt
+        and not runtime.desktop.is_app_overlay(self)
+        and not runtime.desktop.is_meeting_pinned_window(self)
+        and _stack_window_below_dock_or_parent(self, manager, dock_wid)
+    ):
+        raise_unmanaged_meeting_huds(manager, flush=True)
+        return None
     try:
         result = self._amos_change_layer(up=up, top_bottom=top_bottom)
     except ValueError:
         result = None
         if up:
-            xwin = getattr(self, "window", None)
-            manager = getattr(self, "qtile", None)
-            core = getattr(manager, "core", None)
-            windows_map = getattr(manager, "windows_map", None) or {}
-            parent = None
-            stack = None
-            root = getattr(core, "_root", None)
-            if root is not None and callable(getattr(root, "query_tree", None)):
-                try:
-                    stack = set(root.query_tree())
-                except Exception:
-                    stack = None
-            if xwin is not None:
-                try:
-                    parent = xwin.get_wm_transient_for()
-                except Exception:
-                    parent = None
-                parent_in_stack = (
-                    parent
-                    and parent in windows_map
-                    and parent != getattr(xwin, "wid", None)
-                    and (stack is None or parent in stack)
-                )
-                try:
-                    if parent_in_stack:
-                        xwin.configure(
-                            stackmode=xcffib.xproto.StackMode.Above, sibling=parent
-                        )
-                    else:
-                        group = getattr(self, "group", None)
-                        screen = getattr(group, "screen", None) if group is not None else None
-                        dock_win = (
-                            None
-                            if getattr(self, "fullscreen", False)
-                            else runtime.desktop._find_visible_static_dock(manager, screen)
-                        )
-                        dock_wid = int(getattr(dock_win, "wid", 0) or 0) if dock_win is not None else 0
-                        if dock_wid > 0 and dock_wid != getattr(xwin, "wid", None):
-                            xwin.configure(
-                                stackmode=xcffib.xproto.StackMode.Below, sibling=dock_wid
-                            )
-                        else:
-                            xwin.configure(stackmode=xcffib.xproto.StackMode.Above)
-                except Exception:
-                    pass
-            raise_children = getattr(self, "raise_children", None)
-            if callable(raise_children):
-                try:
-                    raise_children()
-                except Exception:
-                    pass
-            update_lists = getattr(core, "update_client_lists", None)
-            if callable(update_lists):
-                try:
-                    update_lists()
-                except Exception:
-                    pass
+            _stack_window_below_dock_or_parent(self, manager, dock_wid)
+    if (
+        up
+        and is_exempt
+        and not runtime.desktop.is_non_focusable_exempt_window(self)
+        and not getattr(self, "fullscreen", False)
+        and dock_wid > 0
+        and dock_wid != self_wid
+    ):
+        xwin = getattr(self, "window", None)
+        configure = getattr(xwin, "configure", None) if xwin is not None else None
+        if callable(configure):
+            try:
+                configure(stackmode=xcffib.xproto.StackMode.Above, sibling=dock_wid)
+            except Exception:
+                pass
     if up:
-        raise_unmanaged_meeting_huds(getattr(self, "qtile", None), flush=True)
+        raise_unmanaged_meeting_huds(manager, flush=True)
     return result
 
 
@@ -1738,7 +1840,7 @@ def screen_set_group(self, new_group, save_prev=True, warp=True):
                 sweep_orphaned_tooltips(manager)
                 runtime.sync_esc_close(manager)
                 runtime.desktop.publish_desktop_dock(manager)
-                raise_unmanaged_meeting_huds(manager, flush=True)
+                runtime.desktop.raise_static_docks(manager)
 
 
 class ConditionalBorderColor(str):
@@ -1876,6 +1978,14 @@ def on_config_load(self, initial):
     self.update_client_lists()
     self.conn.enable_screen_change_notifications()
     self.fire_screen_change(None)
+    live_screens = list(getattr(manager, "screens", None) or ())
+    if live_screens:
+        by_index = {getattr(s, "index", i): s for i, s in enumerate(live_screens)}
+        for win in list((getattr(manager, "windows_map", None) or {}).values()):
+            if isinstance(win, _X11Static):
+                old_scr = getattr(win, "screen", None)
+                old_idx = getattr(old_scr, "index", 0)
+                win.screen = by_index.get(old_idx, live_screens[0])
     for wid, (window, group_name) in state["window_snapshot"].items():
         if manager.windows_map.get(wid) is not window or not isinstance(window, Window):
             continue
@@ -1944,19 +2054,32 @@ def focus_screen(self, index, warp=True):
     return Qtile._amos_focus_screen(self, index, warp)
 
 
+def group_add(self, win, force=False):
+    if runtime.desktop.is_suppressed_meeting_popup(win):
+        hook.fire("group_window_add", self, win)
+        if win not in self.windows:
+            self.windows.append(win)
+        win.group = self
+        win.floating = True
+        self.floating_layout.add_client(win)
+        if not getattr(win, "hidden", False) and callable(getattr(win, "hide", None)):
+            win.hide()
+        else:
+            win.hidden = True
+        return
+    return _Group._amos_add(self, win, force=force)
+
+
 def group_focus(self, *args, **kwargs):
     state = runtime.get_state(self.qtile)
     if "window_snapshot" in state and getattr(self.qtile, "_state", None):
         return
     win = args[0] if args else kwargs.get("win")
-    _skip_focus = lambda w: (
-        runtime.desktop.is_app_overlay(w) or runtime.desktop.is_suppressed_meeting_popup(w)
-    )
-    if win is not None and _skip_focus(win):
+    if win is not None and _is_non_focusable_window(win):
         current = getattr(self, "current_window", None)
-        if current in self.windows and not _skip_focus(current):
+        if current in self.windows and not _is_non_focusable_window(current):
             return
-        candidates = [w for w in self.windows if not _skip_focus(w)]
+        candidates = [w for w in self.windows if not _is_non_focusable_window(w)]
         fallback = next(
             (w for w in candidates if runtime.desktop.is_app_primary_window(w)),
             candidates[0] if candidates else None,
@@ -1966,6 +2089,174 @@ def group_focus(self, *args, **kwargs):
         else:
             kwargs["win"] = fallback
     return _Group._amos_focus(self, *args, **kwargs)
+
+
+def _reconcile_group_tiled(group) -> bool:
+    """Keep tiled_windows, tiled layouts, and floating_layout aligned with group.windows."""
+    if group is None:
+        return False
+    windows = list(getattr(group, "windows", ()) or ())
+    valid_tiled = {
+        win for win in windows
+        if getattr(win, "group", None) is group
+        and (not getattr(win, "floating", False) or getattr(win, "fullscreen", False))
+    }
+    changed = False
+    tiled = getattr(group, "tiled_windows", None)
+    if isinstance(tiled, set):
+        stale = [win for win in tiled if win not in valid_tiled]
+        for win in stale:
+            tiled.discard(win)
+            changed = True
+    elif isinstance(tiled, list):
+        stale = [win for win in tiled if win not in valid_tiled]
+        for win in stale:
+            while win in tiled:
+                tiled.remove(win)
+            changed = True
+    fl = getattr(group, "floating_layout", None)
+    fl_clients = getattr(fl, "clients", None) if fl is not None else None
+    for layout in getattr(group, "layouts", ()) or ():
+        if layout is fl:
+            continue
+        clients = getattr(layout, "clients", None)
+        if clients is None or (fl_clients is not None and clients is fl_clients):
+            continue
+        seen = set()
+        stale = []
+        for win in list(clients):
+            if win not in valid_tiled or id(win) in seen:
+                stale.append(win)
+            else:
+                seen.add(id(win))
+        if stale:
+            remove_l = getattr(layout, "remove", None)
+            if callable(remove_l):
+                for win in stale:
+                    remove_l(win)
+                    changed = True
+    if fl is not None and fl_clients is not None:
+        remove_fl = getattr(fl, "remove", None)
+        if callable(remove_fl):
+            fl_seen = set()
+            fl_stale = []
+            for win in list(fl_clients):
+                win_group = getattr(win, "group", None)
+                is_dup = id(win) in fl_seen
+                is_bad_for_group = win_group is group and (
+                    win not in windows
+                    or not getattr(win, "floating", False)
+                    or (
+                        getattr(win, "fullscreen", False)
+                        and tiled is not None
+                        and win in tiled
+                    )
+                )
+                if is_dup or is_bad_for_group:
+                    fl_stale.append((win, is_dup))
+                else:
+                    fl_seen.add(id(win))
+            for win, is_dup in fl_stale:
+                prev_focused = getattr(fl, "focused", None)
+                remove_fl(win)
+                if is_dup and prev_focused is win and win in fl_clients:
+                    fl.focused = prev_focused
+                changed = True
+        add_fl = getattr(fl, "add_client", None)
+        if callable(add_fl):
+            for win in windows:
+                if (
+                    getattr(win, "group", None) is group
+                    and getattr(win, "floating", False)
+                    and not getattr(win, "fullscreen", False)
+                    and win not in fl_clients
+                ):
+                    prev_focused = getattr(fl, "focused", None)
+                    add_fl(win)
+                    if not (
+                        win is getattr(group, "current_window", None)
+                        and getattr(group, "screen", None) is not None
+                    ):
+                        fl.focused = prev_focused
+                    changed = True
+    return changed
+
+
+def group_layout_all(self, *args, **kwargs):
+    _reconcile_group_tiled(self)
+    return _Group._amos_layout_all(self, *args, **kwargs)
+
+
+def group_remove(self, win, force=False):
+    # Suppressed hidden meeting popups (e.g. EmojiFloatWnd) unmap on FocusOut right when
+    # rofi, win11-alttab, or Quickshell popups open. Never trigger layout_all(focus=True)
+    # on their removal or Qtile will re-stack and steal focus back to the meeting window.
+    if runtime.desktop.is_suppressed_meeting_popup(win) and win is not getattr(
+        self, "current_window", None
+    ):
+        hook.fire("group_window_remove", self, win)
+        if win in self.windows:
+            self.windows.remove(win)
+        remove_hist = getattr(self, "_remove_from_focus_history", None)
+        if callable(remove_hist):
+            remove_hist(win)
+        elif hasattr(self, "focus_history") and win in self.focus_history:
+            self.focus_history.remove(win)
+        win.group = None
+        if getattr(win, "floating", False):
+            self.floating_layout.remove(win)
+        if hasattr(self, "tiled_windows"):
+            self.tiled_windows.discard(win)
+        _reconcile_group_tiled(self)
+        return
+    # Reconcile BEFORE native remove so focus_first() cannot pick `win` from a
+    # stale tiled layout slot after `win._float_state` was mutated directly.
+    _reconcile_group_tiled(self)
+    result = _Group._amos_remove(self, win, force=force)
+    if _reconcile_group_tiled(self) and getattr(self, "screen", None) is not None:
+        layout_all = getattr(self, "layout_all", None)
+        if callable(layout_all):
+            qtile_mgr = getattr(self, "qtile", None)
+            whk = getattr(qtile_mgr, "widget_has_keyboard", None)
+            layout_all(focus=not (callable(whk) and whk()))
+    return result
+
+
+def new_floating_get(self):
+    return Window._amos_floating.fget(self)
+
+
+def new_floating_set(self, do_float):
+    was_floating = bool(Window._amos_floating.fget(self))
+    Window._amos_floating.fset(self, do_float)
+    now_floating = bool(Window._amos_floating.fget(self))
+    group = getattr(self, "group", None)
+    if do_float and not was_floating and now_floating and group is not None:
+        # Upstream Window.floating.fset skips mark_floating() when not is_placed()
+        # (for example, enable_floating() on a hidden tiling group). Only reconcile
+        # when `self` is actually in tiled structures; mid-_Group.add() it is not
+        # yet classified and _Group.add() itself calls floating_layout.add_client().
+        fl = getattr(group, "floating_layout", None)
+        fl_clients = getattr(fl, "clients", None) if fl is not None else None
+        in_tiled = self in (getattr(group, "tiled_windows", None) or ()) or any(
+            layout is not fl
+            and (fl_clients is None or getattr(layout, "clients", None) is not fl_clients)
+            and self in (getattr(layout, "clients", None) or ())
+            for layout in (getattr(group, "layouts", ()) or ())
+        )
+        if in_tiled:
+            _reconcile_group_tiled(group)
+
+
+new_floating = property(new_floating_get, new_floating_set)
+
+
+def new_toggler_show(self):
+    if (not self.visible) or (not self.shown):
+        win = getattr(self, "window", None)
+        if win is not None:
+            scratchpads._ensure_top_floating(win)
+    return WindowVisibilityToggler._amos_show(self)
 
 
 def floating_configure(self, window, screen_rect):
@@ -2192,6 +2483,15 @@ def install(manager):
     if not hasattr(ScratchPad, "_amos_restore_state"):
         ScratchPad._amos_restore_state = ScratchPad.restore_state
         ScratchPad.restore_state = restore_state
+    if not hasattr(WindowVisibilityToggler, "_amos_show"):
+        WindowVisibilityToggler._amos_show = WindowVisibilityToggler.show
+    WindowVisibilityToggler.show = new_toggler_show
+    if not hasattr(_Group, "_amos_layout_all"):
+        _Group._amos_layout_all = _Group.layout_all
+    _Group.layout_all = group_layout_all
+    if not hasattr(_Group, "_amos_remove"):
+        _Group._amos_remove = _Group.remove
+    _Group.remove = group_remove
     if manager.core.name == "x11":
         if not hasattr(xcbq.AtomCache, "_amos_get_name"):
             xcbq.AtomCache._amos_get_name = xcbq.AtomCache.get_name
@@ -2256,6 +2556,9 @@ def install(manager):
         if not hasattr(Window, "_amos_reconfigure_floating"):
             Window._amos_reconfigure_floating = Window._reconfigure_floating
         Window._reconfigure_floating = new_reconfigure_floating
+        if not hasattr(Window, "_amos_floating"):
+            Window._amos_floating = Window.floating
+        Window.floating = new_floating
         if not hasattr(Window, "_amos_restore_float_state"):
             Window._amos_restore_float_state = Window.restore_float_state
         Window.restore_float_state = new_restore_float_state
@@ -2302,6 +2605,9 @@ def install(manager):
         if not hasattr(Qtile, "_amos_focus_screen"):
             Qtile._amos_focus_screen = Qtile.focus_screen
         Qtile.focus_screen = focus_screen
+        if not hasattr(_Group, "_amos_add"):
+            _Group._amos_add = _Group.add
+        _Group.add = group_add
         if not hasattr(_Group, "_amos_focus"):
             _Group._amos_focus = _Group.focus
         _Group.focus = group_focus

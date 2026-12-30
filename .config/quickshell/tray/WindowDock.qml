@@ -16,6 +16,8 @@ Scope {
     // final size & position in one shot, native X11 focus / Esc / single-click-outside dismissal).
     property string drawerMode: ""
     property bool popupMapped: false
+    property bool popupFrameReady: false
+    property bool warmingUp: false
     property bool drawerFocusArmed: false
     property bool tipSuppressed: false
     property var activeOverflowItems: []
@@ -62,9 +64,16 @@ Scope {
 
     function computePopupSize() {
         if (drawerMode === "overflow") {
+            const count = activeOverflowItems ? activeOverflowItems.length : 0
+            const cols = Math.min(4, Math.max(1, count))
+            const rows = Math.max(1, Math.ceil(count / cols))
+            const gridW = cols * 58 + (cols - 1) * 6
+            const gridH = rows * 52 + (rows - 1) * 6
+            const contentW = Math.max(ovCol.implicitWidth, gridW)
+            const contentH = Math.max(ovCol.implicitHeight, 16 + 8 + gridH)
             return {
-                w: Math.max(168, Math.ceil(ovCol.implicitWidth) + 22),
-                h: Math.max(72, Math.ceil(ovCol.implicitHeight) + 20)
+                w: Math.max(168, Math.ceil(contentW) + 22),
+                h: Math.max(72, Math.ceil(contentH) + 20)
             }
         }
         return {
@@ -96,21 +105,103 @@ Scope {
         }
     }
 
+    function popupWindow() {
+        return dockPopupScope.Window.window || null
+    }
+
+    function setPopupOpacity(alpha) {
+        const w = popupWindow()
+        if (w) {
+            w.opacity = alpha
+        }
+    }
+
+    function finishWarmup() {
+        warmupCutoffTimer.stop()
+        if (!warmingUp) return
+        warmingUp = false
+        setPopupOpacity(0.0)
+        if (drawerMode === "") {
+            popupMapped = false
+        }
+    }
+
+    Timer {
+        id: warmupStartTimer
+        interval: 350
+        running: true
+        repeat: false
+        onTriggered: {
+            if (dockRoot.drawerMode !== "" || dockRoot.popupMapped) return
+            dockRoot.warmingUp = true
+            dockPopupWin.winW = 2
+            dockPopupWin.winH = 2
+            dockRoot.setPopupOpacity(0.0)
+            // FloatingWindow creates its backing QQuickWindow + QSGRenderThread only on first
+            // visible=true; map a 2x2 fully transparent frame to pre-warm GLX/RHI/font atlas.
+            dockRoot.popupMapped = true
+            const w = dockRoot.popupWindow()
+            if (w) {
+                w.opacity = 0.0
+                if (w.setGeometry) w.setGeometry(0, 0, 2, 2)
+            }
+            warmupCutoffTimer.restart()
+        }
+    }
+
+    Timer {
+        id: warmupCutoffTimer
+        interval: 1500
+        repeat: false
+        onTriggered: dockRoot.finishWarmup()
+    }
+
+    Timer {
+        id: popupRevealFallback
+        interval: 260
+        repeat: false
+        onTriggered: {
+            if (dockRoot.popupMapped && !dockRoot.warmingUp && dockRoot.drawerMode !== "") {
+                dockRoot.popupFrameReady = true
+                dockRoot.setPopupOpacity(1.0)
+            }
+        }
+    }
+
     function commitAndShowPopup() {
         if (drawerMode === "") return
         const sz = computePopupSize()
         placePopupAtomic(sz.w, sz.h)
         if (!popupMapped) {
-            // Map ONLY after final size & (x, y) are already committed -> single-shot render, zero jump.
+            // Keep X11 _NET_WM_WINDOW_OPACITY at 0 while mapping so picom never composites
+            // an uninitialized GLX/VRAM backing pixmap before QSG swaps the real first frame.
+            popupFrameReady = false
+            setPopupOpacity(0.0)
+            popupRevealFallback.restart()
             popupMapped = true
+            // Re-assert geometry once mapped so Qt6 X11 never drops pre-create (x, y) on first show.
+            Qt.callLater(() => {
+                if (dockRoot.popupMapped && !dockRoot.warmingUp && dockRoot.drawerMode !== "") {
+                    const s2 = dockRoot.computePopupSize()
+                    dockRoot.placePopupAtomic(s2.w, s2.h)
+                }
+            })
+        } else if (!popupFrameReady) {
+            popupRevealFallback.restart()
         }
     }
 
     function closeDrawer() {
         const wasOpen = (drawerMode !== "" || popupMapped)
         const wasSysmon = (drawerMode === "sysmon")
+        warmupStartTimer.stop()
+        warmupCutoffTimer.stop()
+        popupRevealFallback.stop()
         drawerArmTimer.stop()
         drawerFocusCheckTimer.stop()
+        warmingUp = false
+        popupFrameReady = false
+        setPopupOpacity(0.0)
         popupMapped = false
         drawerFocusArmed = false
         drawerMode = ""
@@ -131,6 +222,13 @@ Scope {
             closeDrawer()
         } else {
             const wasSysmon = (drawerMode === "sysmon")
+            warmupStartTimer.stop()
+            warmupCutoffTimer.stop()
+            if (warmingUp) {
+                warmingUp = false
+                popupFrameReady = false
+                setPopupOpacity(0.0)
+            }
             drawerFocusArmed = false
             tipSuppressed = true
             tipCooldownTimer.stop()
@@ -158,6 +256,13 @@ Scope {
             closeDrawer()
         } else {
             const wasSysmon = (drawerMode === "sysmon")
+            warmupStartTimer.stop()
+            warmupCutoffTimer.stop()
+            if (warmingUp) {
+                warmingUp = false
+                popupFrameReady = false
+                setPopupOpacity(0.0)
+            }
             drawerFocusArmed = false
             tipSuppressed = true
             tipCooldownTimer.stop()
@@ -195,7 +300,6 @@ Scope {
     FloatingWindow {
         id: dockPopupWin
         title: "quickshell-dock-popup"
-        screen: dockRoot.activeScreenObj || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
         visible: dockRoot.popupMapped
         color: "transparent"
 
@@ -206,6 +310,39 @@ Scope {
         implicitHeight: winH
         minimumSize: Qt.size(winW, winH)
         maximumSize: Qt.size(winW, winH)
+
+        onWindowConnected: {
+            const w = dockRoot.popupWindow()
+            if (!w) return
+            if (dockRoot.warmingUp) {
+                w.opacity = 0.0
+                if (w.setGeometry) w.setGeometry(0, 0, 2, 2)
+            } else if (!dockRoot.popupFrameReady) {
+                w.opacity = 0.0
+                if (dockRoot.drawerMode !== "") {
+                    const sz = dockRoot.computePopupSize()
+                    dockRoot.placePopupAtomic(sz.w, sz.h)
+                }
+            }
+        }
+
+        Connections {
+            target: dockPopupScope.Window.window
+            ignoreUnknownSignals: true
+            function onFrameSwapped() {
+                if (dockRoot.warmingUp) {
+                    Qt.callLater(dockRoot.finishWarmup)
+                } else if (dockRoot.popupMapped && !dockRoot.popupFrameReady && dockRoot.drawerMode !== "") {
+                    dockRoot.popupFrameReady = true
+                    popupRevealFallback.stop()
+                    Qt.callLater(() => {
+                        if (dockRoot.popupMapped && !dockRoot.warmingUp && dockRoot.drawerMode !== "") {
+                            dockRoot.setPopupOpacity(1.0)
+                        }
+                    })
+                }
+            }
+        }
 
         // Only adjust if content size genuinely changes while already mapped (e.g. SNI submenu / BT list)
         Connections {
@@ -219,6 +356,24 @@ Scope {
             }
             function onImplicitHeightChanged() {
                 if (!dockRoot.popupMapped || dockRoot.drawerMode === "" || dockRoot.drawerMode === "overflow") return
+                const sz = dockRoot.computePopupSize()
+                if (Math.abs(sz.w - dockPopupWin.winW) >= 2 || Math.abs(sz.h - dockPopupWin.winH) >= 2) {
+                    dockRoot.placePopupAtomic(sz.w, sz.h)
+                }
+            }
+        }
+
+        Connections {
+            target: ovCol
+            function onImplicitWidthChanged() {
+                if (!dockRoot.popupMapped || dockRoot.drawerMode !== "overflow") return
+                const sz = dockRoot.computePopupSize()
+                if (Math.abs(sz.w - dockPopupWin.winW) >= 2 || Math.abs(sz.h - dockPopupWin.winH) >= 2) {
+                    dockRoot.placePopupAtomic(sz.w, sz.h)
+                }
+            }
+            function onImplicitHeightChanged() {
+                if (!dockRoot.popupMapped || dockRoot.drawerMode !== "overflow") return
                 const sz = dockRoot.computePopupSize()
                 if (Math.abs(sz.w - dockPopupWin.winW) >= 2 || Math.abs(sz.h - dockPopupWin.winH) >= 2) {
                     dockRoot.placePopupAtomic(sz.w, sz.h)
@@ -246,6 +401,20 @@ Scope {
                 sequences: ["Escape"]
                 context: Qt.WindowShortcut
                 onActivated: dockRoot.closeDrawer()
+            }
+
+            // Pre-warm QSG rounded-rect shader & CJK glyph atlas during the invisible 2x2 warmup frame
+            Rectangle {
+                visible: dockRoot.warmingUp
+                anchors.fill: parent
+                radius: 1
+                color: "#1e2330"
+                Text {
+                    text: "全局系统托盘"
+                    color: "#9ba8c4"
+                    font.family: "Noto Sans CJK SC"
+                    font.pixelSize: 11
+                }
             }
 
             ActionDrawer {
@@ -311,6 +480,8 @@ Scope {
                                         sourceSize.width: 44
                                         sourceSize.height: 44
                                         fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
                                         smooth: true
                                         mipmap: true
                                     }

@@ -198,6 +198,17 @@ _EXEMPT_WINDOW_NAMES = frozenset({
 _EXEMPT_WINDOW_CLASSES = frozenset({"copyq"})
 
 
+def is_non_focusable_exempt_window(window) -> bool:
+    """Identify tiny hidden startup warmup surfaces that must never steal keyboard focus."""
+    if window is None:
+        return False
+    if getattr(window, "name", None) != "quickshell-dock-popup":
+        return False
+    w = int(getattr(window, "width", 0) or 0)
+    h = int(getattr(window, "height", 0) or 0)
+    return 0 < w <= 8 and 0 < h <= 8
+
+
 def is_exempt_floating_window(window) -> bool:
     """Return True for ScratchPad DropDowns, scratchpad Shell, and global transient popups.
 
@@ -276,6 +287,7 @@ def _find_visible_static_dock(manager, screen):
     windows_map = getattr(manager, "windows_map", None)
     if not isinstance(windows_map, dict):
         return None
+    target_idx = getattr(screen, "index", None) if screen is not None else None
     for win in windows_map.values():
         if not isinstance(win, QtileStatic):
             continue
@@ -284,7 +296,11 @@ def _find_visible_static_dock(manager, screen):
         if getattr(win, "hidden", False):
             continue
         win_screen = getattr(win, "screen", None)
-        if screen is None or win_screen is screen:
+        if (
+            screen is None
+            or win_screen is screen
+            or (target_idx is not None and getattr(win_screen, "index", None) == target_idx)
+        ):
             return win
     return None
 
@@ -1661,6 +1677,8 @@ def is_app_primary_window(window):
                 candidates,
                 key=lambda w: (
                     bool(getattr(w, "floating", False)),
+                    not bool(getattr(w, "maximized", False)),
+                    -(int(getattr(w, "width", 0) or 0) * int(getattr(w, "height", 0) or 0)),
                     getattr(w, "wid", 0),
                 ),
             )
@@ -1683,11 +1701,72 @@ def is_app_subwindow(window):
 APP_SUBWINDOW_MATCH = Match(func=is_app_subwindow)
 
 
+def _is_large_standalone_window(window) -> bool:
+    """Return True if a floating window covers >= 72% of its screen in both dimensions."""
+    group = getattr(window, "group", None)
+    qtile = getattr(window, "qtile", None)
+    screen = (getattr(group, "screen", None) if group is not None else None) or getattr(
+        qtile, "current_screen", None
+    )
+    if screen is None:
+        return False
+    sw = int(getattr(screen, "width", 0) or 0)
+    sh = int(getattr(screen, "height", 0) or 0)
+    ww = int(getattr(window, "width", 0) or 0)
+    wh = int(getattr(window, "height", 0) or 0)
+    if sw <= 0 or sh <= 0 or ww <= 0 or wh <= 0:
+        return False
+    return ww >= int(sw * 0.72) and wh >= int(sh * 0.72)
+
+
 def is_esc_closable_popup(window):
-    """Identify focusable WeCom/WeChat floating sub-windows/popups that Escape should close."""
+    """Identify explicit small WeCom floating dialogs/popups where Qtile assists Escape-to-close.
+
+    Never hijacks bare Escape on WeChat (handled natively + layered Back in
+    libwechat_next_unread.so), WeChatAppEx (Chromium web/mini-program Escape),
+    Feishu, or any primary, maximized, fullscreen, or large standalone window.
+    """
     if window is None or not getattr(window, "floating", False):
         return False
-    return is_app_subwindow(window)
+    if getattr(window, "maximized", False) or getattr(window, "fullscreen", False):
+        return False
+    if (
+        is_app_overlay(window)
+        or is_exempt_floating_window(window)
+        or is_meeting_pinned_window(window)
+        or is_suppressed_meeting_popup(window)
+        or is_app_primary_window(window)
+    ):
+        return False
+    classes = _window_classes(window)
+    if not any(cls in WECOM_PRIMARY_CLASSES for cls in classes):
+        return False
+    if _is_large_standalone_window(window):
+        return False
+    if is_bounded_app_dialog(window):
+        return True
+    get_wm_type = getattr(window, "get_wm_type", None)
+    if callable(get_wm_type):
+        try:
+            if get_wm_type() == "dialog":
+                return True
+        except Exception:
+            pass
+    is_transient_for = getattr(window, "is_transient_for", None)
+    if callable(is_transient_for):
+        try:
+            if is_transient_for() is not None:
+                return True
+        except Exception:
+            pass
+    has_fixed_size = getattr(window, "has_fixed_size", None)
+    if callable(has_fixed_size):
+        try:
+            if has_fixed_size():
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def is_wechat_main_window(window):
@@ -1700,8 +1779,9 @@ def is_wechat_main_window(window):
 def esc_action_for_window(window):
     """Return dynamic Escape action for window: 'close' or None.
 
-    WeChat's main window handles bare Escape natively (layered Back + root absorption
-    in libwechat_next_unread.so), so Qtile must not grab/swallow Escape on it.
+    Only explicit small WeCom floating dialogs/popups use Qtile's bare-Escape close grab.
+    WeChat (MainWindow layered Back in libwechat_next_unread.so + native Qt dialogs),
+    WeChatAppEx, Feishu, and all normal/maximized/primary windows keep native Escape.
     """
     if is_esc_closable_popup(window):
         return "close"

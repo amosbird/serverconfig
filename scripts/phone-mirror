@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
 # USB-only Android phone mirroring launcher for scrcpy 5.x (UHID external keyboard).
+# Unplugging the phone or closing the window exits cleanly without desktop notifications;
+# real connection/startup issues signal the Quickshell dock pill instead.
 
 set -uo pipefail
 
 ADB_BIN="${ADB_BIN:-/usr/bin/adb}"
 SCRCPY_BIN="${SCRCPY_BIN:-/usr/bin/scrcpy}"
-DUNSTIFY_BIN="${DUNSTIFY_BIN:-dunstify}"
 ROFI_BIN="${ROFI_BIN:-rofi}"
+DOCK_SOCK="${PHONE_MEDIA_SOCK:-${XDG_RUNTIME_DIR:-/tmp}/qs-tray-phone-media.sock}"
 
 WINDOW_TITLE="scrcpy-phone"
 FLEX_DPI="240"
 
-notify() {
-    local urgency="$1"
-    local message="$2"
-    if command -v "$DUNSTIFY_BIN" >/dev/null 2>&1; then
-        "$DUNSTIFY_BIN" \
-            --app-name "Phone" \
-            --stack-tag "phone-mirror" \
-            --urgency "$urgency" \
-            --timeout 3500 \
-            "Phone Mirror" "$message" >/dev/null 2>&1 || true
+report_issue() {
+    local reason="$1"
+    local detail="$2"
+    if [[ -S "$DOCK_SOCK" ]]; then
+        python3 -B -S -c '
+import json, socket, sys
+sock_path, reason, detail = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.setblocking(False)
+        s.sendto(json.dumps({"error": reason, "detail": detail}, separators=(",", ":")).encode("utf-8"), sock_path)
+except OSError:
+    pass
+' "$DOCK_SOCK" "$reason" "$detail" >/dev/null 2>&1 || true
     fi
-    printf 'phone-mirror: %s\n' "$message" >&2
+    printf 'phone-mirror: %s\n' "$detail" >&2
 }
 
 usage() {
@@ -46,12 +52,26 @@ is_non_usb_serial() {
     [[ "$serial" == *:* || "$serial" == *._adb-tls-* || "$serial" == *._tcp* || "$serial" == emulator-* ]]
 }
 
+is_normal_disconnect() {
+    local rc="$1"
+    local log_file="$2"
+    # scrcpy exits with 0 on normal close, 2 on device disconnect (USB unplug),
+    # 130/143 on SIGINT/SIGTERM (e.g. --replace or user termination).
+    if (( rc == 0 || rc == 2 || rc == 130 || rc == 143 )); then
+        return 0
+    fi
+    if [[ -r "$log_file" ]] && grep -qiE 'Device disconnected|device .+ not found|device offline' "$log_file"; then
+        return 0
+    fi
+    return 1
+}
+
 resolve_usb_serial() {
     local requested_serial="${1:-}"
     local retry_on_perm="${2:-1}"
     local raw_output
     if ! raw_output="$("$ADB_BIN" devices -l 2>&1)"; then
-        notify "critical" "adb 执行失败: ${raw_output//$'\n'/ }"
+        report_issue "error" "adb 执行失败: ${raw_output//$'\n'/ }"
         return 1
     fi
 
@@ -104,17 +124,17 @@ resolve_usb_serial() {
                     resolve_usb_serial "$requested_serial" 0
                     return $?
                 fi
-                notify "normal" "USB 设备 ${requested_serial} 无权限 (no permissions)，请检查 udev 规则"
+                report_issue "no_permissions" "USB 设备 ${requested_serial} 无权限 (no permissions)"
                 return 1
             fi
         done
         for item in "${unauth_serials[@]}"; do
             if [[ "$item" == "$requested_serial" ]]; then
-                notify "normal" "设备 ${requested_serial} 未授权，请在手机上点击允许 USB 调试"
+                report_issue "unauthorized" "设备 ${requested_serial} 未授权，请在手机上点击允许 USB 调试"
                 return 1
             fi
         done
-        notify "normal" "未检测到指定的 USB 设备: ${requested_serial}"
+        report_issue "disconnected" "未检测到指定的 USB 设备: ${requested_serial}"
         return 1
     fi
 
@@ -141,21 +161,21 @@ resolve_usb_serial() {
             resolve_usb_serial "$requested_serial" 0
             return $?
         fi
-        notify "normal" "USB 手机无权限 (${noperm_serials[0]}: no permissions)，请检查 udev 规则"
+        report_issue "no_permissions" "USB 手机无权限 (${noperm_serials[0]}: no permissions)"
         return 1
     fi
 
     if (( ${#unauth_serials[@]} > 0 )); then
-        notify "normal" "请在手机上允许 USB 调试授权 (${unauth_serials[0]})"
+        report_issue "unauthorized" "请在手机上允许 USB 调试授权 (${unauth_serials[0]})"
         return 1
     fi
 
     if (( ${#offline_serials[@]} > 0 )); then
-        notify "normal" "USB 手机离线 (${offline_serials[0]})，请重新插拔数据线"
+        report_issue "offline" "USB 手机离线 (${offline_serials[0]})"
         return 1
     fi
 
-    notify "normal" "未检测到 USB 连接的 Android 手机"
+    report_issue "disconnected" "未检测到 USB 连接的 Android 手机"
     return 1
 }
 
@@ -178,7 +198,7 @@ main() {
     while (( $# > 0 )); do
         case "$1" in
             -s|--serial)
-                [[ $# -lt 2 ]] && { notify "critical" "缺少 --serial 参数"; exit 2; }
+                [[ $# -lt 2 ]] && { report_issue "error" "缺少 --serial 参数"; exit 2; }
                 serial="$2"
                 shift 2
                 ;;
@@ -191,17 +211,17 @@ main() {
                 shift
                 ;;
             --app)
-                [[ $# -lt 2 ]] && { notify "critical" "缺少 --app 包名"; exit 2; }
+                [[ $# -lt 2 ]] && { report_issue "error" "缺少 --app 包名"; exit 2; }
                 app_pkg="$2"
                 shift 2
                 ;;
             --label)
-                [[ $# -lt 2 ]] && { notify "critical" "缺少 --label 名称"; exit 2; }
+                [[ $# -lt 2 ]] && { report_issue "error" "缺少 --label 名称"; exit 2; }
                 app_label="$2"
                 shift 2
                 ;;
             --window-title)
-                [[ $# -lt 2 ]] && { notify "critical" "缺少 --window-title 标题"; exit 2; }
+                [[ $# -lt 2 ]] && { report_issue "error" "缺少 --window-title 标题"; exit 2; }
                 title_override="$2"
                 shift 2
                 ;;
@@ -238,7 +258,7 @@ main() {
     fi
 
     if [[ ! -x "$SCRCPY_BIN" ]] && ! command -v "$SCRCPY_BIN" >/dev/null 2>&1; then
-        notify "critical" "未找到 scrcpy: ${SCRCPY_BIN}"
+        report_issue "error" "未找到 scrcpy: ${SCRCPY_BIN}"
         exit 127
     fi
 
@@ -296,11 +316,13 @@ main() {
 
     local scrcpy_rc=0
     "${cmd[@]}" >"$log_file" 2>&1 || scrcpy_rc=$?
-    if (( scrcpy_rc != 0 )); then
-        local err_line
-        err_line="$(grep -m1 '^ERROR:' "$log_file" 2>/dev/null || tail -n 1 "$log_file" 2>/dev/null || true)"
-        notify "critical" "scrcpy 启动失败 (exit ${scrcpy_rc}): ${err_line:-查看 ${log_file}}"
+    if is_normal_disconnect "$scrcpy_rc" "$log_file"; then
+        exit 0
     fi
+
+    local err_line
+    err_line="$(grep -m1 '^ERROR:' "$log_file" 2>/dev/null || tail -n 1 "$log_file" 2>/dev/null || true)"
+    report_issue "error" "scrcpy 启动失败 (exit ${scrcpy_rc}): ${err_line:-查看 ${log_file}}"
     exit "$scrcpy_rc"
 }
 

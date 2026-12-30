@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Global USB Android audio & call controller (prev, toggle, next).
 
-Sends instant press-pulse & post-action refresh signals to the Quickshell dock
-over a non-blocking UNIX datagram socket instead of spawning desktop notifications.
+Targets the exact active MediaSession via `cmd media_session monitor <tag>` so
+background zombie sessions (e.g. stopped Douyin/TikTok holding Media button focus)
+never hijack playback controls. Falls back to `cmd media_session dispatch` when no
+session tag is active, and handles cellular calls (answer/hangup) first on `toggle`.
 """
 
 from __future__ import annotations
@@ -15,21 +17,82 @@ import subprocess
 import sys
 
 
-REMOTE_COMMANDS = {
-    "prev": "cmd media_session dispatch previous",
-    "next": "cmd media_session dispatch next",
-    "toggle": (
-        "state=0; "
-        'for s in $(dumpsys telephony.registry 2>/dev/null | sed -n "s/.*mCallState=\\([0-9]\\).*/\\1/p"); do '
-        'case "$s" in 1) state=1; break ;; 2) state=2 ;; esac; '
-        "done; "
-        'case "$state" in '
-        "1) input keyevent KEYCODE_HEADSETHOOK ;; "
-        "2) input keyevent KEYCODE_ENDCALL ;; "
-        "*) cmd media_session dispatch play-pause ;; "
-        "esac"
-    ),
+_PICK_MEDIA_SESSION_AWK = r"""
+/Sessions Stack - have [1-9]/ { in_stack=1; next }
+/Sessions Stack - have 0/ { in_stack=0; next }
+!in_stack { next }
+/^    [^ ]/ && /\(userId=/ {
+    if (pkg != "") flush_sess()
+    head = $0; pkg=""; active=0; flags=0; st=0; has_meta=0
+    next
 }
+/package=/ { sub(/^.*package=/, ""); pkg = $0; next }
+/active=/ { active = ($0 ~ /active=true/) ? 1 : 0; next }
+/flags=/ { sub(/^.*flags=/, ""); flags = $0 + 0; next }
+/state=PlaybackState/ {
+    if (match($0, /\([0-9]+\)/)) st = substr($0, RSTART + 1, RLENGTH - 2) + 0
+    next
+}
+/metadata:/ { if ($0 !~ /metadata: null/) has_meta = 1; next }
+function flush_sess(    idx, rest, tag, prio) {
+    if (pkg == "" || pkg == "com.android.server.telecom") return
+    idx = index(head, pkg "/")
+    if (idx <= 0) return
+    rest = substr(head, idx + length(pkg) + 1)
+    sub(/\/[0-9]+[[:space:]]+\(userId=.*$/, "", rest)
+    tag = rest
+    if (tag == "") return
+    prio = 0
+    if (st == 3 || st == 6) prio = 4
+    else if (st == 2 && has_meta) prio = 3
+    else if (st == 2 && flags > 0) prio = 2
+    else if (active && has_meta) prio = 1
+    if (prio > best_prio) { best_prio = prio; best_tag = tag; best_st = st }
+}
+END {
+    if (pkg != "") flush_sess()
+    if (best_tag != "") print best_st " " best_tag
+}
+""".strip()
+
+
+def build_remote_command(action: str) -> str:
+    awk_escaped = _PICK_MEDIA_SESSION_AWK.replace("'", "'\\''")
+    pick_snippet = (
+        f"sel=$(dumpsys media_session 2>/dev/null | awk '{awk_escaped}'); "
+        'st=${sel%% *}; tag=${sel#* }; '
+    )
+    if action == "prev":
+        return (
+            pick_snippet
+            + 'if [ -n "$sel" ] && [ -n "$tag" ]; then '
+            + '(printf "previous\\n"; sleep 0.12; printf "q\\n") | cmd media_session monitor "$tag" >/dev/null; '
+            + "else cmd media_session dispatch previous; fi"
+        )
+    if action == "next":
+        return (
+            pick_snippet
+            + 'if [ -n "$sel" ] && [ -n "$tag" ]; then '
+            + '(printf "next\\n"; sleep 0.12; printf "q\\n") | cmd media_session monitor "$tag" >/dev/null; '
+            + "else cmd media_session dispatch next; fi"
+        )
+    if action == "toggle":
+        return (
+            "cstate=0; "
+            'for s in $(dumpsys telephony.registry 2>/dev/null | sed -n "s/.*mCallState=\\([0-9]\\).*/\\1/p"); do '
+            'case "$s" in 1) cstate=1; break ;; 2) cstate=2 ;; esac; '
+            "done; "
+            'if [ "$cstate" = "1" ]; then input keyevent KEYCODE_HEADSETHOOK; '
+            'elif [ "$cstate" = "2" ]; then input keyevent KEYCODE_ENDCALL; '
+            "else "
+            + pick_snippet
+            + 'if [ -n "$sel" ] && [ -n "$tag" ]; then '
+            + 'if [ "$st" = "3" ] || [ "$st" = "6" ]; then sub=pause; else sub=play; fi; '
+            + '(printf "%s\\n" "$sub"; sleep 0.12; printf "q\\n") | cmd media_session monitor "$tag" >/dev/null; '
+            + "else cmd media_session dispatch play-pause; fi; "
+            + "fi"
+        )
+    raise ValueError(f"unsupported action: {action}")
 
 
 def dock_socket_path() -> Path:
@@ -94,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         from_dock = True
         args.remove("--from-dock")
 
-    if len(args) != 1 or args[0] not in REMOTE_COMMANDS:
+    if len(args) != 1 or args[0] not in ("prev", "toggle", "next"):
         sys.stderr.write("usage: phone-media <prev|toggle|next> [--from-dock]\n")
         return 2
 
@@ -104,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     if not from_dock:
         notify_dock({"pulse": action})
 
-    rc, output = run_adb_usb_shell(adb_bin, REMOTE_COMMANDS[action])
+    rc, output = run_adb_usb_shell(adb_bin, build_remote_command(action))
     if rc == 0:
         notify_dock({"refresh": True})
     else:

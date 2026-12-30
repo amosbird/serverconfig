@@ -1134,8 +1134,13 @@ class QtileConfigTest(unittest.TestCase):
                 return win
 
             main_wecom = make_win(401, "企业微信", ("WeCom", "wecom"), floating=False)
-            second_wecom_popup = make_win(402, "企业微信", ("WeCom", "wecom"), floating=True)
-            blank_wecom_popup = make_win(411, " ", ("WeCom", "wecom"), floating=True)
+            second_wecom_standalone = make_win(402, "企业微信", ("WeCom", "wecom"), floating=True)
+            wecom_transient = make_win(
+                411, "转发", ("WeCom", "wecom"), floating=True, transient=401,
+            )
+            wecom_fixed_popup = make_win(
+                412, "确认", ("WeCom", "wecom"), floating=True, fixed=True,
+            )
             meeting_floated = make_win(
                 403, "会议", ("libwemeet.so", "libwemeet.so"), floating=True, fixed=True,
             )
@@ -1154,13 +1159,20 @@ class QtileConfigTest(unittest.TestCase):
             miniprogram = make_win(
                 406, "小程序", ("com.tencent.wechatappex", "WeChatAppEx"), floating=True,
             )
-            transient_dlg = make_win(
-                407, "转发", ("wechat", "wechat"), floating=True, transient=401,
+            wechat_transient_dlg = make_win(
+                407, "转发", ("wechat", "wechat"), floating=True, transient=408,
+            )
+            feishu_dlg = make_win(
+                413, "飞书", ("feishu", "Feishu"), floating=True, fixed=True,
             )
 
-            # Negative cases never grab Escape (including sole main_wecom if floated via Super+f).
+            # Negative cases never grab Escape: main/standalone WeCom, meeting, copyq,
+            # Feishu, WeChatAppEx, and all WeChat windows (handled natively by WeChat).
             mgr.current_screen.set_group(mgr.groups_map["2"])
-            for win in (main_wecom, meeting_floated, copyq_floated):
+            for win in (
+                main_wecom, second_wecom_standalone, meeting_floated, copyq_floated,
+                miniprogram, wechat_transient_dlg, feishu_dlg,
+            ):
                 self.assertFalse(desktop.is_esc_closable_popup(win), win.name)
                 win.focus()
                 runtime.client_focused(win)
@@ -1169,8 +1181,11 @@ class QtileConfigTest(unittest.TestCase):
             self.assertFalse(desktop.is_esc_closable_popup(main_wecom))
             main_wecom.floating = False
 
-            # Unbounded WeCom sub-windows (secondary "企业微信" and blank " ") are Esc-closable.
-            for subwin in (second_wecom_popup, blank_wecom_popup):
+            # Explicit small WeCom dialogs (transient & fixed-size) are Esc-closable,
+            # while large standalone (>= 72% screen) or maximized dialogs are NOT.
+            wecom_transient.width, wecom_transient.height = 960, 720
+            wecom_fixed_popup.width, wecom_fixed_popup.height = 640, 480
+            for subwin in (wecom_transient, wecom_fixed_popup):
                 self.assertTrue(desktop.is_esc_closable_popup(subwin), subwin.name)
                 subwin.focus()
                 runtime.client_focused(subwin)
@@ -1182,6 +1197,7 @@ class QtileConfigTest(unittest.TestCase):
             grab_log.clear()
 
             # Focusing a bounded WeCom popup grabs Escape; firing it calls kill() cleanly.
+            announcement.width, announcement.height = 960, 1280
             announcement.focus()
             runtime.client_focused(announcement)
             self.assertEqual(grab_log, [("grab", "Escape", ())])
@@ -1189,23 +1205,31 @@ class QtileConfigTest(unittest.TestCase):
             esc_key.commands[0].args[0](mgr)
             announcement.kill.assert_called_once_with()
 
+            # Maximizing a bounded WeCom popup immediately makes it non-Esc-closable.
+            announcement._float_state = desktop.FloatStates.MAXIMIZED
+            runtime.sync_esc_close(mgr, window=announcement)
+            self.assertEqual(mgr.keys_map, {})
+            announcement._float_state = desktop.FloatStates.FLOATING
+            runtime.sync_esc_close(mgr, window=announcement)
+            self.assertIn(("Escape", ()), mgr.keys_map)
+
             # Killing the focused popup ungrabs Escape immediately even while current_window
             # still points to it (matching Qtile.unmanage hook order).
             runtime.window_killed(announcement)
             self.assertEqual(mgr.keys_map, {})
             self.assertEqual(grab_log[-1], ("ungrab", "Escape", ()))
 
-            # Floating WeChatAppEx & transient WeChat dialogs also grab Escape, and tiling
-            # (float_change) or switching to an empty group (setgroup) ungrabs immediately.
-            miniprogram.focus()
-            runtime.client_focused(miniprogram)
+            # Tiling (float_change) or switching to an empty group (setgroup) ungrabs immediately.
+            wecom_dlg = make_win(414, "设置", ("WeCom", "wecom"), floating=True, wm_type="dialog")
+            wecom_dlg.width, wecom_dlg.height = 800, 600
+            wecom_dlg.focus()
+            runtime.client_focused(wecom_dlg)
             self.assertIn(("Escape", ()), mgr.keys_map)
-            miniprogram.floating = False
+            wecom_dlg.floating = False
             runtime.sync_esc_close(mgr)
             self.assertEqual(mgr.keys_map, {})
-
-            transient_dlg.focus()
-            runtime.client_focused(transient_dlg)
+            wecom_dlg.floating = True
+            runtime.sync_esc_close(mgr)
             self.assertIn(("Escape", ()), mgr.keys_map)
             mgr.current_screen.set_group(mgr.groups_map["h"])
             runtime.sync_esc_close(mgr)
@@ -1220,26 +1244,38 @@ class QtileConfigTest(unittest.TestCase):
             runtime.finish_reload(mgr)
             self.assertIn(("Escape", ()), mgr.keys_map)
 
-            # WeChat main window handles bare Escape natively (layered Back + root absorption
-            # in libwechat_next_unread.so), so Qtile must not grab Escape on WeChat main,
-            # tiled preview, or toast overlays; focusing WeChat main releases any prior popup grab.
-            wechat_main = make_win(408, "微信", ("wechat", "wechat"), floating=False)
-            wechat_preview = make_win(409, "图片和视频", ("wechat", "wechat"), floating=False)
+            # WeChat handles bare Escape natively across ALL windows (MainWindow layered Back
+            # in libwechat_next_unread.so even when floating/maximized or title becomes "服务号",
+            # plus native Qt sub-dialogs/preview); focusing WeChat releases any prior popup grab.
+            wechat_login = make_win(390, "微信", ("wechat", "wechat"), floating=True)
+            wechat_login.width, wechat_login.height = 560, 760
+            wechat_main = make_win(408, "微信", ("wechat", "wechat"), floating=True)
+            wechat_main.width, wechat_main.height = 3840, 2080
+            wechat_main._float_state = desktop.FloatStates.MAXIMIZED
+            # Maximized larger MainWindow beats an earlier lower-wid "微信" helper window.
+            self.assertTrue(desktop.is_app_primary_window(wechat_main))
+            self.assertFalse(desktop.is_app_primary_window(wechat_login))
+
+            wechat_service_title = make_win(415, "服务号", ("wechat", "wechat"), floating=True)
+            wechat_service_title.width, wechat_service_title.height = 3840, 2080
+            wechat_preview = make_win(409, "图片和视频", ("wechat", "wechat"), floating=True)
             wechat_toast = make_win(
                 410, "微信", ("wechat", "wechat"), floating=True,
                 hints={"input": 0},
                 net_wm_state=["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STAYS_ON_TOP"],
             )
-            self.assertIsNone(desktop.esc_action_for_window(wechat_main))
-            self.assertIsNone(desktop.esc_action_for_window(wechat_preview))
-            self.assertIsNone(desktop.esc_action_for_window(wechat_toast))
+            for w in (wechat_main, wechat_login, wechat_service_title, wechat_preview, wechat_toast):
+                self.assertIsNone(desktop.esc_action_for_window(w), w.name)
 
             wechat_main.focus()
             runtime.client_focused(wechat_main)
             self.assertEqual(mgr.keys_map, {})
             wechat_main.kill.assert_not_called()
 
-            # Switching between WeChat main, WeChat preview, and WeCom main never grabs Escape.
+            # Switching between WeChat main, WeChat 服务号/preview, and WeCom main never grabs Escape.
+            wechat_service_title.focus()
+            runtime.client_focused(wechat_service_title)
+            self.assertEqual(mgr.keys_map, {})
             wechat_preview.focus()
             runtime.client_focused(wechat_preview)
             self.assertEqual(mgr.keys_map, {})
@@ -3424,6 +3460,122 @@ class QtileConfigTest(unittest.TestCase):
             fl_cfg.assert_not_called()
             emoji_wnd.hide.assert_called_once()
             self.assertTrue(emoji_wnd.hidden)
+
+            # 12. Tiny Quickshell popup warmup surface (<= 8x8) is non-focusable, while a real
+            #     popup (>= 168x72) remains focusable for Escape / click-outside dismissal.
+            warmup_wnd = FakeWindow(mgr, wid=0x2600099, group="2", name="quickshell-dock-popup")
+            warmup_wnd.width, warmup_wnd.height = 4, 4
+            warmup_wnd._amos_focus = mock.Mock()
+            self.assertTrue(desktop.is_exempt_floating_window(warmup_wnd))
+            self.assertTrue(desktop.is_non_focusable_exempt_window(warmup_wnd))
+            self.assertFalse(desktop.is_dock_visible_window(warmup_wnd))
+            self.assertFalse(patches.new_can_steal_focus_get(warmup_wnd))
+            patches.new_focus(warmup_wnd)
+            warmup_wnd._amos_focus.assert_not_called()
+
+            real_popup = FakeWindow(mgr, wid=0x260009A, group="2", name="quickshell-dock-popup")
+            real_popup.width, real_popup.height = 544, 192
+            self.assertTrue(desktop.is_exempt_floating_window(real_popup))
+            self.assertFalse(desktop.is_non_focusable_exempt_window(real_popup))
+
+            # 13. With a visible Quickshell Static dock on screen, new_change_layer(up=True)
+            #     caps normal DesktopLayout windows (e.g. libwemeet.so after closing screen
+            #     share) strictly BELOW the dock, while exempt popups (quickshell-dock-popup)
+            #     stack ABOVE the dock and raise on focus.
+            from libqtile.backend.base import Static as QtileStatic
+            from libqtile.group import _Group as QtileGroup
+
+            class _FakeDockStatic(QtileStatic):
+                wid = 0x260000B
+                def bring_to_front(self): pass
+                def hide(self): self.hidden = True
+                def unhide(self): self.hidden = False
+                def kill(self): pass
+                def place(self, *a, **kw): pass
+
+            fake_dock = object.__new__(_FakeDockStatic)
+            fake_dock.name = "quickshell"
+            fake_dock.hidden = False
+            fake_dock.screen = mgr.screens[0]
+            mgr.windows_map[fake_dock.wid] = fake_dock
+            try:
+                g2 = mgr.groups_map["2"]
+                g2.screen = mgr.screens[0]
+                meeting_main = FakeWindow(mgr, wid=0x8C23082, group="2", name="月会")
+                meeting_main.get_wm_class = lambda: ("libwemeet.so", "libwemeet.so")
+                meeting_cfg = []
+                meeting_main.window = SimpleNamespace(
+                    wid=meeting_main.wid,
+                    get_wm_transient_for=lambda: None,
+                    configure=lambda **kw: meeting_cfg.append(kw),
+                )
+                meeting_main.raise_children = mock.Mock()
+                meeting_main._amos_change_layer = mock.Mock()
+                patches.new_change_layer(meeting_main, up=True)
+                meeting_main._amos_change_layer.assert_not_called()
+                self.assertEqual(
+                    meeting_cfg,
+                    [{"stackmode": xproto.StackMode.Below, "sibling": fake_dock.wid}],
+                )
+                meeting_main.raise_children.assert_called_once()
+
+                popup_cfg = []
+                real_popup.window = SimpleNamespace(
+                    wid=real_popup.wid,
+                    get_wm_transient_for=lambda: None,
+                    configure=lambda **kw: popup_cfg.append(kw),
+                )
+                real_popup._amos_change_layer = mock.Mock()
+                patches.new_change_layer(real_popup, up=True)
+                real_popup._amos_change_layer.assert_called_once_with(up=True, top_bottom=False)
+                self.assertEqual(
+                    popup_cfg,
+                    [{"stackmode": xproto.StackMode.Above, "sibling": fake_dock.wid}],
+                )
+                real_popup._amos_focus = mock.Mock()
+                real_popup.bring_to_front = mock.Mock()
+                patches.new_focus(real_popup, warp=False)
+                real_popup._amos_focus.assert_called_once_with(False)
+                real_popup.bring_to_front.assert_called_once()
+
+                # Stale Static.screen instance from before Super+0 reload still matches by index.
+                stale_screen = SimpleNamespace(index=mgr.screens[0].index)
+                fake_dock.screen = stale_screen
+                self.assertIs(desktop._find_visible_static_dock(mgr, mgr.screens[0]), fake_dock)
+            finally:
+                mgr.windows_map.pop(fake_dock.wid, None)
+
+            # 14. Adding/removing suppressed EmojiFloatWnd never triggers layout_all/focus theft.
+            fl_add = mock.Mock()
+            fl_rem = mock.Mock()
+            fake_grp = SimpleNamespace(
+                name="2",
+                windows=[meeting_main],
+                focus_history=[meeting_main],
+                current_window=meeting_main,
+                floating_layout=SimpleNamespace(add_client=fl_add, remove=fl_rem),
+                tiled_windows=set(),
+                layout_all=mock.Mock(),
+            )
+            emoji_wnd.hidden = False
+            emoji_wnd.hide = mock.Mock(side_effect=lambda: setattr(emoji_wnd, "hidden", True))
+            with (
+                mock.patch.object(QtileGroup, "_amos_add", mock.Mock(), create=True) as native_add,
+                mock.patch.object(QtileGroup, "_amos_remove", mock.Mock(), create=True) as native_rem,
+            ):
+                patches.group_add(fake_grp, emoji_wnd)
+                native_add.assert_not_called()
+                fake_grp.layout_all.assert_not_called()
+                self.assertIn(emoji_wnd, fake_grp.windows)
+                self.assertTrue(emoji_wnd.hidden)
+                fl_add.assert_called_once_with(emoji_wnd)
+
+                patches.group_remove(fake_grp, emoji_wnd)
+                native_rem.assert_not_called()
+                fake_grp.layout_all.assert_not_called()
+                self.assertNotIn(emoji_wnd, fake_grp.windows)
+                self.assertIsNone(emoji_wnd.group)
+                fl_rem.assert_called_once_with(emoji_wnd)
 
 
 if __name__ == "__main__":

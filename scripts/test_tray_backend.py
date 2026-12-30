@@ -688,6 +688,56 @@ class TrayBackendTest(unittest.TestCase):
         self.assertEqual((err_payload["display_text"], err_payload["level"]), ("连接异常", "danger"))
         self.assertIn("ADB 查询超时", err_payload["tooltip"])
 
+    def test_dock_reclaims_orphan_sni_items(self):
+        registered: list[str] = []
+
+        class FakeVariant:
+            def __init__(self, val):
+                self._val = val
+
+            def unpack(self):
+                return self._val
+
+        class FakeBus:
+            def call_sync(self, svc, path, iface, method, params, *_rest):
+                if method == "ListNames":
+                    return FakeVariant((
+                        [
+                            "org.kde.StatusNotifierItem-6646-1",
+                            "org.kde.StatusNotifierItem-1236955-1",
+                            "org.kde.StatusNotifierItem-9999-1",
+                            "org.freedesktop.DBus",
+                        ],
+                    ))
+                if method == "Get" and params.unpack() == (
+                    "org.kde.StatusNotifierWatcher",
+                    "RegisteredStatusNotifierItems",
+                ):
+                    return FakeVariant((
+                        [
+                            "org.kde.StatusNotifierItem-6646-1/StatusNotifierItem",
+                            ":1.999/StatusNotifierItem",
+                        ],
+                    ))
+                if method == "GetNameOwner":
+                    name = params.unpack()[0]
+                    owners = {
+                        "org.kde.StatusNotifierItem-6646-1": ":1.92",
+                        "org.kde.StatusNotifierItem-1236955-1": ":1.1733",
+                        "org.kde.StatusNotifierItem-9999-1": ":1.999",
+                    }
+                    return FakeVariant((owners[name],))
+                if method == "RegisterStatusNotifierItem":
+                    registered.append(params.unpack()[0])
+                    return FakeVariant(())
+                raise AssertionError(f"unexpected call: {svc} {method}")
+
+        prov = module.WindowDockProvider.__new__(module.WindowDockProvider)
+        prov.bus = FakeBus()
+        count = prov._reclaim_orphan_sni_items()
+        self.assertEqual(count, 1)
+        self.assertEqual(registered, ["org.kde.StatusNotifierItem-1236955-1"])
+
 
 if __name__ == "__main__":
     unittest.main()

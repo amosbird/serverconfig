@@ -2366,9 +2366,122 @@ class WindowDockProvider:
             threading.Thread(target=_warm_qtile_ipc, daemon=True).start()
         if self.bus is not None and self._sni_pid_resolver is None:
             self._subscribe_sni_watcher()
+            self._reclaim_orphan_sni_items()
             self._refresh_sni_pids()
+            # Re-check shortly after startup in case StatusNotifierWatcher came up after us.
+            GLib.timeout_add(1200, self._reclaim_sni_once)
         self._bind_socket()
         self.refresh()
+
+    def _reclaim_sni_once(self) -> bool:
+        self._reclaim_orphan_sni_items()
+        self._refresh_sni_pids()
+        return False
+
+    def _reclaim_orphan_sni_items(self) -> int:
+        """Re-register existing org.kde.StatusNotifierItem-* bus names after qs-tray restarts.
+
+        Chromium/Electron apps (e.g. Feishu) keep owning their StatusNotifierItem D-Bus name
+        across StatusNotifierWatcher restarts without re-calling RegisterStatusNotifierItem.
+        """
+        if self.bus is None:
+            return 0
+        try:
+            all_names = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "ListNames",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+        except Exception:
+            return 0
+        sni_names = [n for n in all_names if n.startswith("org.kde.StatusNotifierItem-")]
+        if not sni_names:
+            return 0
+        try:
+            entries = self.bus.call_sync(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant(
+                    "(ss)",
+                    ("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+        except Exception:
+            return 0
+        registered_svcs: set[str] = set()
+        registered_owners: set[str] = set()
+        for entry in entries:
+            svc = entry.split("/", 1)[0] if "/" in entry else entry
+            if not svc:
+                continue
+            registered_svcs.add(svc)
+            if svc.startswith(":"):
+                registered_owners.add(svc)
+            else:
+                try:
+                    owner = self.bus.call_sync(
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "GetNameOwner",
+                        GLib.Variant("(s)", (svc,)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        500,
+                        None,
+                    ).unpack()[0]
+                    if owner:
+                        registered_owners.add(owner)
+                except Exception:
+                    pass
+        reclaimed = 0
+        for name in sni_names:
+            if name in registered_svcs:
+                continue
+            try:
+                owner = self.bus.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetNameOwner",
+                    GLib.Variant("(s)", (name,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                ).unpack()[0]
+            except Exception:
+                owner = ""
+            if owner and owner in registered_owners:
+                continue
+            try:
+                self.bus.call_sync(
+                    "org.kde.StatusNotifierWatcher",
+                    "/StatusNotifierWatcher",
+                    "org.kde.StatusNotifierWatcher",
+                    "RegisterStatusNotifierItem",
+                    GLib.Variant("(s)", (name,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                reclaimed += 1
+            except Exception:
+                continue
+        return reclaimed
 
     def _subscribe_sni_watcher(self) -> None:
         for sig_name in ("StatusNotifierItemRegistered", "StatusNotifierItemUnregistered"):
@@ -2386,6 +2499,28 @@ class WindowDockProvider:
                 self._sni_sub_ids.append(sub_id)
             except Exception:
                 pass
+        try:
+            sub_id = self.bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                "org.kde.StatusNotifierWatcher",
+                Gio.DBusSignalFlags.NONE,
+                self._on_sni_watcher_owner_changed,
+                None,
+            )
+            self._sni_sub_ids.append(sub_id)
+        except Exception:
+            pass
+
+    def _on_sni_watcher_owner_changed(self, _conn, _sender, _path, _iface, _sig, params, *_rest) -> None:
+        try:
+            _name, _old_owner, new_owner = params.unpack()
+        except Exception:
+            return
+        if new_owner:
+            GLib.timeout_add(300, self._reclaim_sni_once)
 
     def _on_sni_watcher_signal(self, *_args) -> None:
         self._refresh_sni_pids()
@@ -3012,6 +3147,7 @@ class PhoneMediaProvider:
         return True
 
     def _track_devices_loop(self) -> None:
+        stream_failures = 0
         while not self._stop.is_set():
             if not (os.path.exists(self.adb_bin) or shutil.which(self.adb_bin)):
                 GLib.idle_add(self._set_usb_state, "error", "", f"未找到 adb: {self.adb_bin}")
@@ -3037,18 +3173,23 @@ class PhoneMediaProvider:
                         break
                     body = stdout.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
                     had_stream = True
+                    stream_failures = 0
                     status, serial = inspect_usb_adb_state(body)
                     GLib.idle_add(self._set_usb_state, status, serial, "")
                 proc.wait(timeout=1)
             except Exception as exc:
-                GLib.idle_add(self._set_usb_state, "error", "", str(exc))
+                stream_failures += 1
+                if stream_failures >= 2:
+                    GLib.idle_add(self._set_usb_state, "error", "", str(exc))
             finally:
                 self._track_proc = None
             if not self._stop.is_set():
                 if had_stream:
                     GLib.idle_add(self._set_usb_state, "disconnected", "", "")
                 else:
-                    GLib.idle_add(self._set_usb_state, "error", "", "adb 服务未响应，正在重试…")
+                    stream_failures += 1
+                    if stream_failures >= 2:
+                        GLib.idle_add(self._set_usb_state, "error", "", "adb 服务未响应，正在重试…")
                 self._stop.wait(3.0)
 
     def refresh(self) -> None:
@@ -3086,7 +3227,15 @@ class PhoneMediaProvider:
                     package=parsed["package"],
                 )
             else:
-                err_msg = (res.stderr or res.stdout or f"adb exit {res.returncode}").strip().splitlines()[-1]
+                raw_err = (res.stderr or res.stdout or f"adb exit {res.returncode}").strip()
+                low_err = raw_err.lower()
+                # Transient unplug/disconnect errors belong to track-devices -> disconnected,
+                # never flash a red "连接异常" during normal cable unplug.
+                if not any(
+                    tok in low_err
+                    for tok in ("not found", "no devices", "device offline", "closed", "disconnected")
+                ):
+                    err_msg = raw_err.splitlines()[-1] if raw_err else f"adb exit {res.returncode}"
         except subprocess.TimeoutExpired:
             err_msg = "ADB 查询超时"
         except Exception as exc:

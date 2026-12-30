@@ -265,8 +265,78 @@ def _set_skip_taskbar(window):
             pass
 
 
+def _ensure_top_floating(window, *, relayout=True):
+    """Promote `window` to FloatStates.TOP while keeping group tiled/floating sets consistent."""
+    group = getattr(window, "group", None)
+    was_floating = getattr(window, "floating", False)
+    window._float_state = FloatStates.TOP
+    if group is None:
+        return
+    tiled = getattr(group, "tiled_windows", None)
+    in_tiled = tiled is not None and window in tiled
+    fl = getattr(group, "floating_layout", None)
+    fl_clients = getattr(fl, "clients", None) if fl is not None else None
+    in_layout = any(
+        layout is not fl
+        and (fl_clients is None or getattr(layout, "clients", None) is not fl_clients)
+        and window in (getattr(layout, "clients", None) or ())
+        for layout in (getattr(group, "layouts", ()) or ())
+    )
+    if was_floating and not in_tiled and not in_layout:
+        return
+    mark_floating = getattr(group, "mark_floating", None)
+    if relayout and callable(mark_floating) and in_tiled and (
+        fl_clients is None or window not in fl_clients
+    ):
+        mark_floating(window, True)
+        return
+    if isinstance(tiled, set):
+        tiled.discard(window)
+    elif isinstance(tiled, list):
+        while window in tiled:
+            tiled.remove(window)
+    for layout in getattr(group, "layouts", ()) or ():
+        if layout is fl:
+            continue
+        clients = getattr(layout, "clients", None)
+        if fl_clients is not None and clients is fl_clients:
+            continue
+        if clients is not None and window in clients:
+            remove_l = getattr(layout, "remove", None)
+            if callable(remove_l):
+                while window in clients:
+                    remove_l(window)
+                if window is getattr(group, "current_window", None):
+                    blur = getattr(layout, "blur", None)
+                    if callable(blur):
+                        blur()
+    if fl is not None and (fl_clients is None or window not in fl_clients):
+        add_fl = getattr(fl, "add_client", None)
+        if callable(add_fl):
+            prev_focused = getattr(fl, "focused", None)
+            add_fl(window)
+            if (
+                window is getattr(group, "current_window", None)
+                and getattr(group, "screen", None) is not None
+            ):
+                focus_fl = getattr(fl, "focus", None)
+                if callable(focus_fl):
+                    focus_fl(window)
+            else:
+                fl.focused = prev_focused
+    if relayout and getattr(group, "screen", None) is not None:
+        layout_all = getattr(group, "layout_all", None)
+        if callable(layout_all):
+            layout_all()
+
+
 class RestoredDropDownToggler(DropDownToggler):
     _FOCUS_EVENTS = ("client_focus", "setgroup", "focus_change", "current_screen_change")
+
+    def show(self):
+        if (not self.visible) or (not self.shown):
+            _ensure_top_floating(self.window)
+        return super().show()
 
     def subscribe(self):
         if not self._hooked:
@@ -289,7 +359,7 @@ class RestoredDropDownToggler(DropDownToggler):
         )
         if self.visible or self.shown or in_other_group:
             self.unsubscribe()
-            if self.visible or self.shown:
+            if (self.visible or self.shown) and getattr(self.window, "floating", False):
                 win = self.window
                 screen = win.group.screen if win.group else None
                 if screen is not None:
@@ -299,6 +369,7 @@ class RestoredDropDownToggler(DropDownToggler):
                         (win.width + 2 * self.border_width) / screen.dwidth,
                         (win.height + 2 * self.border_width) / screen.dheight,
                     )
+            _ensure_top_floating(self.window, relayout=False)
             self.window.togroup(self.scratchpad_name)
             self.shown = False
 
@@ -392,7 +463,7 @@ def route_background_window(manager, window):
             return False
         _set_skip_taskbar(window)
         window.opacity = config.opacity
-        window._float_state = FloatStates.TOP
+        _ensure_top_floating(window)
         window.togroup(scratchpad.name)
         return True
     return False
@@ -441,7 +512,7 @@ def register_window(manager, window, hide=True):
         consume_pending(scratchpad, name)
         _set_skip_taskbar(window)
         window.opacity = config.opacity
-        window._float_state = FloatStates.TOP
+        _ensure_top_floating(window, relayout=not hide)
         if hide:
             if getattr(window, "group", None) is not scratchpad:
                 window.togroup(scratchpad.name)
@@ -546,7 +617,11 @@ def toggle_scratchpad(name):
             return
         hide_exclusive(scratchpad, name)
         current_group = manager.current_group
-        was_visible_here = dropdown.window.group is current_group and dropdown.shown
+        was_floating = getattr(dropdown.window, "floating", False)
+        was_visible_here = (
+            dropdown.window.group is current_group and dropdown.shown and was_floating
+        )
+        _ensure_top_floating(dropdown.window, relayout=False)
         dropdown.window.togroup(current_group.name)
         if not was_visible_here:
             # Ensure show() never short-circuits after togroup() flips .visible to True.

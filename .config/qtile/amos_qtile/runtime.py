@@ -424,7 +424,7 @@ def after_window_created(client):
             client._float_height = target_h
             client.width = target_w
             client.height = target_h
-    elif desktop.is_esc_closable_popup(client):
+    elif getattr(client, "floating", False) and desktop.is_app_subwindow(client):
         group = getattr(client, "group", None)
         group_screen = getattr(group, "screen", None) if group is not None else None
         screen = group_screen or getattr(manager, "current_screen", None)
@@ -511,13 +511,14 @@ def sweep_tooltips_hook():
 
 
 def publish_desktop_dock_hook(*args):
-    if (
-        len(args) == 1
-        and isinstance(args[0], QtileWindow)
-        and desktop.is_suppressed_meeting_popup(args[0])
-        and callable(getattr(args[0], "hide", None))
-    ):
-        args[0].hide()
+    if len(args) == 1 and isinstance(args[0], QtileWindow):
+        if (
+            desktop.is_suppressed_meeting_popup(args[0])
+            and callable(getattr(args[0], "hide", None))
+        ):
+            args[0].hide()
+        if getattr(qtile, "current_window", None) is args[0]:
+            sync_esc_close(qtile, window=args[0])
     # group_window_remove fires before Qtile removes the window from group.windows.
     excluding = args[1] if len(args) == 2 and isinstance(args[1], QtileWindow) else None
     desktop.publish_desktop_dock(qtile, excluding=excluding)

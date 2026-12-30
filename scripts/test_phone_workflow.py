@@ -161,39 +161,50 @@ sys.exit({exit_code})
             ],
         )
 
-    def test_phone_mirror_rejects_tcpip_only_and_notifies_unauthorized_or_missing(self):
+    def test_phone_mirror_rejects_tcpip_only_and_alerts_dock_without_dunstify(self):
+        import socket
+
+        self.assertNotIn("dunstify", PHONE_MIRROR.read_text(encoding="utf-8"))
         cases = [
             (
                 "List of devices attached\n192.168.1.8:5555 device model:WifiOnly\n",
+                "disconnected",
                 "未检测到 USB",
             ),
             (
                 "List of devices attached\nUSB999 unauthorized usb:1-1\n",
+                "unauthorized",
                 "允许 USB 调试授权",
             ),
             (
                 "List of devices attached\nUSB888 offline usb:1-1\n",
+                "offline",
                 "USB 手机离线",
             ),
         ]
-        for adb_out, expected_fragment in cases:
-            with self.subTest(expected=expected_fragment):
+        for idx, (adb_out, expected_reason, expected_fragment) in enumerate(cases):
+            with self.subTest(reason=expected_reason):
                 self.log_file.unlink(missing_ok=True)
+                sock_path = self.tmpdir / f"mirror-case-{idx}.sock"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                srv.bind(str(sock_path))
+                srv.setblocking(False)
+                self.addCleanup(srv.close)
+
                 fake_adb = self.make_recorder("adb", stdout=adb_out)
                 fake_scrcpy = self.make_recorder("scrcpy")
-                fake_dunst = self.make_recorder("dunstify")
                 env = self.base_env(
                     ADB_BIN=str(fake_adb),
                     SCRCPY_BIN=str(fake_scrcpy),
-                    DUNSTIFY_BIN=str(fake_dunst),
+                    PHONE_MEDIA_SOCK=str(sock_path),
                 )
                 res = subprocess.run([str(PHONE_MIRROR)], env=env, capture_output=True, text=True)
                 self.assertNotEqual(res.returncode, 0)
                 calls = self.read_calls()
                 self.assertFalse(any(c["bin"] == "scrcpy" for c in calls))
-                dunst_calls = [c for c in calls if c["bin"] == "dunstify"]
-                self.assertEqual(len(dunst_calls), 1)
-                self.assertIn(expected_fragment, " ".join(dunst_calls[0]["argv"]))
+                msg = json.loads(srv.recv(2048).decode("utf-8"))
+                self.assertEqual(msg["error"], expected_reason)
+                self.assertIn(expected_fragment, msg["detail"])
 
     def test_phone_mirror_flex_app_and_audio_modes(self):
         adb_out = "List of devices attached\nUSB001 device usb:1-3 model:PhoneA\n"
@@ -344,25 +355,64 @@ with log.open("a", encoding="utf-8") as fh:
         self.assertEqual(copyq_calls[0]["argv"], ["copyImage", "-"])
         self.assertGreater(copyq_calls[0]["bytes"], 8)
 
-    def test_phone_mirror_notifies_and_logs_when_scrcpy_fails(self):
+    def test_phone_mirror_treats_usb_unplug_and_sigterm_as_normal_silent_exit(self):
+        import socket
+
+        adb_out = "List of devices attached\nUSB001 device usb:1-1 model:Redmi\n"
+        cases = [
+            ("exit_code_2_disconnect", "echo 'WARN: Device disconnected' >&2\nexit 2\n"),
+            ("exit_code_1_device_disconnected", "echo 'WARN: Device disconnected' >&2\nexit 1\n"),
+            ("sigterm_replace", "exit 143\n"),
+        ]
+        for name, script_body in cases:
+            with self.subTest(case=name):
+                sock_path = self.tmpdir / f"unplug-{name}.sock"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                srv.bind(str(sock_path))
+                srv.setblocking(False)
+                self.addCleanup(srv.close)
+
+                fake_adb = self.make_recorder("adb", stdout=adb_out)
+                fake_scrcpy = write_exec(
+                    self.bin_dir / f"scrcpy-{name}",
+                    "#!/usr/bin/env bash\n" + script_body,
+                )
+                env = self.base_env(
+                    ADB_BIN=str(fake_adb),
+                    SCRCPY_BIN=str(fake_scrcpy),
+                    PHONE_MEDIA_SOCK=str(sock_path),
+                )
+                res = subprocess.run([str(PHONE_MIRROR)], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with self.assertRaises(BlockingIOError):
+                    srv.recv(2048)
+
+    def test_phone_mirror_alerts_dock_and_logs_on_real_scrcpy_startup_failure(self):
+        import socket
+
         adb_out = "List of devices attached\nUSB001 device usb:1-1 model:Redmi\n"
         fake_adb = self.make_recorder("adb", stdout=adb_out)
         fake_scrcpy = write_exec(
             self.bin_dir / "scrcpy",
             "#!/usr/bin/env bash\necho 'ERROR: Interop vaapi unavailable' >&2\nexit 1\n",
         )
-        fake_dunst = self.make_recorder("dunstify")
+        sock_path = self.tmpdir / "fail.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        srv.bind(str(sock_path))
+        srv.setblocking(False)
+        self.addCleanup(srv.close)
+
         env = self.base_env(
             ADB_BIN=str(fake_adb),
             SCRCPY_BIN=str(fake_scrcpy),
-            DUNSTIFY_BIN=str(fake_dunst),
+            PHONE_MEDIA_SOCK=str(sock_path),
         )
 
         res = subprocess.run([str(PHONE_MIRROR)], env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 1)
-        dunst_calls = [c for c in self.read_calls() if c["bin"] == "dunstify"]
-        self.assertEqual(len(dunst_calls), 1)
-        self.assertIn("Interop vaapi unavailable", " ".join(dunst_calls[0]["argv"]))
+        msg = json.loads(srv.recv(2048).decode("utf-8"))
+        self.assertEqual(msg["error"], "error")
+        self.assertIn("Interop vaapi unavailable", msg["detail"])
         log_file = self.tmpdir / "cache/phone-mirror/last.log"
         self.assertIn("Interop vaapi unavailable", log_file.read_text(encoding="utf-8"))
 
@@ -405,24 +455,31 @@ elif sys.argv[1:3] == ["devices", "-l"]:
         self.assertEqual(scrcpy_calls[0]["argv"][:2], ["-s", "4aa18dc3"])
 
     def test_phone_mirror_reports_persistent_no_permissions_clearly(self):
+        import socket
+
         adb_out = (
             "List of devices attached\n"
             "4aa18dc3 no permissions (missing udev rules?) usb:1-5.4 transport_id:16\n"
         )
         fake_adb = self.make_recorder("adb", stdout=adb_out)
         fake_scrcpy = self.make_recorder("scrcpy")
-        fake_dunst = self.make_recorder("dunstify")
+        sock_path = self.tmpdir / "noperm.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        srv.bind(str(sock_path))
+        srv.setblocking(False)
+        self.addCleanup(srv.close)
+
         env = self.base_env(
             ADB_BIN=str(fake_adb),
             SCRCPY_BIN=str(fake_scrcpy),
-            DUNSTIFY_BIN=str(fake_dunst),
+            PHONE_MEDIA_SOCK=str(sock_path),
         )
 
         res = subprocess.run([str(PHONE_MIRROR)], env=env, capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
-        dunst_calls = [c for c in self.read_calls() if c["bin"] == "dunstify"]
-        self.assertEqual(len(dunst_calls), 1)
-        self.assertIn("no permissions", " ".join(dunst_calls[0]["argv"]))
+        msg = json.loads(srv.recv(2048).decode("utf-8"))
+        self.assertEqual(msg["error"], "no_permissions")
+        self.assertIn("no permissions", msg["detail"])
 
     def test_xkeysnail_maps_escape_to_android_back_in_scrcpy(self):
         cfg = (ROOT / "xkeysnail.py").read_text(encoding="utf-8")
@@ -487,15 +544,40 @@ if sys.argv[1:] == ["-d", "shell", "wm", "size"]:
         write_exec(
             stub_bin / "dumpsys",
             """#!/usr/bin/env bash
-printf '    mCallState=%s\\n    mCallState=%s\\n' "${FAKE_CALL_SIM1:-0}" "${FAKE_CALL_SIM2:-0}"
+if [[ "${1:-}" == "telephony.registry" ]]; then
+    printf '    mCallState=%s\\n    mCallState=%s\\n' "${FAKE_CALL_SIM1:-0}" "${FAKE_CALL_SIM2:-0}"
+elif [[ "${1:-}" == "media_session" ]]; then
+    if [[ "${FAKE_MEDIA_MODE:-stack}" == "empty" ]]; then
+        printf '  Sessions Stack - have 0 sessions:\\n'
+    else
+        cat <<EOF
+  Media button session is com.ss.android.ugc.aweme/FeedPlayerSession/65 (userId=0)
+  Sessions Stack - have 2 sessions:
+    Tag com.luna.music/Tag/24 (userId=0)
+      package=com.luna.music
+      active=true
+      flags=3
+      state=PlaybackState {state=${FAKE_LUNA_STATE:-PAUSED(2)}, position=431600}
+      metadata: size=8, description=Track A, Artist B, Album C
+    FeedPlayerSession com.ss.android.ugc.aweme/FeedPlayerSession/65 (userId=0)
+      package=com.ss.android.ugc.aweme
+      active=true
+      flags=0
+      state=PlaybackState {state=STOPPED(1), position=0}
+      metadata: null
+  Sessions Stack - have 0 sessions:
+EOF
+    fi
+fi
 """,
         )
         write_exec(
             stub_bin / "cmd",
             f"""#!/usr/bin/env python3
 import json, pathlib, sys
+stdin_lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()] if not sys.stdin.isatty() else []
 with pathlib.Path({str(self.log_file)!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"bin": "android_cmd", "argv": sys.argv[1:]}}) + "\\n")
+    fh.write(json.dumps({{"bin": "android_cmd", "argv": sys.argv[1:], "stdin": stdin_lines}}) + "\\n")
 """,
         )
         write_exec(
@@ -524,14 +606,34 @@ sys.exit(res.returncode)
         self.addCleanup(srv.close)
 
         env = self.base_env(ADB_BIN=str(fake_adb), PHONE_MEDIA_SOCK=str(sock_path))
+        # Direct session targeting bypasses zombie Douyin FeedPlayerSession
         self.assertEqual(subprocess.run([str(PHONE_MEDIA), "prev"], env=env).returncode, 0)
         self.assertEqual(
             subprocess.run([str(PHONE_MEDIA), "next", "--from-dock"], env=env).returncode, 0
         )
         self.assertEqual(
-            subprocess.run([str(PHONE_MEDIA), "toggle"], env={**env, "FAKE_CALL_SIM1": "0"}).returncode,
+            subprocess.run(
+                [str(PHONE_MEDIA), "toggle"],
+                env={**env, "FAKE_LUNA_STATE": "PAUSED(2)"},
+            ).returncode,
             0,
         )
+        self.assertEqual(
+            subprocess.run(
+                [str(PHONE_MEDIA), "toggle"],
+                env={**env, "FAKE_LUNA_STATE": "PLAYING(3)"},
+            ).returncode,
+            0,
+        )
+        # Empty stack falls back cleanly to system dispatch
+        self.assertEqual(
+            subprocess.run(
+                [str(PHONE_MEDIA), "toggle"],
+                env={**env, "FAKE_MEDIA_MODE": "empty"},
+            ).returncode,
+            0,
+        )
+        # Cellular calls always take priority on toggle
         self.assertEqual(
             subprocess.run(
                 [str(PHONE_MEDIA), "toggle"],
@@ -566,6 +668,10 @@ sys.exit(res.returncode)
                 {"refresh": True},
                 {"pulse": "toggle"},
                 {"refresh": True},
+                {"pulse": "toggle"},
+                {"refresh": True},
+                {"pulse": "toggle"},
+                {"refresh": True},
             ],
         )
 
@@ -575,14 +681,15 @@ sys.exit(res.returncode)
         self.assertEqual(
             android_calls,
             [
-                {"bin": "android_cmd", "argv": ["media_session", "dispatch", "previous"]},
-                {"bin": "android_cmd", "argv": ["media_session", "dispatch", "next"]},
-                {"bin": "android_cmd", "argv": ["media_session", "dispatch", "play-pause"]},
+                {"bin": "android_cmd", "argv": ["media_session", "monitor", "Tag"], "stdin": ["previous", "q"]},
+                {"bin": "android_cmd", "argv": ["media_session", "monitor", "Tag"], "stdin": ["next", "q"]},
+                {"bin": "android_cmd", "argv": ["media_session", "monitor", "Tag"], "stdin": ["play", "q"]},
+                {"bin": "android_cmd", "argv": ["media_session", "monitor", "Tag"], "stdin": ["pause", "q"]},
+                {"bin": "android_cmd", "argv": ["media_session", "dispatch", "play-pause"], "stdin": []},
                 {"bin": "android_input", "argv": ["keyevent", "KEYCODE_HEADSETHOOK"]},
                 {"bin": "android_input", "argv": ["keyevent", "KEYCODE_ENDCALL"]},
             ],
         )
-        # Ensure dunstify notifications were completely removed from phone-media.
         self.assertNotIn("dunstify", PHONE_MEDIA.read_text(encoding="utf-8"))
 
     def test_phone_media_sends_structured_error_alert_to_dock_when_disconnected(self):
