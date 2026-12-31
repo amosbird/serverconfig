@@ -78,6 +78,83 @@ class RepoHygieneTest(unittest.TestCase):
             self.assertIn(china_conf, text)
         self.assertIn("select_nvidia_rtd3_conf", text)
 
+    def test_setup_vinput_handles_missing_deps_and_provisions_model_under_set_e(self):
+        text = RESTORE.read_text(encoding="utf-8")
+        start = text.index("setup_vinput() {")
+        end = text.index("\n}\n", start) + 3
+        func_body = text[start:end]
+
+        import tempfile
+
+        # 1. Missing vinput or jq must return 0 cleanly under `set -e` (never abort restore.sh).
+        bash_bin = subprocess.check_output(["which", "bash"], text=True).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(
+                [bash_bin, "-ec", f"{func_body}\nsetup_vinput\n"],
+                env={"PATH": tmp, "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            # Also when vinput exists but jq is missing.
+            stub_vinput = pathlib.Path(tmp) / "vinput"
+            stub_vinput.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            stub_vinput.chmod(0o755)
+            res2 = subprocess.run(
+                [bash_bin, "-ec", f"{func_body}\nsetup_vinput\n"],
+                env={"PATH": tmp, "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+
+        # 2. When vinput + jq exist and model/daemon are missing, setup_vinput provisions them.
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log_file = pathlib.Path(tmp) / "calls.log"
+            cfg_dir = pathlib.Path(tmp) / ".config" / "vinput"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "config.json").write_text("{}", encoding="utf-8")
+
+            jq_bin = subprocess.check_output(["which", "jq"], text=True).strip()
+            (bin_dir / "jq").symlink_to(jq_bin)
+
+            vinput_stub = bin_dir / "vinput"
+            vinput_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "vinput %s\\n" "$*" >> "{log_file}"\n'
+                'if [[ "$*" == "-j model list" ]]; then echo "[]"; exit 0; fi\n'
+                'if [[ "$*" == "-j provider list" ]]; then echo "[]"; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            vinput_stub.chmod(0o755)
+
+            systemctl_stub = bin_dir / "systemctl"
+            systemctl_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "systemctl %s\\n" "$*" >> "{log_file}"\n'
+                'if [[ "$*" == *"is-enabled"* || "$*" == *"is-active"* ]]; then exit 1; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            systemctl_stub.chmod(0o755)
+
+            res = subprocess.run(
+                ["bash", "-ec", f"{func_body}\nsetup_vinput\n"],
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("vinput model add onnx-xasr-zh-en-960ms-punct-stream", calls)
+            self.assertIn("vinput model use onnx-xasr-zh-en-960ms-punct-stream", calls)
+            self.assertIn("vinput provider use sherpa-onnx", calls)
+            self.assertIn("systemctl --user enable --now vinput-daemon.service", calls)
+
     def test_no_broken_tracked_symlinks(self):
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "-z"],

@@ -4,8 +4,8 @@ set -e
 set -x
 
 setup_vinput() {
-    command -v vinput >/dev/null || return
-    command -v jq >/dev/null || return
+    command -v vinput >/dev/null || return 0
+    command -v jq >/dev/null || return 0
 
     local model=onnx-xasr-zh-en-960ms-punct-stream
     local models providers
@@ -18,7 +18,7 @@ setup_vinput() {
             <<<"$providers" >/dev/null &&
         systemctl --user is-enabled --quiet vinput-daemon.service &&
         systemctl --user is-active --quiet vinput-daemon.service; then
-        return
+        return 0
     fi
 
     [[ -f "$HOME/.config/vinput/config.json" ]] || vinput init
