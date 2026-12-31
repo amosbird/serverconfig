@@ -84,10 +84,15 @@ class RepoHygieneTest(unittest.TestCase):
         end = text.index("\n}\n", start) + 3
         func_body = text[start:end]
 
+        import shutil
+        import sys
         import tempfile
 
-        # 1. Missing vinput or jq must return 0 cleanly under `set -e` (never abort restore.sh).
-        bash_bin = subprocess.check_output(["which", "bash"], text=True).strip()
+        bash_bin = shutil.which("bash")
+        self.assertIsNotNone(bash_bin)
+
+        # 1. Missing vinput or jq must return 0 cleanly under `set -e` (never abort restore.sh)
+        #    and runs cleanly even on test hosts where jq is not installed.
         with tempfile.TemporaryDirectory() as tmp:
             res = subprocess.run(
                 [bash_bin, "-ec", f"{func_body}\nsetup_vinput\n"],
@@ -96,6 +101,7 @@ class RepoHygieneTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("skipping", res.stderr)
 
             # Also when vinput exists but jq is missing.
             stub_vinput = pathlib.Path(tmp) / "vinput"
@@ -108,6 +114,7 @@ class RepoHygieneTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertIn("skipping", res2.stderr)
 
         # 2. When vinput + jq exist and model/daemon are missing, setup_vinput provisions them.
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,8 +125,19 @@ class RepoHygieneTest(unittest.TestCase):
             cfg_dir.mkdir(parents=True)
             (cfg_dir / "config.json").write_text("{}", encoding="utf-8")
 
-            jq_bin = subprocess.check_output(["which", "jq"], text=True).strip()
-            (bin_dir / "jq").symlink_to(jq_bin)
+            jq_bin = shutil.which("jq")
+            if jq_bin is not None:
+                (bin_dir / "jq").symlink_to(jq_bin)
+            else:
+                jq_stub = bin_dir / "jq"
+                jq_stub.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "data = json.load(sys.stdin)\n"
+                    "sys.exit(0 if data else 1)\n",
+                    encoding="utf-8",
+                )
+                jq_stub.chmod(0o755)
 
             vinput_stub = bin_dir / "vinput"
             vinput_stub.write_text(
@@ -143,7 +161,7 @@ class RepoHygieneTest(unittest.TestCase):
             systemctl_stub.chmod(0o755)
 
             res = subprocess.run(
-                ["bash", "-ec", f"{func_body}\nsetup_vinput\n"],
+                [bash_bin, "-ec", f"{func_body}\nsetup_vinput\n"],
                 env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp},
                 capture_output=True,
                 text=True,

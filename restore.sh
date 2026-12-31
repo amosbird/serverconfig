@@ -4,8 +4,10 @@ set -e
 set -x
 
 setup_vinput() {
-    command -v vinput >/dev/null || return 0
-    command -v jq >/dev/null || return 0
+    if ! command -v vinput >/dev/null || ! command -v jq >/dev/null; then
+        echo "setup_vinput: skipping (requires vinput and jq)" >&2
+        return 0
+    fi
 
     local model=onnx-xasr-zh-en-960ms-punct-stream
     local models providers
