@@ -280,6 +280,27 @@ class RofiHisterTest(unittest.TestCase):
         )[0]
         self.assertIn('{K(f"C-key_{n}"): [] for n in range(10)}', wecom)
 
+    def test_xkeysnail_zoom_matches_kitty_super_f1_f2_f3(self):
+        repo_root = SCRIPT.parent.parent
+        config = repo_root.joinpath("xkeysnail.py").read_text()
+        native = config.split('re.compile(r"^(kitty|Emacs)$")', 1)[1].split(
+            '"Native zoom keys"', 1
+        )[0]
+        for side in ("LSuper", "RSuper"):
+            for fkey in ("f1", "f2", "f3"):
+                self.assertIn(f'K("{side}-{fkey}"): K("{side}-{fkey}")', native)
+        unified = config.split('"scrcpy Escape -> Android BACK (RAlt+b)"', 1)[1].split(
+            '"Unified zoom keys"', 1
+        )[0]
+        self.assertIn('K("Super-f1"): K("C-key_0")', unified)
+        self.assertIn('K("Super-f2"): K("C-minus")', unified)
+        self.assertIn('K("Super-f3"): K("C-equal")', unified)
+        for kitty_rel in (".config/kitty/kitty.conf", ".config/kitty/kitty-mux.conf"):
+            kitty_cfg = repo_root.joinpath(kitty_rel).read_text()
+            self.assertIn("map super+f1 change_font_size all 0", kitty_cfg)
+            self.assertIn("map super+f2 change_font_size all -1.0", kitty_cfg)
+            self.assertIn("map super+f3 change_font_size all +1.0", kitty_cfg)
+
     def test_chromium_remote_sends_native_singleton_message(self):
         with tempfile.TemporaryDirectory() as directory:
             profile = pathlib.Path(directory) / "profile"

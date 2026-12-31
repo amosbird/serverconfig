@@ -125,13 +125,16 @@ define_keymap(
     "Chromium Emacs-like keys",
 )
 
-# kitty and Emacs bind LSuper-F1/F2/F3 themselves, so re-emit the combo untranslated.
+# kitty and Emacs bind Super-F1/F2/F3 themselves, so re-emit the combo untranslated.
 define_keymap(
     re.compile(r"^(kitty|Emacs)$"),
     {
         K("LSuper-f1"): K("LSuper-f1"),
         K("LSuper-f2"): K("LSuper-f2"),
         K("LSuper-f3"): K("LSuper-f3"),
+        K("RSuper-f1"): K("RSuper-f1"),
+        K("RSuper-f2"): K("RSuper-f2"),
+        K("RSuper-f3"): K("RSuper-f3"),
     },
     "Native zoom keys",
 )
@@ -173,13 +176,13 @@ define_keymap(
     "scrcpy Escape -> Android BACK (RAlt+b)",
 )
 
-# Zoom reset/out/in: LSuper-F1/F2/F3 mirrors Emacs' bare F1/F2/F3 in every other app.
+# Zoom reset/out/in: Super-F1/F2/F3 matches kitty's super+f1/f2/f3 in every other app.
 define_keymap(
     None,
     {
-        K("LSuper-f1"): K("C-key_0"),
-        K("LSuper-f2"): K("C-minus"),
-        K("LSuper-f3"): K("C-equal"),
+        K("Super-f1"): K("C-key_0"),
+        K("Super-f2"): K("C-minus"),
+        K("Super-f3"): K("C-equal"),
     },
     "Unified zoom keys",
 )
