@@ -767,7 +767,8 @@ class RofiHisterTest(unittest.TestCase):
         rofipass = SCRIPT.with_name("rofipass").read_text()
 
         self.assertIn("imdkit: false;", rofi_cfg)
-        self.assertIn("children: [element-index, element-text];", orange)
+        self.assertIn("children: [element-text];", orange)
+        self.assertNotIn("element-index", orange)
         self.assertNotIn("element-icon", orange)
         self.assertIn("vsync = true;", picom_cfg)
         self.assertIn("rofi -sort -sorting-method fzf-v2 -show run", runner)

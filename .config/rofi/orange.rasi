@@ -50,13 +50,7 @@
 
 #element {
    padding: 2px 15px;
-   children: [element-index, element-text];
-}
-
-#element-index {
-   padding: 0px 5px;
-   background-color: @blackentry;
-   text-color: @fgwhite;
+   children: [element-text];
 }
 
 #element.normal.normal {
