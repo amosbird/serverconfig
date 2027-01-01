@@ -412,6 +412,44 @@ class WeChatAndWeComNextUnreadRepatchTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("WECHAT_MUTE_HARNESS_OK", run.stdout)
 
+    def test_wecom_self_restart_keeps_preload_hook(self):
+        hook = "/opt/UniWecom/lib/libwecom_cursor_fix.so"
+        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as td:
+            probe = Path(td) / "WeCom"
+            other = Path(td) / "other"
+            for path in (probe, other):
+                path.write_text(
+                    '#!/bin/sh\nprintf "%s|%s|%s" "${LD_PRELOAD-unset}" "$KEEP" "$*"\n',
+                    encoding="utf-8",
+                )
+                path.chmod(0o755)
+            lib = Path(td) / "hook.so"
+            subprocess.run(
+                ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+                 f'-DTARGET_EXE_PATH="{probe}"', "-o", str(lib), str(WECOM_C), "-ldl"],
+                check=True, capture_output=True, text=True, timeout=60,
+            )
+            code = (
+                "import os, sys\n"
+                "os.environ.pop('LD_PRELOAD')\n"
+                "if sys.argv[1]: os.environ['LD_PRELOAD'] = sys.argv[1]\n"
+                "os.execv(sys.argv[2], sys.argv[2:])\n"
+            )
+            for inherited, target, arg, expected in (
+                ("", probe, "--restart", hook),
+                ("libc.so.6", probe, "--restart", f"{hook}:libc.so.6"),
+                ("", probe, "--other", "unset"),
+                ("", other, "--restart", "unset"),
+            ):
+                with self.subTest(inherited=inherited, target=target.name, arg=arg):
+                    run = subprocess.run(
+                        ["python3", "-B", "-c", code, inherited, str(target), arg, "--ppid=1"],
+                        env={**os.environ, "LD_PRELOAD": str(lib), "KEEP": "kept"},
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stdout, f"{expected}|kept|{arg} --ppid=1")
+
     def test_resolvers_fail_closed_on_invalid_binary(self):
         with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as td:
             bogus = Path(td) / "not-an-elf"
