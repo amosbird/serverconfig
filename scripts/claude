@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Wrapper for Claude Code CLI (`claude`) routing through abush-daemon's
+# embedded multi-provider API proxy (Copilot + Tencent, etc.) when
+# `copilot_proxy_endpoint` is configured.
+#
+# Usage examples:
+#   claude                                # default best Opus model + all models in /model
+#   claude --model tencent/claude-sonnet-5
+#   claude --model gpt-6.2-sol            # Copilot Responses-only model inside Claude Code
+#   claude --model gemini-4-neon          # Copilot Gemini inside Claude Code
+#   CLAUDE_DIRECT=1 claude ...            # bypass proxy and use direct Anthropic auth
+
+find_real_claude() {
+    if [[ -n "${CLAUDE_REAL_BIN:-}" && -x "${CLAUDE_REAL_BIN}" ]]; then
+        printf '%s\n' "$CLAUDE_REAL_BIN"
+        return 0
+    fi
+    if [[ -x "$HOME/.npm-packages/bin/claude" ]]; then
+        printf '%s\n' "$HOME/.npm-packages/bin/claude"
+        return 0
+    fi
+    local self_real
+    self_real="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    local dir candidate cand_real
+    local IFS=':'
+    for dir in $PATH; do
+        [[ -n "$dir" ]] || continue
+        candidate="$dir/claude"
+        [[ -x "$candidate" ]] || continue
+        cand_real="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+        if [[ "$cand_real" != "$self_real" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CLAUDE_BIN="$(find_real_claude)" || {
+    echo "claude: real binary not found" >&2
+    exit 127
+}
+
+if [[ "${CLAUDE_DIRECT:-0}" == "1" ]]; then
+    exec "$CLAUDE_BIN" "$@"
+fi
+
+resolve_proxy_endpoint() {
+    if [[ -n "${ABUSH_COPILOT_PROXY_ENDPOINT:-}" ]]; then
+        printf '%s\n' "$ABUSH_COPILOT_PROXY_ENDPOINT"
+        return 0
+    fi
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/abush/config.toml"
+    if [[ -r "$cfg" ]]; then
+        sed -n -E 's/^[[:space:]]*copilot_proxy_endpoint[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' "$cfg" \
+            | head -n 1
+    fi
+}
+
+endpoint="$(resolve_proxy_endpoint)"
+if [[ -z "$endpoint" ]]; then
+    exec "$CLAUDE_BIN" "$@"
+fi
+
+if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
+    endpoint="http://$endpoint"
+fi
+endpoint="${endpoint%/}"
+
+# Pass through meta-flags and non-inference subcommands unchanged.
+case "${1:-}" in
+    -h|--help|-v|--version|auth|doctor|install|mcp|plugin|plugins|update)
+        exec "$CLAUDE_BIN" "$@"
+        ;;
+esac
+
+sync_claude_settings() {
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/abush"
+    local dest="${cache_dir}/claude-settings.json"
+    mkdir -p "$cache_dir" 2>/dev/null || return 1
+    local tmp="${dest}.tmp.$$"
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fsS --connect-timeout 1 --max-time 8 "${endpoint}/v1/claude/settings.json" -o "$tmp" 2>/dev/null \
+        && grep -q '"ANTHROPIC_BASE_URL"' "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$dest" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    [[ -s "$dest" ]] && printf '%s\n' "$dest"
+}
+
+has_settings=false
+for arg in "$@"; do
+    case "$arg" in
+        --settings|--settings=*)
+            has_settings=true
+            ;;
+    esac
+done
+
+extra_args=()
+if [[ "$has_settings" == false ]]; then
+    if settings_file="$(sync_claude_settings)"; then
+        extra_args+=(--settings "$settings_file")
+    else
+        extra_args+=(--settings "{\"env\":{\"ANTHROPIC_BASE_URL\":\"${endpoint}\",\"ANTHROPIC_AUTH_TOKEN\":\"abush-local-proxy\",\"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY\":\"1\",\"DISABLE_NON_ESSENTIAL_MODEL_CALLS\":\"1\",\"CLAUDE_CODE_ATTRIBUTION_HEADER\":\"0\"}}")
+    fi
+fi
+
+exec "$CLAUDE_BIN" "${extra_args[@]}" "$@"

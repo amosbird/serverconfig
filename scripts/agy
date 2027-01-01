@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Wrapper for Google Antigravity CLI (`agy`) routing through abush-daemon's
+# embedded Copilot API proxy when `copilot_proxy_endpoint` is configured.
+# Set AGY_DIRECT=1 to bypass the proxy and use direct Google account login.
+
+AGY_BIN="$HOME/.local/bin/agy"
+if [[ ! -x "$AGY_BIN" ]]; then
+    echo "agy: binary not found at $AGY_BIN" >&2
+    exit 127
+fi
+
+if [[ "${AGY_DIRECT:-0}" == "1" ]]; then
+    exec "$AGY_BIN" "$@"
+fi
+
+resolve_proxy_endpoint() {
+    if [[ -n "${ABUSH_COPILOT_PROXY_ENDPOINT:-}" ]]; then
+        printf '%s\n' "$ABUSH_COPILOT_PROXY_ENDPOINT"
+        return 0
+    fi
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/abush/config.toml"
+    if [[ -r "$cfg" ]]; then
+        sed -n -E 's/^[[:space:]]*copilot_proxy_endpoint[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' "$cfg" \
+            | head -n 1
+    fi
+}
+
+endpoint="$(resolve_proxy_endpoint)"
+if [[ -z "$endpoint" ]]; then
+    exec "$AGY_BIN" "$@"
+fi
+
+if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
+    endpoint="http://$endpoint"
+fi
+endpoint="${endpoint%/}"
+
+# Pass through subcommands and meta-flags that should not receive --settings
+# or proxy overrides (e.g. remote-control/login/usage/mcp/plugin/version/help).
+case "${1:-}" in
+    -h|--help|-v|-V|--version|acp|agent|agents|changelog|conversations|help|install|login|logout|mcp|mic-serve|plugin|plugins|remote-control|update|usage)
+        exec "$AGY_BIN" "$@"
+        ;;
+esac
+
+export GOOGLE_GEMINI_BASE_URL="${GOOGLE_GEMINI_BASE_URL:-$endpoint}"
+export GEMINI_API_KEY="${GEMINI_API_KEY:-local-proxy}"
+
+sync_agy_settings() {
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/abush"
+    local dest="${cache_dir}/agy-settings.json"
+    mkdir -p "$cache_dir" 2>/dev/null || return 1
+    local tmp="${dest}.tmp.$$"
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fsS --connect-timeout 1 --max-time 8 "${endpoint}/v1beta/agy-settings.json" -o "$tmp" 2>/dev/null \
+        && grep -q '"modelProvider"[[:space:]]*:[[:space:]]*"gemini"' "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$dest" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    [[ -s "$dest" ]] && printf '%s\n' "$dest"
+}
+
+has_settings=false
+has_model=false
+for arg in "$@"; do
+    case "$arg" in
+        --settings|--settings=*)
+            has_settings=true
+            ;;
+        --model|--model=*)
+            has_model=true
+            ;;
+    esac
+done
+
+extra_args=()
+if [[ "$has_settings" == false ]]; then
+    if settings_file="$(sync_agy_settings)"; then
+        extra_args+=(--settings "$settings_file")
+    else
+        extra_args+=(--settings '{"modelProvider":"gemini"}')
+    fi
+fi
+
+if [[ "${1:-}" == "models" ]]; then
+    exec "$AGY_BIN" "${extra_args[@]}" "$@"
+fi
+
+if [[ "$has_model" == false ]]; then
+    extra_args+=(--model "${AGY_DEFAULT_MODEL:-gemini-4-neon}")
+fi
+
+exec "$AGY_BIN" "${extra_args[@]}" "$@"

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Wrapper for OpenAI Codex CLI (`codex`) routing through abush-daemon's
+# embedded multi-provider API proxy (Copilot + Tencent, etc.) when
+# `copilot_proxy_endpoint` is configured.
+#
+# Usage examples:
+#   codex                               # default model (gpt-6.3-astra, or top catalog model)
+#   codex -m tencent/claude-sonnet-5    # route through Tencent CodeBuddy provider
+#   codex -m tencent/gpt-6.2-sol        # route through Tencent GPT-6.2 Sol
+#   CODEX_DIRECT=1 codex ...            # bypass proxy and use direct OpenAI auth
+
+find_real_codex() {
+    if [[ -n "${CODEX_REAL_BIN:-}" && -x "${CODEX_REAL_BIN}" ]]; then
+        printf '%s\n' "$CODEX_REAL_BIN"
+        return 0
+    fi
+    if [[ -x "$HOME/.npm-packages/bin/codex" ]]; then
+        printf '%s\n' "$HOME/.npm-packages/bin/codex"
+        return 0
+    fi
+    local self_real
+    self_real="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    local dir candidate cand_real
+    local IFS=':'
+    for dir in $PATH; do
+        [[ -n "$dir" ]] || continue
+        candidate="$dir/codex"
+        [[ -x "$candidate" ]] || continue
+        cand_real="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+        if [[ "$cand_real" != "$self_real" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CODEX_BIN="$(find_real_codex)" || {
+    echo "codex: real binary not found" >&2
+    exit 127
+}
+
+if [[ "${CODEX_DIRECT:-0}" == "1" ]]; then
+    exec "$CODEX_BIN" "$@"
+fi
+
+resolve_proxy_endpoint() {
+    if [[ -n "${ABUSH_COPILOT_PROXY_ENDPOINT:-}" ]]; then
+        printf '%s\n' "$ABUSH_COPILOT_PROXY_ENDPOINT"
+        return 0
+    fi
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/abush/config.toml"
+    if [[ -r "$cfg" ]]; then
+        sed -n -E 's/^[[:space:]]*copilot_proxy_endpoint[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' "$cfg" \
+            | head -n 1
+    fi
+}
+
+endpoint="$(resolve_proxy_endpoint)"
+if [[ -z "$endpoint" ]]; then
+    exec "$CODEX_BIN" "$@"
+fi
+
+if [[ "$endpoint" != http://* && "$endpoint" != https://* ]]; then
+    endpoint="http://$endpoint"
+fi
+endpoint="${endpoint%/}"
+base_url="${endpoint}/v1"
+
+# Pass through meta-flags and non-inference subcommands unchanged.
+case "${1:-}" in
+    -h|--help|-V|--version|app-server|completion|debug|features|help|login|logout|mcp|mcp-server|sandbox)
+        exec "$CODEX_BIN" "$@"
+        ;;
+esac
+
+has_model=false
+has_provider=false
+has_profile=false
+has_effort=false
+has_catalog=false
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -m|--model)
+            has_model=true
+            prev=""
+            continue
+            ;;
+        -p|--profile)
+            has_profile=true
+            prev=""
+            continue
+            ;;
+        -c|--config)
+            case "$arg" in
+                model=*) has_model=true ;;
+                model_provider=*) has_provider=true ;;
+                model_reasoning_effort=*) has_effort=true ;;
+                model_catalog_json=*) has_catalog=true ;;
+            esac
+            prev=""
+            continue
+            ;;
+    esac
+    case "$arg" in
+        -m|--model|-p|--profile|-c|--config)
+            prev="$arg"
+            ;;
+        --model=*)
+            has_model=true
+            ;;
+        --profile=*)
+            has_profile=true
+            ;;
+        --config=model=*)
+            has_model=true
+            ;;
+        --config=model_provider=*)
+            has_provider=true
+            ;;
+        --config=model_reasoning_effort=*)
+            has_effort=true
+            ;;
+        --config=model_catalog_json=*)
+            has_catalog=true
+            ;;
+    esac
+done
+
+# Respect explicit --profile selection without overriding its provider/model.
+if [[ "$has_profile" == true ]]; then
+    exec "$CODEX_BIN" "$@"
+fi
+
+sync_codex_catalog() {
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/abush"
+    local dest="${cache_dir}/codex-models.json"
+    mkdir -p "$cache_dir" 2>/dev/null || return 1
+    local tmp="${dest}.tmp.$$"
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fsS --connect-timeout 1 --max-time 8 "${endpoint}/v1/codex/models.json" -o "$tmp" 2>/dev/null \
+        && grep -q '"models"[[:space:]]*:[[:space:]]*\[' "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$dest" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    [[ -s "$dest" ]] && printf '%s\n' "$dest"
+}
+
+resolve_default_model() {
+    if [[ -n "${CODEX_DEFAULT_MODEL:-}" ]]; then
+        printf '%s\n' "$CODEX_DEFAULT_MODEL"
+        return 0
+    fi
+    local cat_file="${1:-}"
+    if [[ -n "$cat_file" && -s "$cat_file" ]]; then
+        local slugs
+        slugs="$(grep -oE '"slug"[[:space:]]*:[[:space:]]*"[^"]+"' "$cat_file" 2>/dev/null \
+            | sed -E 's/^"slug"[[:space:]]*:[[:space:]]*"([^"]+)"$/\1/')"
+        if printf '%s\n' "$slugs" | grep -qx 'gpt-6.3-astra'; then
+            printf '%s\n' 'gpt-6.3-astra'
+            return 0
+        fi
+        local prefixed
+        prefixed="$(printf '%s\n' "$slugs" | grep -E '/gpt-6\.3-astra$' | head -n 1)"
+        if [[ -n "$prefixed" ]]; then
+            printf '%s\n' "$prefixed"
+            return 0
+        fi
+        local first
+        first="$(printf '%s\n' "$slugs" | head -n 1)"
+        if [[ -n "$first" ]]; then
+            printf '%s\n' "$first"
+            return 0
+        fi
+    fi
+    printf '%s\n' 'gpt-6.3-astra'
+}
+
+catalog_file=""
+extra_args=(
+    -c 'model_providers.copilot_proxy.name="Abush Proxy"'
+    -c "model_providers.copilot_proxy.base_url=\"${base_url}\""
+    -c 'model_providers.copilot_proxy.wire_api="responses"'
+    -c 'model_providers.copilot_proxy.supports_websockets=false'
+)
+if [[ "$has_catalog" == false ]]; then
+    if catalog_file="$(sync_codex_catalog)"; then
+        extra_args+=(-c "model_catalog_json=\"${catalog_file}\"")
+    fi
+fi
+if [[ "$has_provider" == false ]]; then
+    extra_args+=(-c 'model_provider="copilot_proxy"')
+fi
+if [[ "$has_model" == false ]]; then
+    default_model="$(resolve_default_model "$catalog_file")"
+    extra_args+=(-c "model=\"${default_model}\"")
+fi
+if [[ "$has_effort" == false && -n "${CODEX_REASONING_EFFORT:-}" ]]; then
+    extra_args+=(-c "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"")
+fi
+
+exec "$CODEX_BIN" "${extra_args[@]}" "$@"

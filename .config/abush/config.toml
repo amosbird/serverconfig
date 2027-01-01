@@ -1,16 +1,52 @@
-model = "copilot/gemini-4-neon"
-effort = "high"
+model = "tencent/claude-opus-5.6"
+effort = "medium"
 agent = "coder"
+copilot_proxy_endpoint = "127.0.0.1:4141"
 
-[auto_summary]
-threshold_ratio = 0.5
+[mcp.context7]
+type = "http"
+url = "https://mcp.context7.com/mcp"
+disabled = true
+
+[mcp.context7.headers]
+CONTEXT7_API_KEY = "$CONTEXT7_API_KEY"
+
+[mcp.exa]
+type = "http"
+url = "https://mcp.exa.ai/mcp?tools=web_search_exa"
+
+[mcp.exa.headers]
+x-api-key = "$EXA_API_KEY"
+
+[mcp.gongfeng]
+type = "http"
+url = "$GONGFENG_MCP_URL"
+disabled = true
+
+[mcp.gongfeng.headers]
+Authorization = "$IWIKI_MCP_TOKEN"
+
+[mcp.grep_app]
+type = "http"
+url = "https://mcp.grep.app"
+disabled = true
 
 [mcp.iWiki]
 type = "http"
 url = "$IWIKI_MCP_URL"
 disabled = true
+
 [mcp.iWiki.headers]
 Authorization = "$IWIKI_MCP_TOKEN"
+
+[mcp.pipeline-server]
+type = "stdio"
+command = "pipeline-mcp"
+disabled = true
+
+[mcp.pipeline-server.env]
+ZHIYAN_TOKEN = "$ZHIYAN_TOKEN"
+ZHIYAN_UID = "$ZHIYAN_UID"
 
 [mcp.tchouse_kb]
 type = "http"
@@ -20,66 +56,103 @@ disabled = true
 [mcp.tchouse_kb.headers]
 Authorization = "$IWIKI_MCP_TOKEN"
 
-[mcp.gongfeng]
+[mcp.tchouse_pilot]
 type = "http"
-url = "$GONGFENG_MCP_URL"
-disabled = true
-[mcp.gongfeng.headers]
-Authorization = "$IWIKI_MCP_TOKEN"
-
-[mcp.context7]
-type = "http"
-url = "https://mcp.context7.com/mcp"
-disabled = true
-[mcp.context7.headers]
-CONTEXT7_API_KEY = "$CONTEXT7_API_KEY"
-
-[mcp.grep_app]
-type = "http"
-url = "https://mcp.grep.app"
+url = "$TCHOUSE_PILOT_MCP_URL"
 disabled = true
 
-[mcp.exa]
-type = "http"
-url = "https://mcp.exa.ai/mcp?tools=web_search_exa"
-[mcp.exa.headers]
-x-api-key = "$EXA_API_KEY"
+[mcp.tchouse_pilot.headers]
+Authorization = "$TCHOUSE_PILOT_MCP_TOKEN"
 
-[mcp.pipeline-server]
-type = "stdio"
-command = "pipeline-mcp"
-disabled = true
-[mcp.pipeline-server.env]
-ZHIYAN_TOKEN = "$ZHIYAN_TOKEN"
-ZHIYAN_UID = "$ZHIYAN_UID"
+[auto_summary]
+threshold_ratio = 0.5
 
 [subagents]
+default_scope = "auto"
+max_concurrent_subagents = 8
+max_batch_agents = 0
+max_turn_agents = 0
+max_workflow_agents = 256
+max_external_concurrency = 3
+external_timeout_secs = 1800
+external_idle_timeout_secs = 300
 external_allowlist = ["cursor"]
 
-[subagents.tiers.small]
+[[subagents.tiers.small.candidates]]
+model = "tencent/deepseek-v4.1-flash"
 effort = "low"
-candidates = [
-    { model = "copilot/gemini-4-carbon" },
-    { model = "copilot/gpt-5.6-sol-fast" },
-    { model = "copilot/mai-code-2-flash" },
-]
 
-[subagents.tiers.middle]
+[[subagents.tiers.small.candidates]]
+model = "tencent/gpt-6-luna"
+effort = "low"
+
+[[subagents.tiers.small.candidates]]
+model = "tencent/glm-5.3-flash-ioa"
+effort = "low"
+
+[[subagents.tiers.small.candidates]]
+model = "copilot/gemini-4-carbon"
+effort = "low"
+
+[[subagents.tiers.small.candidates]]
+model = "copilot/gpt-5.6-sol-fast"
+effort = "low"
+
+[[subagents.tiers.small.candidates]]
+model = "copilot/mai-code-2-flash"
+effort = "low"
+
+[[subagents.tiers.middle.candidates]]
+model = "tencent/gpt-6.2-sol"
 effort = "medium"
-candidates = [
-    { model = "copilot/gemini-4-neon" },
-    { model = "copilot/gpt-6.1-sol" },
-    { model = "copilot/mai-code-2.1" },
-]
 
-[subagents.tiers.large]
+[[subagents.tiers.middle.candidates]]
+model = "tencent/glm-5.4"
 effort = "high"
-candidates = [
-    { model = "copilot/gemini-4-neon", effort = "high" },
-    { model = "copilot/gpt-6.2-sol", effort = "high" },
-    { model = "copilot/gpt-6.1-sol", effort = "high" },
-    { model = "copilot/mai-code-2.1", effort = "high" },
-]
+
+[[subagents.tiers.middle.candidates]]
+model = "tencent/claude-sonnet-5.6"
+effort = "medium"
+
+[[subagents.tiers.middle.candidates]]
+model = "copilot/gemini-4-neon"
+effort = "medium"
+
+[[subagents.tiers.middle.candidates]]
+model = "copilot/gpt-6.1-sol"
+effort = "medium"
+
+[[subagents.tiers.middle.candidates]]
+model = "copilot/mai-code-2.1"
+effort = "medium"
+
+[[subagents.tiers.large.candidates]]
+model = "tencent/kimi-k3.1-pro-highspeed"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "tencent/gpt-6.3-astra"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "tencent/claude-opus-5.6"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "copilot/gemini-4-neon"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "copilot/gpt-6.2-sol"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "copilot/gpt-6.1-sol"
+effort = "high"
+
+[[subagents.tiers.large.candidates]]
+model = "copilot/mai-code-2.1"
+effort = "high"
 
 [review_gate]
 mode = "auto"
@@ -88,3 +161,6 @@ different_family = true
 max_rounds = 2
 min_changed_lines = 40
 min_core_files = 3
+
+[accounts.copilot_corp]
+max_used_percent = 1
