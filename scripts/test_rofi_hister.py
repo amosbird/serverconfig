@@ -611,6 +611,170 @@ class RofiHisterTest(unittest.TestCase):
             tabs + [("hist", "Other", "https://other.example", "")],
         )
 
+    def test_launcher_exits_cleanly_when_rofi_cancels(self):
+        launcher = SCRIPT.with_name("rofi-hister")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            qtile_pid_file = pathlib.Path(tmp) / "qtile.pid"
+            backend_pid_file = pathlib.Path(tmp) / "backend.pid"
+            initial_seen = pathlib.Path(tmp) / "initial.txt"
+
+            fake_qtile = bin_dir / "rofi-hister-qtile"
+            fake_qtile.write_text(
+                f"#!/usr/bin/env bash\necho $$ > {qtile_pid_file}\n"
+                "echo ready\nwhile IFS= read -r _; do echo focused; done\n"
+            )
+            fake_qtile.chmod(0o755)
+
+            fake_backend = bin_dir / "rofi-hister-blocks"
+            fake_backend.write_text(
+                f"#!/usr/bin/env bash\necho $$ > {backend_pid_file}\n"
+                'echo \'{"lines":[]}\'\n'
+                "while IFS= read -r _; do :; done\n"
+            )
+            fake_backend.chmod(0o755)
+
+            fake_rofi = bin_dir / "rofi"
+            fake_rofi.write_text(
+                f"#!/usr/bin/env bash\nIFS= read -r line\nprintf '%s\\n' \"$line\" > {initial_seen}\n"
+                "exit 1\n"
+            )
+            fake_rofi.chmod(0o755)
+
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp}
+            res = subprocess.run(
+                [str(launcher)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(initial_seen.read_text().strip(), '{"lines":[]}')
+            for pid_file in (qtile_pid_file, backend_pid_file):
+                pid = int(pid_file.read_text().strip())
+                self.assertFalse(pathlib.Path(f"/proc/{pid}").exists())
+
+    def test_launcher_forwards_focus_command_before_exiting(self):
+        launcher = SCRIPT.with_name("rofi-hister")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            focused_log = pathlib.Path(tmp) / "focused.log"
+
+            fake_qtile = bin_dir / "rofi-hister-qtile"
+            fake_qtile.write_text(
+                "#!/usr/bin/env bash\necho ready\n"
+                f'while IFS= read -r cmd; do echo "$cmd" >> {focused_log}; sleep 0.02; '
+                f'echo ack >> {focused_log}; echo focused; done\n'
+            )
+            fake_qtile.chmod(0o755)
+
+            fake_backend = bin_dir / "rofi-hister-blocks"
+            fake_backend.write_text(
+                '#!/usr/bin/env bash\necho \'{"lines":[]}\'\n'
+                'IFS= read -r _\n'
+                'echo \'{"command": "focus-browser"}\'\n'
+                "exit 0\n"
+            )
+            fake_backend.chmod(0o755)
+
+            fake_rofi = bin_dir / "rofi"
+            fake_rofi.write_text(
+                "#!/usr/bin/env bash\nIFS= read -r _\n"
+                'echo \'{"name":"select entry","value":"0","data":"0"}\'\n'
+                "exec sleep 10\n"
+            )
+            fake_rofi.chmod(0o755)
+
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp}
+            res = subprocess.run(
+                [str(launcher)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(focused_log.read_text().splitlines(), ["focus", "ack"])
+
+    def test_launcher_drains_focus_command_when_rofi_exits_first_after_selection(self):
+        launcher = SCRIPT.with_name("rofi-hister")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            focused_log = pathlib.Path(tmp) / "focused.log"
+            launched_log = pathlib.Path(tmp) / "launched.log"
+            qtile_pid_file = pathlib.Path(tmp) / "qtile.pid"
+            backend_pid_file = pathlib.Path(tmp) / "backend.pid"
+
+            fake_qtile = bin_dir / "rofi-hister-qtile"
+            fake_qtile.write_text(
+                f"#!/usr/bin/env bash\necho $$ > {qtile_pid_file}\n"
+                "echo ready\n"
+                f'while IFS= read -r cmd; do echo "$cmd" >> {focused_log}; sleep 0.02; '
+                f'echo ack >> {focused_log}; echo focused; done\n'
+            )
+            fake_qtile.chmod(0o755)
+
+            # Simulate slow CDP activation (~600ms, within CDP's 1s timeout), a stale lines update
+            # after rofi already closed, and post-focus launch_url() work before backend exits.
+            fake_backend = bin_dir / "rofi-hister-blocks"
+            fake_backend.write_text(
+                f"#!/usr/bin/env bash\necho $$ > {backend_pid_file}\n"
+                'echo \'{"lines":[]}\'\n'
+                "IFS= read -r _\n"
+                "sleep 0.6\n"
+                'echo \'{"lines":[]}\'\n'
+                'echo \'{"command": "focus-browser"}\'\n'
+                "sleep 0.06\n"
+                f"echo launched > {launched_log}\n"
+                "exit 0\n"
+            )
+            fake_backend.chmod(0o755)
+
+            # Simulate Enter followed immediately by Esc before backend finishes open_entry().
+            fake_rofi = bin_dir / "rofi"
+            fake_rofi.write_text(
+                "#!/usr/bin/env bash\nIFS= read -r _\n"
+                'echo \'{"name":"select entry","value":"0","data":"0"}\'\n'
+                "exit 1\n"
+            )
+            fake_rofi.chmod(0o755)
+
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp}
+            res = subprocess.run(
+                [str(launcher)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(focused_log.read_text().splitlines(), ["focus", "ack"])
+            self.assertEqual(launched_log.read_text().strip(), "launched")
+            for pid_file in (qtile_pid_file, backend_pid_file):
+                pid = int(pid_file.read_text().strip())
+                self.assertFalse(pathlib.Path(f"/proc/{pid}").exists())
+
+    def test_rofi_and_picom_configs_avoid_known_lag_regressions(self):
+        root = SCRIPT.parent.parent
+        rofi_cfg = (root / ".config/rofi/config.rasi").read_text()
+        orange = (root / ".config/rofi/orange.rasi").read_text()
+        picom_cfg = (root / ".config/picom.conf").read_text()
+        runner = SCRIPT.with_name("rofi-runner").read_text()
+        rofipass = SCRIPT.with_name("rofipass").read_text()
+
+        self.assertIn("imdkit: false;", rofi_cfg)
+        self.assertIn("children: [element-index, element-text];", orange)
+        self.assertNotIn("element-icon", orange)
+        self.assertIn("vsync = true;", picom_cfg)
+        self.assertIn("rofi -sort -sorting-method fzf-v2 -show run", runner)
+        self.assertNotIn("\nrofi -levenshtein-sort ", runner)
+        self.assertIn("-matching fuzzy -sort -sorting-method fzf-v2", rofipass)
+        self.assertNotIn("-sort fzf", rofipass)
+
 
 if __name__ == "__main__":
     unittest.main()

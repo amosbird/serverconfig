@@ -2,22 +2,47 @@
 
 prompt=Web❯
 
+tmp_dir=$(mktemp -d)
+rofi_in_fifo="$tmp_dir/rofi.fifo"
+focus_done="$tmp_dir/focus_done"
+relay_done="$tmp_dir/relay_done"
+mkfifo "$rofi_in_fifo"
+
+rofi_pid=""
+relay_pid=""
+backend_pid=""
+qtile_pid=""
+
+cleanup() {
+    kill "$rofi_pid" "$backend_pid" "$qtile_pid" "$relay_pid" 2>/dev/null
+    wait "$rofi_pid" "$backend_pid" "$qtile_pid" "$relay_pid" 2>/dev/null
+    rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+
 # Warm Qtile's Python client while the menu opens, keeping its ~300ms imports off selection.
 coproc QTILE { exec rofi-hister-qtile; }
 qtile_pid=$QTILE_PID
-exec {qtile_out}<&"${QTILE[0]}" {qtile_in}>&"${QTILE[1]}"
+exec {qtile_out}<&"${QTILE[0]}"- {qtile_in}>&"${QTILE[1]}"-
 
 # Preload the first page before rofi opens. rofi-blocks otherwise paints an empty list first and
 # only consumes the backend's initial output on the next GLib event-loop iteration.
 coproc BACKEND { exec rofi-hister-blocks; }
 backend_pid=$BACKEND_PID
-exec {backend_out}<&"${BACKEND[0]}" {backend_in}>&"${BACKEND[1]}"
+exec {backend_out}<&"${BACKEND[0]}"- {backend_in}>&"${BACKEND[1]}"-
 read -r initial <&$backend_out || exit 1
 
-focus_done=$(mktemp)
-rm -f "$focus_done"
+# Split the FIFO into pure read/write descriptors before spawning so neither side blocks on open()
+# and rofi runs as its own job (a pipeline job would deadlock wait -n when rofi exits on cancel).
+exec {rofi_in_rw}<>"$rofi_in_fifo"
+exec {rofi_in_r}<"$rofi_in_fifo"
+exec {rofi_in_w}>"$rofi_in_fifo"
+exec {rofi_in_rw}>&-
+
 {
-    printf '%s\n' "$initial"
+    trap '' PIPE
+    exec {rofi_in_r}>&- {backend_in}>&-
+    printf '%s\n' "$initial" >&$rofi_in_w 2>/dev/null || true
     while IFS= read -r line <&$backend_out; do
         if [[ $line == '{"command": "focus-browser"}' ]]; then
             read -r ready <&$qtile_out
@@ -25,27 +50,43 @@ rm -f "$focus_done"
             read -r focused <&$qtile_out
             touch "$focus_done"
         else
-            printf '%s\n' "$line"
+            printf '%s\n' "$line" >&$rofi_in_w 2>/dev/null || true
         fi
     done
-} | rofi -modi blocks -show blocks \
-    -blocks-prompt "$prompt" \
-    -kb-remove-char-forward 'Delete' \
-    -kb-delete-entry 'Shift+Delete,Control+d' \
-    -kb-mode-next 'Shift+Right' \
-    -kb-custom-1 'Control+Tab' \
-    >&$backend_in &
+    touch "$relay_done"
+} &
+relay_pid=$!
+
+(
+    exec {rofi_in_w}>&- {backend_out}>&- {qtile_in}>&- {qtile_out}>&-
+    exec rofi -modi blocks -show blocks \
+        -blocks-prompt "$prompt" \
+        -kb-remove-char-forward 'Delete' \
+        -kb-delete-entry 'Shift+Delete,Control+d' \
+        -kb-mode-next 'Shift+Right' \
+        -kb-custom-1 'Control+Tab' \
+        <&$rofi_in_r >&$backend_in
+) &
 rofi_pid=$!
+
+exec {rofi_in_r}>&- {rofi_in_w}>&- {backend_in}>&- {backend_out}>&- {qtile_in}>&- {qtile_out}>&-
 
 # rofi-blocks keeps the dialog open after selection (RELOAD_DIALOG). Whichever side exits first
 # must terminate the other side, otherwise rofi remains open or the backend is orphaned.
+# Always wait for relay_done (EOF after backend exits AND relay finishes Qtile focus):
+# - Fast path (~1-20ms) covers normal backend exit and pure Esc cancel with ~1ms latency.
+# - Slow path (~1.5s) covers CDP's 1s timeout plus launch_url() after focus-browser when rofi exits first.
 wait -n -p finished "$rofi_pid" "$backend_pid"
 status=$?
-for _ in {1..100}; do
-    [[ -e $focus_done ]] && break
+if [[ $finished == "$backend_pid" ]]; then
+    kill "$rofi_pid" 2>/dev/null
+fi
+for _ in {1..20}; do
+    [[ -e $relay_done ]] && break
     sleep 0.001
 done
-rm -f "$focus_done"
-kill "$rofi_pid" "$backend_pid" "$qtile_pid" 2>/dev/null
-wait "$rofi_pid" "$backend_pid" "$qtile_pid" 2>/dev/null
+for _ in {1..100}; do
+    [[ -e $relay_done ]] && break
+    sleep 0.015
+done
 exit "$status"

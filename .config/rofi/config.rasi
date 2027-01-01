@@ -31,6 +31,7 @@ configuration {
 	scroll-method: 0;
 	window-format: "{w}    {i}{c}   {t}";
 	click-to-exit: true;
+	imdkit: false;
 	pid: "/run/user/1000/rofi.pid";
 	display-window: "";
 	display-windowcd: "";

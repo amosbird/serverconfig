@@ -50,7 +50,7 @@
 
 #element {
    padding: 2px 15px;
-   children: [element-index, element-icon, element-text];
+   children: [element-index, element-text];
 }
 
 #element-index {
@@ -59,15 +59,7 @@
    text-color: @fgwhite;
 }
 
-#element-icon {
-   padding: 0px 5px;
-   background-color: @blackentry;
-   text-color: @fgwhite;
-   size: 1.8ch;
-}
-
 #element.normal.normal {
-   padding: 0px 15px;
    background-color: @blackentry;
    text-color: @fgwhite;
 }
@@ -155,7 +147,7 @@
    background-color:@blackwidget;
 }
 
-element-text, element-icon {
+element-text {
     background-color: inherit;
     text-color:       inherit;
 }
