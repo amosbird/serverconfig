@@ -461,8 +461,10 @@ if [[ -n $GUI ]]; then
     wpctl settings -d node.restore-default-targets
     systemctl --user restart wireplumber.service
     sudo systemctl enable --now bluetooth.service
+    paru -S --needed --noconfirm nftables
     sudo systemctl enable systemd-networkd.service iwd.service
     sudo systemctl enable network-reconfigure.path network-dhcp-refresh.path
+    sudo "$DIR"/network/host-hardening-deploy.sh "$DIR"/network
     # Optional local private overlay (not tracked in this repo)
     if [ -x "$HOME/git/remote-access-bridge/install.sh" ]; then
         "$HOME/git/remote-access-bridge/install.sh"

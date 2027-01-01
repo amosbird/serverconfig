@@ -1,0 +1,17 @@
+[Unit]
+Description=Inbound host nftables firewall (table inet host_input)
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/nftables.d/host-firewall.nft
+ExecReload=/usr/bin/nft -f /etc/nftables.d/host-firewall.nft
+ExecStop=/usr/bin/nft delete table inet host_input
+
+[Install]
+WantedBy=multi-user.target

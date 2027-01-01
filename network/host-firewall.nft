@@ -1,0 +1,31 @@
+# Inbound host firewall: deny unsolicited connections on LAN/WAN interfaces
+# (e.g. wlan0, enp*) while keeping Tailscale, iOA netns, Docker, and libvirt
+# bridges open. Managed independently from iptables-nft (Docker/Tailscale) and
+# table ip ioa_netns so reloading never disturbs existing rules.
+add table inet host_input
+delete table inet host_input
+
+table inet host_input {
+    chain input {
+        type filter hook input priority 10; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        ip protocol icmp accept
+        ip6 nexthdr icmpv6 accept
+
+        # DHCP / DHCPv6 client responses
+        udp dport { 68, 546 } accept
+
+        # Tailscale WireGuard direct UDP (when pinned to 41641)
+        udp dport 41641 accept
+
+        # Tailscale tailnet (peer access enforced by Tailscale ACLs)
+        iifname "tailscale0" accept
+
+        # Local iOA namespace, Docker bridges, and libvirt VM bridges
+        iifname { "veth-ioa", "docker0", "br-*", "virbr*" } accept
+    }
+}
